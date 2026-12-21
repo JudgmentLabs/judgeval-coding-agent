@@ -70,6 +70,8 @@ A request the server refuses as too large is split in two and each half sent aga
 
 ## Agent differences
 
+Judgment counts non-cached input, cache reads, cache writes, output, and reasoning separately. Codex and Claude Code can include reasoning in the output total. The sender subtracts the reported reasoning count from that total for `judgment.usage.output_tokens`. The OpenTelemetry input and output fields keep the inclusive totals. The sender does not estimate an absent reasoning count.
+
 Cursor reports tokens once per stop, not per model request. Its model span covers the whole stop. The tools that ran and their results are in the input, and the final text is the output.
 
 Each agent's setup page lists the token fields that agent exposes.

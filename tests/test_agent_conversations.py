@@ -25,6 +25,28 @@ def tool(agent="", **fields):
 
 
 class AgentConversations(unittest.TestCase):
+    def test_judgment_counts_each_token_once_and_otel_keeps_totals(self):
+        for harness, usage in (
+            ("codex", {"input_tokens": 30, "input_includes_cache": True, "cached_input_tokens": 20, "reasoning_output_tokens": 3}),
+            ("claude-code", {"input_tokens": 10, "cache_read_input_tokens": 15, "cache_creation_input_tokens": 5,
+                             "output_tokens_details": {"thinking_tokens": 3}}),
+            ("antigravity", {"input_tokens": 10, "cache_read_input_tokens": 20, "reasoning_tokens": 3}),
+        ):
+            with self.subTest(harness=harness):
+                event = {**model(), "harness": harness, "usage": {**usage, "output_tokens": 7}}
+                fields = attrs(spans_for([event])[0])
+                self.assertEqual(int(fields["judgment.usage.non_cached_input_tokens"]), 10)
+                self.assertEqual(int(fields["gen_ai.usage.input_tokens"]), 30)
+                self.assertEqual(int(fields["judgment.usage.reasoning_tokens"]), 3)
+                self.assertEqual(int(fields["judgment.usage.output_tokens"]), 4)
+                self.assertEqual(int(fields["gen_ai.usage.output_tokens"]), 7)
+
+    def test_invalid_reasoning_details_cannot_make_output_negative(self):
+        usage = {"output_tokens": 5, "reasoning_output_tokens": 9}
+        fields = attrs(spans_for([{**model(), "usage": usage}])[0])
+        self.assertEqual(int(fields["judgment.usage.output_tokens"]), 5)
+        self.assertNotIn("judgment.usage.reasoning_tokens", fields)
+
     def test_each_child_has_one_history_in_the_parent_session(self):
         spans = spans_for([
             {"event": "turn_start", "prompt": "Compare reports"}, model(),

@@ -164,10 +164,13 @@ def _grok_cost(non_cached: int, cached: int, output: int) -> float:
     return (non_cached * input_rate + cached * cache_rate + output * output_rate) / 1_000_000
 
 
-def _usage_pairs(usage: Any, model: str = "") -> list[tuple[str, Any]]:
+def _usage_pairs(usage: Any, model: str = "", harness: str = "") -> list[tuple[str, Any]]:
     if not isinstance(usage, dict):
         return []
     data = dict(usage)
+    details = data.get("output_tokens_details")
+    if harness == "claude-code" and isinstance(details, dict):
+        data.setdefault("reasoning_tokens", details.get("thinking_tokens"))
     includes_cache = bool(data.pop("input_includes_cache", False))
     cost = data.get("cost")
     if "total_cost_usd" not in data and isinstance(cost, dict) and cost.get("total") is not None:
@@ -212,10 +215,10 @@ def _usage_pairs(usage: Any, model: str = "") -> list[tuple[str, Any]]:
         ("reasoning_output_tokens", "reasoning_tokens", ""),
         ("total_cost_usd", "total_cost_usd", ""),
     )
-    seen: set[str] = set()
-    pairs: list[tuple[str, Any]] = []
+    counts: dict[str, int | float] = {}
+    gen_keys = {}
     for source, dest, gen_key in sources:
-        if dest in seen or source not in data or data[source] is None:
+        if dest in counts or source not in data or data[source] is None:
             continue
         raw = data[source]
         try:
@@ -225,11 +228,20 @@ def _usage_pairs(usage: Any, model: str = "") -> list[tuple[str, Any]]:
                 value = int(raw)
         except (TypeError, ValueError):
             continue
-        seen.add(dest)
-        pairs.append((f"judgment.usage.{dest}", value))
+        counts[dest] = value
         if gen_key:
-            pairs.append((gen_key, value))
-    return pairs
+            gen_keys[gen_key] = value
+    if harness in ("claude-code", "codex", "antigravity"):
+        # OpenTelemetry uses inclusive totals. Judgment prices each token bucket separately.
+        if "non_cached_input_tokens" in counts:
+            gen_keys["gen_ai.usage.input_tokens"] += counts.get("cache_read_input_tokens", 0) + counts.get("cache_creation_input_tokens", 0)
+        if "output_tokens" in counts and "reasoning_tokens" in counts:
+            reasoning = counts["reasoning_tokens"]
+            if 0 <= reasoning <= counts["output_tokens"]:
+                counts["output_tokens"] -= reasoning
+            else:
+                del counts["reasoning_tokens"]
+    return [(f"judgment.usage.{key}", value) for key, value in counts.items()] + list(gen_keys.items())
 
 
 def _span(
@@ -763,7 +775,7 @@ def build_request(
             ("gen_ai.response.id", event.get("response_id")),
             ("gen_ai.system", provider),
         ]
-        usage_pairs = _usage_pairs(event.get("usage"), model)
+        usage_pairs = _usage_pairs(event.get("usage"), model, harness)
         has_tokens = any(key.startswith("judgment.usage.") and key.endswith(("non_cached_input_tokens", "output_tokens")) for key, _value in usage_pairs)
         if harness == "cursor" and not has_tokens:
             return
