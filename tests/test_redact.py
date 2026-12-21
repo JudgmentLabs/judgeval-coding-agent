@@ -542,6 +542,13 @@ class EscapeBoundaryTests(unittest.TestCase):
     """A secret right after a JSON escape (\\n, \\t, \\r) in JSON nested in a string failed every identifier
     boundary, in both layers and the sender."""
 
+    def test_github_tokens_in_concatenated_output_keep_the_safe_prefix(self):
+        values = ["gh" + "p_" + _rand(36), "github" + "_pat_" + _rand(82)]
+        texts = ["word" + value + " done" for value in values]
+        py = outputs(self, texts)
+        self.assertEqual([out["tool_output"] for out in py],
+                         ["word[REDACTED:github_token] done", "word[REDACTED:github_pat] done"])
+
     def test_secrets_after_an_escape_go(self):
         token = "gh" + "p_" + _rand(36)
         password = "Pw" + _rand(14)
