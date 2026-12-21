@@ -162,6 +162,15 @@ class HookTests(unittest.TestCase):
         self.sb.hook("claude", "PostToolUse", payload)
         self.assertEqual({e["event"] for e in self.sb.inbox()}, {"tool", "subagent_end"})
 
+    def test_codex_reports_an_unsuccessful_attempt_and_its_response_id(self):
+        payload = {"session_id": "codex", "turn_id": "t", "cwd": str(self.sb.project), "status": "failed",
+                   "kind": "sampling", "response_id": "resp_1", "error": "request failed"}
+        self.sb.hook("codex", "PostModelRequest", payload)
+        [event] = self.sb.inbox()
+        self.assertTrue(event["is_error"])
+        self.assertEqual(event["response_id"], "resp_1")
+        self.assertEqual(event["output"], "request failed")
+
     def test_cursor_permission_answer_is_unchanged(self):
         steps = dict(adapter_turns(str(self.sb.project))["cursor"])
         for tracing in ({"enabled": True}, {"enabled": True, "redactPatterns": ["(bad"]}, None):

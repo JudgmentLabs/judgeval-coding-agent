@@ -1017,9 +1017,11 @@ def _call_sites(event: Mapping) -> Iterator[tuple[str, bool, Any, Any, dict, tup
                     yield field, True, part.get("id"), None, part, ("response",)
 
 
-def _blanked(events: list[dict], rs: Ruleset) -> list[tuple[dict, list[dict]]]:
+def _blanked(events: list[dict], rs: Ruleset, prior: dict[tuple[str, str], str] | None = None) -> list[tuple[dict, list[dict]]]:
     """``blank_calls``, with each event's new records beside it."""
-    if not rs.paths and not rs.commands:
+    if not rs.paths and not rs.commands and not prior and not any(
+        isinstance(event.get("tool_input"), str) and event["tool_input"] in _built()["blanked"] for event in events
+    ):
         return [(event, []) for event in events]
     seen: dict[tuple, str | None] = {}
 
@@ -1036,24 +1038,38 @@ def _blanked(events: list[dict], rs: Ruleset) -> list[tuple[dict, list[dict]]]:
         return None
 
     # A parent and its children can each have a call with the same ID.
-    hits: dict[tuple[str, str], str] = {}
-    found = False
+    hits = dict(prior or {})
+    found = bool(hits)
+    owned = set()
     for event in events:
-        for _field, is_result, call_id, name, holder, keys in _call_sites(event):
+        agent = str(event.get("agent_id") or "")
+        for field, is_result, call_id, name, holder, keys in _call_sites(event):
+            if field != "input_messages" and isinstance(call_id, str) and call_id:
+                owned.add((agent, call_id))
             rule = None if is_result else judge(name, holder, keys)
             if rule:
                 found = True
                 if isinstance(call_id, str) and call_id:
-                    hits.setdefault((str(event.get("agent_id") or ""), call_id), rule)
+                    hits.setdefault((agent, call_id), rule)
+                # Codex can return a nested shell result through the enclosing exec call.
+                parent = event.get("parent_call_id")
+                if field == "tool_input" and isinstance(parent, str) and parent:
+                    hits.setdefault((agent, parent), rule)
     if not found:
         return [(event, []) for event in events]
     out = []
     for event in events:
         # Copied one event at a time: two requests may share a message, and each counts what it holds.
         event = copy.deepcopy(event)
+        agent = str(event.get("agent_id") or "")
+        parent = event.get("parent_agent_id")
         counts: Counter = Counter()
         for field, is_result, call_id, name, holder, keys in _call_sites(event):
-            rule = hits.get((str(event.get("agent_id") or ""), call_id)) if isinstance(call_id, str) else None
+            rule = hits.get((agent, call_id)) if isinstance(call_id, str) else None
+            # A Codex fork can replay a parent's tool calls before it has made any calls of its own.
+            if not rule and field == "input_messages" and event.get("harness") == "codex" and parent and isinstance(call_id, str):
+                if (agent, call_id) not in owned:
+                    rule = hits.get(("" if parent == event.get("session_id") else str(parent), call_id))
             if not rule and not is_result:
                 rule = judge(name, holder, keys)
             if not rule and field == "tool_output":
@@ -1069,17 +1085,29 @@ def _blanked(events: list[dict], rs: Ruleset) -> list[tuple[dict, list[dict]]]:
     return out
 
 
-def blank_calls(events: list[dict], rs: Ruleset) -> list[dict]:
+def blank_calls(events: list[dict], rs: Ruleset, *, prior: dict[tuple[str, str], str] | None = None) -> list[dict]:
     """The events with every tool call the project hides blanked: its arguments and its result become
     ``[REDACTED:<rule>]`` in each place the turn holds them. Mirror of prepare.jq's jp_blank for one hook event (which
-    holds no messages). Nothing is blanked unless the project sets redactPaths or redactCommands.
+    holds no messages). A replay also keeps the rules that hid calls on the first export.
 
     A call is hidden by its arguments (``call_rule``). Its other places are found by its id: the tool event of a
     call the model made, the result a later request replays. A place with no id is judged on its own, and a tool
     event's output goes with that event's input. Each value replaced is counted in the event's records, by rule and
     field. A value that is already the placeholder is not counted again, so a second pass changes nothing.
     """
-    return [_with_records(event, records) if records else event for event, records in _blanked(events, rs)]
+    return [_with_records(event, records) if records else event for event, records in _blanked(events, rs, prior)]
+
+
+def hidden_calls(events: list[dict]) -> dict[str, dict[str, str]]:
+    """Keep only call IDs and rule names. A replay has no nested shell hooks."""
+    hidden: dict[str, dict[str, str]] = {}
+    for event in events:
+        value = event.get("tool_input")
+        rule = _built()["blanked"].get(value) if isinstance(value, str) else None
+        call_id = event.get("parent_call_id") or event.get("tool_call_id")
+        if rule and isinstance(call_id, str) and call_id:
+            hidden.setdefault(str(event.get("agent_id") or ""), {}).setdefault(call_id, rule)
+    return hidden
 
 
 def sanitize_event(event: Mapping, rs: Ruleset, secrets: list[tuple[str, str]], capture: str = "sanitized") -> dict:

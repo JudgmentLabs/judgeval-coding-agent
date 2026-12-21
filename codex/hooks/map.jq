@@ -52,6 +52,8 @@ def spawn_response:
   elif $event == "PostModelRequest" then
     base + {
       event: "model",
+      response_id: (.response_id // ""),
+      is_error: (.status != null and .status != "completed"),
       usage: (if .token_usage == null then null else (.token_usage + {input_includes_cache: true}) end),
       output: (if .status == "completed" then "" else (.error // "") end)
     } | tagged($agent)

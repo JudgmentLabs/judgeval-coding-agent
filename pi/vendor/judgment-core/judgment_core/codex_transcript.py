@@ -1,10 +1,8 @@
 """Codex model requests, read from the rollout file.
 
-Each model request writes one ``token_count`` event whose ``info`` holds
-``last_token_usage``. That event is the only llm span source, so llm spans map
-one-to-one to requests. Hook ``model`` events only stand in when no rollout can
-be read. The rows before a ``token_count`` belong to the request it closes:
-assistant text, calls, and the calls' outputs. ``item_completed`` rows repeat
+Each request ends at its usage record. Older versions only report a
+``token_count`` after the tools run. Do not count both events.
+``item_completed`` rows repeat
 ``response_item`` rows and are skipped, except ``SubAgentActivity``, which ties a
 ``spawn_agent`` call id to the child thread.
 
@@ -26,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from judgment_core.identity import text_id
 from judgment_core.messages import assistant_message, media_part, text_message, tool_message
 from judgment_core.rows import parse_line
 from judgment_core.rows import records as _records
@@ -135,20 +134,29 @@ def _turn_rows(rows: list[dict], turn_id: str, prompt: str, root_turn_id: str = 
         if turns:
             turns[-1][2].append(row)
     if not turns:
-        return rows
+        if turn_id or root_turn_id:
+            return []
+        tasks = [task for row in rows if (task := _task_text(row))]
+        return rows if tasks == [prompt] else []
     if root_turn_id:
         # A forked child starts with a copy of the parent's turn. That copy is not the child's work.
         mine = [row for own, root, chunk in turns if root == root_turn_id and own != root_turn_id for row in chunk]
-        if mine:
+        if mine or any(root or own == root_turn_id for own, root, _ in turns):
             return mine
+        # A legacy child without root IDs is unambiguous only if it has a single turn.
+        return turns[0][2] if len(turns) == 1 else []
     turns = [(own, chunk) for own, _root, chunk in turns]
     for own, chunk in turns:
         if turn_id and own == turn_id:
             return chunk
+    if turn_id:
+        # The rollout can lag the hook. Never export a different turn while we wait.
+        return []
     if prompt:
         for _own, chunk in reversed(turns):
-            if any(prompt in _task_text(row) for row in chunk):
+            if any(prompt == _task_text(row) for row in chunk):
                 return chunk
+        return []
     return turns[-1][1]
 
 
@@ -360,8 +368,10 @@ def _earlier_turns(rows: list[dict], mine: set[int], turn_id: str, root_turn_id:
             current = _root_turn(_payload(row)) or own
             if current not in (turn_id, root_turn_id):
                 found.add(current)
-        elif not current and root_turn_id and row.get("type") == "response_item" and _payload(row).get("type") in ("message", "reasoning", "agent_message", *_CALLS):
-            found.add("?")
+        elif not current and row.get("type") == "response_item":
+            payload = _payload(row)
+            if payload.get("role") in ("user", "assistant") or payload.get("type") in ("reasoning", "agent_message", *_CALLS, "function_call_output", "custom_tool_call_output"):
+                found.add("?")
     return sorted(found)
 
 
@@ -375,7 +385,11 @@ def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_
     """
     rows = _records(path, since_ms, _is_compaction, _pins)
     meta = next((_payload(row) for row in rows if row.get("type") == "session_meta"), {})
-    agent_path = str(meta.get("agent_path") or "")
+    source = meta.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    spawn = spawn if isinstance(spawn, dict) else {}
+    agent_path = str(meta.get("agent_path") or spawn.get("agent_path") or "")
     base = meta.get("base_instructions") if isinstance(meta.get("base_instructions"), dict) else {}
     instructions = str(base.get("text") or "")
     chunk = _turn_rows(rows, turn_id, prompt, root_turn_id)
@@ -384,6 +398,7 @@ def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_
     thread = {
         "task": "",
         "task_name": agent_path.rsplit("/", 1)[-1],
+        "parent_agent_id": str(spawn.get("parent_thread_id") or ""),
         "model": model,
         "steps": [],
         "spawned": {},
@@ -391,11 +406,9 @@ def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_
         "instructions": instructions,
         "replay_turns": _earlier_turns(rows, mine, turn_id, root_turn_id),
     }
-    by_record = not any(_usage(row) is not None and row.get("type") != "token_usage_record" for row in chunk)
     history = _History()
     step = _new_step()
     last_input = None
-    last_total = None
     for row in rows:
         payload = _payload(row)
         kind = str(payload.get("type") or "")
@@ -418,37 +431,25 @@ def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_
             if flushed is not None and id(row) in mine and step["input"] is not None and step["output"] is None:
                 step["output"] = flushed
         if id(row) not in mine:
-            if kind == "token_count":
-                last_total = (payload.get("info") or {}).get("total_token_usage") if isinstance(payload.get("info"), dict) else last_total
             continue
         stamp = _stamp(row)
         usage = _usage(row)
-        if kind == "token_count" and usage is not None:
-            total = payload["info"].get("total_token_usage")
-            # After a compaction Codex repeats the running total with no new request behind it.
-            if total is not None and total == last_total and step["input"] is None:
-                continue
-            last_total = total
-        if usage is not None and is_record == by_record:
-            if is_record and step["input"] is None:
-                # A compaction's request: nothing it wrote is in the model's history, so it is no llm span.
+        if usage is not None:
+            if step["input"] is None:
+                # A duplicate token_count or compaction has no new model output.
                 continue
             output = history.flush()
             if output is not None:
                 step["output"] = output
-            if step["input"] is None:
-                step["input"] = list(history.messages)
-                step["tools"] = history.tools
+            if is_record:
+                step["response_id"] = payload.get("response_id")
+                step["model"] = payload.get("model")
             step["usage"] = usage
             step["end_ms"] = step["end_ms"] or stamp
             step["start_ms"] = step["start_ms"] if step["start_ms"] is not None else last_input
             thread["steps"].append(step)
             step = _new_step()
             last_input = stamp
-        elif is_record:
-            # The request finished here. Its token_count waits for the tool outputs. A compaction request has no output.
-            if step["input"] is not None:
-                step["end_ms"] = step["end_ms"] or stamp
         elif kind == "task_complete":
             thread["complete"] = True
         elif kind == "task_started":
@@ -487,7 +488,7 @@ def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_
                 call = _call(payload)
                 step["tool_calls"].append(call)
                 step["call_ms"][call["id"]] = (stamp, stamp)
-    # Rows after the last token_count belong to a request still running. A later send picks it up.
+    # A later send can pick up requests that have no usage record yet.
     return thread
 
 
@@ -514,13 +515,15 @@ def _model_events(thread: dict, seed: dict, agent_id: str, model: str) -> list[d
             "event": "model",
             "session_id": seed.get("session_id"),
             "turn_id": seed.get("turn_id"),
-            "model": model,
+            "model": step.get("model") or model,
             "provider": "openai",
             "output": step["text"],
             "tool_calls": step["tool_calls"],
             "tool_results": step["tool_results"],
             "usage": usage,
         }
+        if step.get("response_id"):
+            item["response_id"] = step["response_id"]
         if step["received"]:
             item["received"] = step["received"]
         if step["input"] is not None:
@@ -535,6 +538,8 @@ def _model_events(thread: dict, seed: dict, agent_id: str, model: str) -> list[d
                 item["system_instructions"] = instructions
         if agent_id:
             item["agent_id"] = agent_id
+            if thread["parent_agent_id"]:
+                item["parent_agent_id"] = thread["parent_agent_id"]
         end = step["end_ms"] if step["end_ms"] is not None else step["start_ms"]
         if step["start_ms"] is not None:
             item["start_ts"] = step["start_ms"]
@@ -562,13 +567,25 @@ def _swap_models(events: list[dict], agent_id: str, fresh: list[dict]) -> list[d
     def hook_model(event: dict) -> bool:
         return str(event.get("agent_id") or "") == agent_id and event.get("event") in ("model", "model_start")
 
+    # A failed attempt might have no rollout row. The final response can arrive before its usage row, too.
+    responses = {item["response_id"]: item for item in fresh if item.get("response_id")}
+    missing = []
+    for event in events:
+        if not hook_model(event) or event["event"] != "model":
+            continue
+        response_id = event.get("response_id")
+        if response_id in responses:
+            if event.get("is_error"):
+                responses[response_id]["is_error"] = True
+        elif event.get("is_error") or (response_id and len(responses) == len(fresh)):
+            missing.append(event)
+    if missing:
+        fresh = sorted([*fresh, *missing], key=lambda event: event.get("ts") or 0)
     at = next((index for index, event in enumerate(events) if hook_model(event)), None)
     kept = [event for event in events if not hook_model(event)]
-    if at is not None:
-        at -= sum(1 for event in events[:at] if hook_model(event))
-    elif agent_id:
+    if at is None and agent_id:
         at = next((index + 1 for index, event in enumerate(kept) if str(event.get("agent_id") or "") == agent_id and event.get("event") == "subagent_start"), len(kept))
-    else:
+    elif at is None:
         at = len(kept)
     return kept[:at] + fresh + kept[at:]
 
@@ -587,9 +604,11 @@ def enrich_codex_events(
     path_value = next((event.get("transcript_path") for event in main if event.get("transcript_path")), "")
     parent_path = Path(str(path_value)) if path_value else None
     turn_id = str(seed.get("turn_id") or "")
+    if turn_id == seed.get("session_id"):
+        turn_id = ""
     prompt = next((str(event.get("prompt")) for event in main if event.get("event") == "turn_start" and event.get("prompt")), "")
     model = next((str(event.get("model")) for event in main if event.get("model")), "")
-    hook_models = sum(1 for event in main if event.get("event") == "model")
+    hook_models = sum(1 for event in main if event.get("event") == "model" and not event.get("is_error"))
     since = min((int(event["ts"]) for event in main if isinstance(event.get("ts"), int)), default=None)
     parent = _read(parent_path, turn_id, prompt, attempts, pause, hook_models, since_ms=since) if parent_path else None
 
@@ -615,7 +634,7 @@ def enrich_codex_events(
     for agent_id in agents:
         mine = [event for event in source if str(event.get("agent_id") or "") == agent_id]
         stopped = any(event.get("event") == "subagent_end" for event in mine)
-        want = sum(1 for event in mine if event.get("event") == "model")
+        want = sum(1 for event in mine if event.get("event") == "model" and not event.get("is_error"))
         child_path = _child_path(source, agent_id, parent_path)
         child = _read(child_path, "", "", attempts if stopped else 1, pause, want, root_turn_id=turn_id) if child_path else None
         name = (child["task_name"] if child else "") or names.get(agent_id, "")
@@ -639,19 +658,33 @@ def enrich_codex_events(
             out = _swap_models(out, agent_id, fresh)
             windows[agent_id] = {call_id: span for step in child["steps"] for call_id, span in step["call_ms"].items()}
 
-    starts = {(str(event.get("agent_id") or ""), str(event.get("tool_call_id") or "")): event.get("ts") for event in source if event.get("event") == "tool_start"}
-    hooked = {str(event.get("tool_call_id") or "") for event in source if event.get("event") in ("tool", "tool_start")}
+    scripts = set()
     for event in out:
-        if event.get("event") != "tool":
+        if event.get("event") != "model":
+            continue
+        # The same response can arrive through a hook first and a more precise rollout timestamp later.
+        if event.get("response_id"):
+            event["message_id"] = text_id(str(event["response_id"]))
+        for call in event.get("tool_calls") or []:
+            if call.get("name") == "exec":
+                scripts.add((str(event.get("agent_id") or ""), call["id"]))
+
+    starts = {(str(event.get("agent_id") or ""), str(event.get("tool_call_id") or "")): event.get("ts") for event in source if event.get("event") == "tool_start"}
+    hooked = {(str(event.get("agent_id") or ""), str(event.get("tool_call_id") or "")) for event in source if event.get("event") == "tool"}
+    for event in out:
+        if event.get("event") not in ("tool_start", "tool"):
             continue
         agent = str(event.get("agent_id") or "")
-        started = starts.get((agent, str(event.get("tool_call_id") or ""))) or event.get("ts")
+        own = str(event.get("tool_call_id") or "")
+        if own in windows.get(agent, {}):
+            continue
+        started = starts.get((agent, own)) or event.get("ts")
         for call_id, (begin, end) in windows.get(agent, {}).items():
             # A code-mode exec call runs its shell commands. Each command has its own hook.
-            if call_id not in hooked and begin is not None and started is not None and begin <= int(started) <= (end or begin):
+            if (agent, call_id) in scripts and begin is not None and started is not None and begin <= int(started) <= (end or begin):
                 event["parent_call_id"] = call_id
                 break
-    nested = {(str(event.get("agent_id") or ""), str(event.get("parent_call_id"))) for event in out if event.get("parent_call_id")}
+    nested = {(str(event.get("agent_id") or ""), event["parent_call_id"]) for event in out if event.get("event") == "tool" and event.get("parent_call_id")}
 
     extra = []
     for event in out:
@@ -660,9 +693,9 @@ def enrich_codex_events(
         agent = str(event.get("agent_id") or "")
         for call in event.get("tool_calls") or []:
             call_id = str(call.get("id") or "")
-            if not call_id or call_id in hooked or (agent, call_id) in nested:
+            if not call_id or (agent, call_id) in hooked or (agent, call_id) in nested:
                 continue
-            hooked.add(call_id)
+            hooked.add((agent, call_id))
             result = next((item.get("response") for item in event.get("tool_results") or [] if str(item.get("id") or "") == call_id), "")
             begin, end = windows.get(agent, {}).get(call_id, (event["start_ts"], event.get("end_ts")))
             tool = {
