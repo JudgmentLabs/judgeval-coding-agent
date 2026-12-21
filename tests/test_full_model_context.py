@@ -504,6 +504,26 @@ class ClaudeTest(Shared):
         for broken in ("negative", "x", "y"):  # a negative keep, a cycle
             self.assertIsNone(found[broken]["messages"])
 
+    def test_reused_call_ids_do_not_copy_child_results_to_the_parent(self) -> None:
+        directory = self.tmpdir()
+        paths = {}
+        for agent in ("main", "child"):
+            side = {"isSidechain": True, "agentId": agent} if agent == "child" else {}
+            rows = [
+                _prompt("u", "p", "read", 1),
+                _assistant("a", "r", {"type": "tool_use", "id": "same", "name": "Read", "input": {"path": agent}}, "tool_use", 2),
+                _result("v", "p", "same", agent + " result", 3),
+                _assistant("b", "s", {"type": "text", "text": "done"}, "end_turn", 4),
+            ]
+            paths[agent] = str(_jsonl(directory / f"{agent}.jsonl", [{**row, **side} for row in rows]))
+        base = {"harness": "claude-code", "session_id": "session", "turn_id": "p", "transcript_path": paths["main"]}
+        tool = {**base, "event": "tool", "tool_call_id": "same", "tool_name": "Read"}
+        events = enrich_claude_events([
+            {**base, "event": "turn_start", "prompt": "read", "ts": T0 + 1000},
+            tool, {**tool, "agent_id": "child", "agent_transcript_path": paths["child"]},
+        ], attempts=1)
+        self.assertEqual([e["tool_output"] for e in events if e["event"] == "tool"], ["main result", "child result"])
+
     def test_a_subagent_replays_no_earlier_turn_of_the_main_thread(self) -> None:
         """Requests name the earlier turns they replay. A subagent's file holds only the task this turn gave it."""
         directory = self.tmpdir()

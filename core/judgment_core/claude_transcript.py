@@ -686,7 +686,7 @@ def enrich_claude_events(
     if turn_id and turn_id == session_id:
         turn_id = ""
     added: list[dict] = []
-    results: dict[str, str] = {}
+    results: dict[str, dict[str, str]] = {}
     seed = events[0] if events else (source[0] if source else {})
     # A late flush rebuilds the turn, so the main requests have to be in that
     # payload too. Otherwise the resent root starts at the hook time and the
@@ -706,8 +706,8 @@ def enrich_claude_events(
             for item in _assistant_after(rows, prompt, anchor_ms=_as_int(anchor), end_ms=_as_int(end_ms), turn_id=turn_id)
             if not item.get("agent_id")
         ]
-        results.update(_tool_results(rows))
-        _attach_results(assistants, {**_agent_answers(assistants, source), **results})
+        results[""] = _tool_results([row for row in rows if not row.get("isSidechain")])
+        _attach_results(assistants, {**_agent_answers(assistants, source), **results[""]})
         _add_context(rows, assistants, turn_id, main=True)
         first_main = True
         for assistant in assistants:
@@ -772,16 +772,15 @@ def enrich_claude_events(
             else item
             for item in events
         ]
-        sub_results = _tool_results(sub_rows)
-        results.update(sub_results)
-        _attach_results(groups, sub_results)
+        results[agent_id] = _tool_results([row for row in sub_rows if not row.get("agentId") or row["agentId"] == agent_id])
+        _attach_results(groups, results[agent_id])
         _add_context(sub_rows, groups, turn_id, main=False)
         for index, assistant in enumerate(groups):
             assistant["agent_id"] = assistant.get("agent_id") or agent_id
             added.append(_model_event(seed, assistant, prompt=task if index == 0 else ""))
     if not added:
         return events
-    return [_as_seen(event, results) for event in events] + added
+    return [_as_seen(event, results.get(str(event.get("agent_id") or ""), {})) for event in events] + added
 
 
 def _as_seen(event: dict, results: dict[str, str]) -> dict:

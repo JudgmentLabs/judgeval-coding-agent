@@ -8,7 +8,13 @@ One user request and its answer are one trace. A follow-up request is a new trac
 
 The root span is named `<harness> turn`, for example `claude-code turn`. Its kind is `agent`. Its `judgment.input` and `judgment.output` are the prompt and the final answer as plain text. Model, tool, and subagent spans sit under the root.
 
-Every span carries `judgment.session_id` and `gen_ai.conversation.id`. Judgment groups traces into a session from the root's `judgment.session_id`.
+Every span in a trace has the same `judgment.session_id`. Judgment uses this ID to group the traces in a session.
+
+Conversation View uses `gen_ai.conversation.id` to group model calls that share one history. The main agent uses the session ID. Each subagent has a separate ID derived from the harness, session ID, and agent ID. The ID stays the same when the agent resumes or the sender retries a turn.
+
+The subagent span and its model, tool, and thought spans share that conversation ID. The trace tree shows the immediate parent when the agent reports it. The root is the parent if a link is absent or invalid. A subagent task and summary alone do not create a model call.
+
+A tool span uses `gen_ai.tool.call.id` to identify the call that requested the work. Several commands in a single model call can share that ID. Use the conversation ID and the call ID together. A model span can also carry `gen_ai.response.id` when the provider reports it.
 
 Every span, subagent spans included, carries `judgment.customer_user_id`, the person who ran the session. It is `JUDGMENT_CUSTOMER_USER_ID` when set, from the environment or the credentials file, else `git config --global user.email`. With neither, spans have no `judgment.customer_user_id`. In Claude Code, Codex, Cursor, and Pi, the session's first traced event reads it and every turn of the session keeps it, so a change applies from the next session. Hermes reads it again every few seconds as it rereads the project settings, so a change applies to its next turn; it reads the git email once per Hermes process. It is kept under every `capture` mode. Redaction treats it as a label: no built-in rule matches an email address, so it is sent as it is unless a project's own `redactPatterns` match it. It is redacted before it is written to disk, under every `capture` mode. When redaction fails for an event, that event has no `judgment.customer_user_id`.
 
@@ -86,6 +92,6 @@ A turn waits for its subagents to finish, for up to 10 minutes. A turn that neve
 
 Secrets are redacted twice: by the hook, before an event reaches the queue, and by the sender, after it reads transcript text. Both use the rules in `core/bin/redact-rules.json`, joined with the project's own from `.judgment/tracing.json` the same way.
 
-The hook starts the sender in the background and waits, at most about 40 ms, until `/proc` shows it outside the hook's process group, so an agent that kills that group the moment the hook returns does not kill the sender. With job control (bash, zsh, and macOS's `/bin/sh`) that holds before `&` returns. Under dash it is `setsid(1)`, usually within a millisecond; without `setsid(1)` the sender calls `setsid()` as Python starts. When no acknowledgement comes in time, a second sender is started by bash with job control. Without bash, a sender killed with the agent leaves its turns on disk for the next one to send.
+The sender must leave the process group before the agent stops its hooks. Job control puts the sender in a separate group. On Linux, the hook checks `/proc` for up to 40 ms. If the check times out, the hook tries a second sender with Bash job control. Without job control or `/proc`, a Python process starts the sender in a new session before the hook returns.
 
 A turn being sent stays on disk until the send succeeds, so a crash or a failed send retries the whole turn on the next run. A large turn goes out in several compressed requests, with the root last. A turn the server rejects as invalid is skipped, and a request it rejects as too large is split until only the spans it refuses on their own are dropped. Both are noted in `flush.log` and never hold back later turns.

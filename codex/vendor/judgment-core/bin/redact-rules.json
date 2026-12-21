@@ -432,6 +432,8 @@
       "interrupted": "keep",
       "hidden": "keep",
       "agent_id": "keep",
+      "parent_agent_id": "keep",
+      "response_id": "label",
       "agent_type": "label",
       "bind_agent": "keep",
       "bind_task": "keep",

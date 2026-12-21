@@ -1035,7 +1035,8 @@ def _blanked(events: list[dict], rs: Ruleset) -> list[tuple[dict, list[dict]]]:
                 return seen[memo]
         return None
 
-    hits: dict[str, str] = {}  # call id -> rule
+    # A parent and its children can each have a call with the same ID.
+    hits: dict[tuple[str, str], str] = {}
     found = False
     for event in events:
         for _field, is_result, call_id, name, holder, keys in _call_sites(event):
@@ -1043,7 +1044,7 @@ def _blanked(events: list[dict], rs: Ruleset) -> list[tuple[dict, list[dict]]]:
             if rule:
                 found = True
                 if isinstance(call_id, str) and call_id:
-                    hits.setdefault(call_id, rule)
+                    hits.setdefault((str(event.get("agent_id") or ""), call_id), rule)
     if not found:
         return [(event, []) for event in events]
     out = []
@@ -1052,7 +1053,7 @@ def _blanked(events: list[dict], rs: Ruleset) -> list[tuple[dict, list[dict]]]:
         event = copy.deepcopy(event)
         counts: Counter = Counter()
         for field, is_result, call_id, name, holder, keys in _call_sites(event):
-            rule = hits.get(call_id) if isinstance(call_id, str) else None
+            rule = hits.get((str(event.get("agent_id") or ""), call_id)) if isinstance(call_id, str) else None
             if not rule and not is_result:
                 rule = judge(name, holder, keys)
             if not rule and field == "tool_output":

@@ -30,7 +30,7 @@ The shared code lives in `core/`. Each plugin carries a copy of it under `<agent
 4. Try the change in the agent you touched, against a Judgment project of your own. Each agent's README has a "Try it from the CLI" section.
 5. Open a pull request against `main`. CI runs the tests, and checks that every vendored copy matches `core/` and that every manifest has the same version.
 
-A change to `codex/hooks/hooks.json` or `claude-code/hooks/hooks.json` makes Codex users approve the hooks again. Say so in the pull request.
+If you change a hook definition or plugin files, check hook trust in Codex. A new content hash can require approval even if `hooks.json` stays the same. Note this in the pull request.
 
 ## Release
 

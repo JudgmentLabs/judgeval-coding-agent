@@ -412,7 +412,12 @@ case $- in
     [ -z "$own" ] || acknowledged && exit 0
     ;;
   *)
-    if command -v setsid >/dev/null 2>&1; then
+    if [ -z "$own" ]; then
+      # Without job control or /proc, wait for the child to enter a new session before the hook exits.
+      python3 -c 'import subprocess, sys
+subprocess.Popen([sys.executable, "-m", "judgment_core.flush", "--detach"], start_new_session=True)' >>"$LOG" 2>&1 </dev/null
+      exit 0
+    elif command -v setsid >/dev/null 2>&1; then
       setsid python3 -m judgment_core.flush --detach >>"$LOG" 2>&1 </dev/null &
     else
       python3 -m judgment_core.flush --detach >>"$LOG" 2>&1 </dev/null &
