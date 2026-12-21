@@ -449,6 +449,28 @@ class CodexTest(Shared):
                              _item(_text("assistant", "ok"), 4), _row("token_usage_record", RECORD, 4)])
         self.assertEqual(read_thread(path, turn_id="new")["replay_turns"], ["?"])
 
+    def test_child_replays_the_aborted_launch_only_in_its_input(self) -> None:
+        spawn = {"parent_thread_id": "root", "agent_path": "/root/second"}
+        meta = _row("session_meta", {"id": "second", "source": {"subagent": {"thread_spawn": spawn}}}, 0)
+        launch = {"type": "function_call", "name": "spawn_agent", "arguments": "{}"}
+        rows = [
+            meta, *_opens("root-turn", 1),
+            _item({**launch, "call_id": "first"}, 1), _call_output("first", "started", 1),
+            _item({**launch, "call_id": "second"}, 2),
+            _row("event_msg", {"type": "turn_aborted", "turn_id": "root-turn", "reason": "interrupted"}, 2),
+            _item(_text("developer", "You are the second child."), 2),
+            _row("event_msg", {"type": "task_started", "turn_id": "child", "root_turn_id": "root-turn"}, 3),
+            _item({"type": "agent_message", "content": "NEW_TASK check"}, 3),
+            _item(_text("assistant", "done"), 4), _row("token_usage_record", RECORD, 4),
+        ]
+        path = _jsonl(self.tmpdir() / "child.jsonl", rows)
+        [request] = read_thread(path, root_turn_id="root-turn")["steps"]
+        self.assertEqual([m["role"] for m in request["input"]], ["assistant", "tool", "assistant", "tool", "system", "user"])
+        self.assertEqual([(m["parts"][0]["id"], m["parts"][0]["response"]) for m in request["input"] if m["role"] == "tool"],
+                         [("first", "started"), ("second", "aborted")])
+        self.assertEqual(request["tool_calls"], [])
+        self.assertEqual(request["tool_results"], [])
+
     def test_follow_up_keeps_the_childs_mail_without_counting_parent_work(self) -> None:
         spawn = {"parent_thread_id": "middle", "agent_path": "/root/middle/leaf"}
         meta = _row("session_meta", {"id": "leaf", "source": {"subagent": {"thread_spawn": spawn}}}, 0)

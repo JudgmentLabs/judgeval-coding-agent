@@ -63,6 +63,8 @@ A shell command is one tool span, built from `PreToolUse` and `PostToolUse`. In 
 
 A subagent has a separate conversation in the same session. Its model calls and tools appear under its agent span. The child rollout identifies its parent and can contain a copy of the parent's history. The sender counts only the child's own calls. Follow-up tasks for the same child stay in its conversation. Messages from another agent stay in the order that the recipient received them.
 
+The child can inherit a pending `spawn_agent` call. Codex sends `aborted` as its result in the child's input. The parent keeps the actual launch result. This marker does not indicate a failed launch.
+
 With `multi_agent_v2`, the child can receive encrypted content in a `NEW_TASK` message. The sender substitutes `[encrypted]` for that content. The parent can still record the task text in its tool arguments. Use project redaction rules for sensitive text.
 
 A background child can finish after the parent turn ends. When the child is already running at `Stop`, the turn waits and is sent once, with the child, after the child stops. When the child starts after `Stop`, the turn is sent at `Stop` and sent again as the child reports, on the same trace with a higher `judgment.update_id`.
