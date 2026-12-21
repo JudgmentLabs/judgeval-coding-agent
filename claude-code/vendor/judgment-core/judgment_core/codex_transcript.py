@@ -312,6 +312,13 @@ class _History:
             # Older Codex keeps only a summary. The messages around it are not recorded.
             self.messages.append(text_message("user", str(payload["message"])))
 
+    def close_inherited_launch(self) -> None:
+        # Codex sends this result to the child but writes only turn_aborted in the copied rollout.
+        pending = [call["id"] for call in self.calls if call["name"] == "spawn_agent" and call["id"]]
+        if pending:
+            self.flush()
+            self.messages.extend(tool_message(call_id, "aborted") for call_id in pending)
+
 
 def _is_compaction(row: dict) -> bool:
     """Where the model's history restarts."""
@@ -415,6 +422,8 @@ def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_
         is_record = row.get("type") == "token_usage_record"
         if row.get("type") == "compacted":
             history.compact(payload)
+        elif spawn and row.get("type") == "event_msg" and kind == "turn_aborted" and id(row) not in mine:
+            history.close_inherited_launch()
         elif is_record:
             # The request finished here, so its output is complete.
             output = history.flush()
