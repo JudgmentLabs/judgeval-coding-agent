@@ -57,6 +57,7 @@ class HookCase(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.server.shutdown()
+        cls.server.server_close()
 
     def setUp(self) -> None:
         Collector.statuses, Collector.bodies = [], []

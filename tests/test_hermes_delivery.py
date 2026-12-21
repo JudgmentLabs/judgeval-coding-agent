@@ -309,10 +309,12 @@ class Fork(Case):
                 raise TimeoutError("spawn not released")
             return real(*args, **kwargs)
 
-        with plugin_env(self.sb) as (plugin, ctx):
+        # The Popen mock must pause the helper. A Git email lookup can signal it before either pipe exists.
+        with plugin_env(self.sb, JUDGMENT_CUSTOMER_USER_ID="test-user") as (plugin, ctx):
             with mock.patch.object(spooler.subprocess, "Popen", paused), mock.patch.object(spooler.os, "pipe", recording_pipe):
                 fire_all(ctx, self.simple(new_session_id(), "parent").events, plugin)
                 self.assertTrue(entered.wait(5))
+                self.assertEqual(len(pipes), 2)
                 timer = threading.Timer(0.05, release.set)
                 timer.start()
                 pid = os.fork()
