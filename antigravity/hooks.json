@@ -1,0 +1,29 @@
+{
+  "judgment-tracing": {
+    "PreInvocation": [
+      {"type": "command", "command": "./vendor/judgment-core/bin/judgment-hook --map ./map.jq --block antigravity"}
+    ],
+    "PostInvocation": [
+      {"type": "command", "command": "./vendor/judgment-core/bin/judgment-hook --map ./map.jq --block antigravity"}
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type": "command", "command": "./vendor/judgment-core/bin/judgment-hook --map ./map.jq --block antigravity"}
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {"type": "command", "command": "./vendor/judgment-core/bin/judgment-hook --map ./map.jq --block antigravity"}
+        ]
+      }
+    ],
+    "Stop": [
+      {"type": "command", "command": "./vendor/judgment-core/bin/judgment-hook --map ./map.jq --block antigravity"}
+    ]
+  }
+}

@@ -18,7 +18,7 @@ _OLD_RUN = 50
 
 
 def _ms(row: dict) -> int | None:
-    value = row.get("timestamp")
+    value = row.get("timestamp") or row.get("created_at")
     if not isinstance(value, str):
         return None
     try:

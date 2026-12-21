@@ -2,7 +2,7 @@
 # Record one agent event and return. Routing and export happen later, in the flusher.
 # Always exits 0. A failure here must not stop the agent.
 #
-#   judgment-hook --map FILE --event NAME --block claude|codex|cursor
+#   judgment-hook --map FILE --event NAME --block claude|codex|cursor|antigravity
 #                                  map the agent's payload with one jq
 #   judgment-hook --raw            an event the extension already prepared (Pi)
 
@@ -33,7 +33,10 @@ done
 
 # Cursor blocks the action when a permission hook prints nothing or invalid JSON.
 # Answer allow on every exit, even when tracing is off or this script fails.
-if [ "$BLOCK" = "cursor" ]; then
+if [ "$BLOCK" = "antigravity" ]; then
+  # A native plugin hook must return a JSON object even if the project does not trace.
+  trap 'printf "%s\n" "{}"; exit 0' EXIT INT TERM
+elif [ "$BLOCK" = "cursor" ]; then
   case $EVENT_NAME in
     preToolUse|subagentStart) trap 'printf "%s\n" "{\"permission\":\"allow\"}"; exit 0' EXIT INT TERM ;;
     sessionStart)
@@ -51,6 +54,10 @@ payload=$(cat) || exit 0
 [ -n "$payload" ] || exit 0
 
 judgment_field "$payload" cwd
+if [ "$BLOCK" = "antigravity" ] && [ -z "$JR" ]; then
+  # A workspace-free session runs the hook in the plugin directory.
+  exit 0
+fi
 if [ -z "$JR" ]; then
   # Cursor sends workspace_roots, not cwd, and the desktop app runs most hooks outside the project.
   case $payload in
@@ -69,7 +76,9 @@ root=$JR
 opt="$root/.judgment/tracing.json"
 
 session_id=
-for field in session_id parent_conversation_id conversation_id; do
+session_fields="session_id parent_conversation_id conversation_id"
+if [ "$BLOCK" = "antigravity" ]; then session_fields="rootConversationId conversationId"; fi
+for field in $session_fields; do
   judgment_field "$payload" "$field" && [ -n "$JR" ] && { session_id=$JR; break; }
 done
 [ -n "$session_id" ] || exit 0

@@ -692,6 +692,11 @@ def build_request(
                         break
         if event.get("output") and event.get("event") in ("subagent_end", "model"):
             slot["output"] = _text(event.get("output"))
+        # Antigravity can finish the parent after a message and never send a child Stop.
+        if harness == "antigravity" and event.get("tool_name") == "send_message" and event.get("event") == "tool" and not event.get("is_error"):
+            args = event.get("tool_input")
+            if isinstance(args, dict) and args.get("Message"):
+                slot["output"] = _text(args["Message"])
 
     has_work = any(
         event.get("event") in ("model", "tool", "thought", "turn_start", "turn_end", "subagent_start", "subagent_end", "subagent_prompt")
@@ -759,6 +764,12 @@ def build_request(
         model = _catalog_model(str(event.get("model") or ""))
         if model.lower() in _UNPRICED_MODELS and concrete_model:
             model = _catalog_model(concrete_model)
+        # Antigravity adds the effort level to the Gemini model ID. Judgment prices the base model.
+        catalog = model
+        if harness == "antigravity":
+            gemini = re.fullmatch(r"(gemini-[a-z0-9.-]+)-(?:low|medium|high|xhigh|max)", model)
+            if gemini:
+                catalog = "gemini/" + gemini.group(1)
         provider = _provider(model, harness, str(event.get("provider") or ""))
         own_prompt = _text(event.get("prompt"))
         own_output = _text(event.get("output"))
@@ -767,7 +778,7 @@ def build_request(
             ("judgment.span_kind", "llm"),
             ("judgment.session_id", session_id),
             ("gen_ai.conversation.id", conversations[agent_id]),
-            ("judgment.llm.model", model),
+            ("judgment.llm.model", catalog),
             ("judgment.llm.provider", provider),
             ("gen_ai.operation.name", "chat"),
             ("gen_ai.request.model", model),
@@ -979,7 +990,8 @@ def build_request(
                 }
             )
             begin = stamp
-    elif not failed and not model_events and (prompt or final or tokenized) and ((harness == "cursor" and tokenized) or (harness != "cursor" and (named or found_usage))):
+    elif (not failed and not model_events and (prompt or final or tokenized)
+          and ((harness == "cursor" and tokenized) or (harness not in ("cursor", "antigravity") and (named or found_usage)))):
         model_events = [
             {
                 "event": "model",

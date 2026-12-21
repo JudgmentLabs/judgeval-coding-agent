@@ -49,6 +49,7 @@ from typing import Iterable
 from pathlib import Path
 
 from judgment_core import redact
+from judgment_core.antigravity_transcript import enrich_antigravity_events
 from judgment_core.assemble import Fold, turn_key
 from judgment_core.claude_transcript import enrich_claude_events
 from judgment_core.codex_transcript import enrich_codex_events
@@ -526,6 +527,8 @@ def _redact_history(history: list[list[dict]], rs: redact.Ruleset, redactor: _Re
 
 
 def _enrich(events: list[dict]) -> list[dict]:
+    if events and events[0].get("harness") == "antigravity":
+        return enrich_antigravity_events(events)
     return enrich_cursor_events(enrich_codex_events(enrich_claude_events(events)))
 
 

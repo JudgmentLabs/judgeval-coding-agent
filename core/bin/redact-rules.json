@@ -326,6 +326,10 @@
     },
     "tools": {
       "exec": {"input": "command"},
+      "read_file": {"Path": "path"},
+      "write_file": {"Path": "path"},
+      "edit_file": {"Path": "path"},
+      "run_command": {"CommandLine": "command"},
       "grep": {"glob": "path"},
       "glob": {"pattern": "path"},
       "find": {"pattern": "path"}

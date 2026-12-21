@@ -14,6 +14,7 @@ import json
 import re
 from pathlib import Path
 
+from judgment_core.antigravity_transcript import wake_sender
 from judgment_core.identity import text_id
 
 _EMPTY = {
@@ -138,7 +139,9 @@ class Fold:
         if harness == "cursor":
             event = self._cursor_turn(event)
         routed = bool(event.get("agent_id") or event.get("bind_agent") or event.get("bind_task") or harness == "cursor" or kind == "subagent_start")
-        if routed:
+        if harness == "antigravity":
+            self._antigravity_turn(event)
+        elif routed:
             event = self._route_child(event)
 
         if kind == "session_end" and event.get("session_id") != session:
@@ -205,6 +208,35 @@ class Fold:
             if event.get(field):
                 end[field] = event[field]
         return [end]
+
+    def _antigravity_turn(self, event: dict) -> None:
+        """Only the first invocation names the turn. A child can still report after the parent stops."""
+        session = event["session_id"]
+        if event["event"] == "turn_start":
+            # The CLI can restart the parent at invocation zero with the previous user prompt.
+            previous = self.s["bg"].get(session)
+            if previous:
+                sender = wake_sender(event)
+                if sender and self.s["binds"].get(_key(session, sender)) == previous:
+                    event["turn_id"] = previous
+                    event.pop("prompt", None)
+            return
+        agent = event.get("agent_id")
+        turn = self.s["open"].get(session)
+        if agent:
+            key = _key(session, agent)
+            if event["event"] == "subagent_start" and turn:
+                self.s["binds"].setdefault(key, turn)
+            turn = self.s["binds"].get(key)
+        if not turn:
+            return
+        event["turn_id"] = turn
+        if event.get("bind_agent"):
+            self.s["binds"][_key(session, event["bind_agent"])] = turn
+        if event["event"] == "turn_end":
+            self.s["open"].pop(session, None)
+            if event.get("background"):
+                self.s["bg"][session] = turn
 
     def _cursor_turn(self, event: dict) -> dict:
         """One Cursor request is one turn.
