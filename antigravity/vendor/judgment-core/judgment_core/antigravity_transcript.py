@@ -7,12 +7,12 @@ from pathlib import Path
 
 from judgment_core.rows import records
 
-_MESSAGE = re.compile(r"\[Message\] timestamp=\S+ sender=([A-Za-z0-9_-]+) priority=\S+ content=(.*?)</SYSTEM_MESSAGE>", re.S)
+_MESSAGE = re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\] timestamp=\S+ sender=([A-Za-z0-9_-]+) priority=\S+ content=(.*?)</SYSTEM_MESSAGE>", re.S)
 
 
 def _steps(events: list[dict]) -> dict[int, dict]:
     path = next((e["transcript_path"] for e in events if e.get("transcript_path")), "")
-    if not path:
+    if not isinstance(path, str) or not path:
         return {}
     transcript = Path(path)
     conversation = events[0].get("agent_id") or events[0]["session_id"]
@@ -24,13 +24,18 @@ def _steps(events: list[dict]) -> dict[int, dict]:
     return {row["step_index"]: row for row in rows if isinstance(row.get("step_index"), int)}
 
 
+def _step_index(event: dict) -> int | None:
+    step = event.get("message_id")
+    return int(step) if isinstance(step, str) and len(step) <= 16 and step.isdecimal() else None
+
+
 def wake_sender(event: dict) -> str:
     """Only a message at this exact step can resume a background turn."""
-    step = event.get("message_id")
-    if not isinstance(step, str) or not step.isdecimal():
+    step = _step_index(event)
+    if step is None:
         return ""
-    row = _steps([event]).get(int(step), {})
-    if row.get("type") != "SYSTEM_MESSAGE":
+    row = _steps([event]).get(step, {})
+    if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM":
         return ""
     match = _MESSAGE.search(str(row.get("content") or ""))
     return match.group(1) if match else ""
@@ -43,7 +48,7 @@ def _response(rows: dict[int, dict], step: int) -> tuple[dict, list[str]]:
         row = rows[step]
         if row.get("type") == "PLANNER_RESPONSE" and row.get("source") == "MODEL":
             return row, messages
-        if row.get("type") != "SYSTEM_MESSAGE":
+        if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM":
             break
         text = row.get("content")
         if isinstance(text, str) and _MESSAGE.search(text):
@@ -54,6 +59,8 @@ def _response(rows: dict[int, dict], step: int) -> tuple[dict, list[str]]:
 
 def _model_fields(row: dict) -> dict:
     out = {}
+    if isinstance(row.get("model"), str) and row["model"]:
+        out["model"] = row["model"]
     if isinstance(row.get("content"), str):
         out["output"] = row["content"]
     if isinstance(row.get("thinking"), str) and row["thinking"]:
@@ -105,13 +112,16 @@ def _enrich_agent(events: list[dict], launch: dict) -> None:
             if calls:
                 event["tool_calls"] = list(calls.values())
                 calls = {}
-            row, messages = _response(rows, int(event["message_id"]))
+            step = _step_index(event)
+            if step is None:
+                continue
+            row, messages = _response(rows, step)
             event.update(_model_fields(row))
             if child is not None and messages and first_request:
-                initial = _MESSAGE.search(messages.pop(0))
-                child["prompt"] = child.get("prompt") or initial.group(2).rstrip()
-                if initial.group(1) != child["session_id"] and not child.get("parent_agent_id"):
-                    child["parent_agent_id"] = initial.group(1)
+                initial = _MESSAGE.search(messages[0])
+                if initial and initial.group(1) == (child.get("parent_agent_id") or child["session_id"]):
+                    messages.pop(0)
+                    child["prompt"] = child.get("prompt") or initial.group(2).rstrip()
             first_request = False
             if messages:
                 event["received"] = messages
@@ -119,11 +129,23 @@ def _enrich_agent(events: list[dict], launch: dict) -> None:
 
 def enrich_antigravity_events(events: list[dict]) -> list[dict]:
     """Keep callback order across agents. Each conversation has independent step numbers."""
-    out = [dict(event) for event in events]
-    launches = {e["bind_agent"]: e for e in out if e.get("bind_agent") and e.get("tool_name") == "invoke_subagent"}
+    out = []
+    seen = set()
+    launches = {}
     agents = {}
-    for event in out:
-        agents.setdefault(event.get("agent_id"), []).append(event)
+    for original in events:
+        event = dict(original)
+        agent = event.get("agent_id")
+        native_id = event.get("tool_call_id") or event.get("message_id")
+        if native_id:
+            key = (agent, event["event"], native_id)
+            if key in seen:
+                continue
+            seen.add(key)
+        if event.get("bind_agent") and event.get("tool_name") == "invoke_subagent":
+            launches[event["bind_agent"]] = event
+        out.append(event)
+        agents.setdefault(agent, []).append(event)
     for agent, group in agents.items():
         _enrich_agent(group, launches.get(agent, {}))
     return out

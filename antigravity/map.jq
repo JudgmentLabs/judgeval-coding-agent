@@ -1,9 +1,12 @@
 include "prepare";
 
-# A child can start after the parent has stopped. Only the launch result names its conversation in advance.
-def launched_agent:
-  if .toolCall.name == "invoke_subagent" and (.result | type) == "string" then
+# The launch result identifies a new child. A later message can resume the same child.
+def target_agent:
+  if (.error // "") != "" then null
+  elif .toolCall.name == "invoke_subagent" and (.result | type) == "string" then
     (try (.result | capture("\"conversationId\"\\s*:\\s*\"(?<id>[0-9a-fA-F-]{36})\"").id) catch null) // null
+  elif .toolCall.name == "send_message" and (.toolCall.args.Recipient | type) == "string"
+    and (.toolCall.args.Recipient | test("^[0-9a-fA-F-]{36}$")) then .toolCall.args.Recipient
   else null end;
 
 # The invocation number restarts at zero for each prompt. The step index continues across turns.
@@ -23,7 +26,7 @@ def launched_agent:
     | (.initialNumSteps | tostring) as $step
     | if .hookEventName == "PreInvocation" then
         (if .invocationNum == 0 then
-           $base + (if $child then {event: "subagent_start"}
+           $base + (if $child then {event: "subagent_start", message_id: $step}
                     else {event: "turn_start", turn_id: ("step-" + $step), message_id: $step, prompt: (.lastUserInput // "")} end)
          else empty end),
         ($base + {event: "model_start", message_id: $step})
@@ -34,7 +37,7 @@ def launched_agent:
     select((.toolCall.id | type) == "string" and .toolCall.id != "")
     | $base + {tool_name: .toolCall.name, tool_call_id: .toolCall.id, tool_input: (.toolCall.args // {})}
       + (if .hookEventName == "PreToolUse" then {event: "tool_start"}
-         else {event: "tool", is_error: ((.error // "") != ""), bind_agent: launched_agent,
+         else {event: "tool", is_error: ((.error // "") != ""), bind_agent: target_agent,
                tool_output: (if (.error // "") != "" then .error else (.result // "") end)} end)
   elif .hookEventName == "Stop" then
     $base + {

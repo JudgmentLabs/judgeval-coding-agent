@@ -24,7 +24,7 @@ _EMPTY = {
     "spawn": {},  # "session\ttask path" -> spawning turn (Codex v2)
     "child": {},  # Cursor child conversation -> [parent session, parent turn, agent type]
     "task_open": {},  # Cursor session -> [turn, call id] while a Task runs
-    "bg": {},  # Cursor session -> turn a background wake belongs to
+    "bg": {},  # session -> turn that can resume after a background message
     "active": {},  # Cursor session -> current run
     "seq": {},  # Cursor session -> last minted run number
     "done": {},  # Cursor session -> last finished turn
@@ -173,7 +173,7 @@ class Fold:
             return None, ready, extra
 
         key = turn_key(event)
-        if key in self.sent:
+        if key in self.sent and (harness != "antigravity" or kind in ("tool", "model", "subagent_end", "turn_end")):
             ready.append(key)  # a late line for a turn already sent: send it again
         if kind == "turn_end":
             if self.s["closed"].get(key):
@@ -226,12 +226,14 @@ class Fold:
         if agent:
             key = _key(session, agent)
             if event["event"] == "subagent_start" and turn:
-                self.s["binds"].setdefault(key, turn)
+                # A revived child can start before the sender reports the delivery.
+                if key not in self.s["binds"] or wake_sender(event) == session:
+                    self.s["binds"][key] = turn
             turn = self.s["binds"].get(key)
         if not turn:
             return
         event["turn_id"] = turn
-        if event.get("bind_agent"):
+        if event.get("bind_agent") and event["bind_agent"] != session:
             self.s["binds"][_key(session, event["bind_agent"])] = turn
         if event["event"] == "turn_end":
             self.s["open"].pop(session, None)

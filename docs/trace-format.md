@@ -54,13 +54,13 @@ A model call that failed, when the agent reports one (Hermes Agent does), is its
 
 ## Model input
 
-A model span's input is the messages array the model was sent, whole and in order. No message is truncated.
+A model span contains an ordered array of messages. The available history depends on the agent, local records, and capture policy.
 
 - **Claude Code and Codex** read it from the agent's transcript: every earlier message since the session started or was last compacted, including earlier turns' answers, reasoning, tool calls, and results. After a compaction the input restarts from the compacted history. Codex encrypts its compaction summary, so the start of that history holds the user message `[Earlier conversation compacted by Codex; summary is encrypted by OpenAI]` in its place.
 - **Claude Code** requests logged in the transcript are replayed exactly, with the system prompt in `gen_ai.system_instructions` and the tool list in `gen_ai.tool.definitions`. **Codex** sets `gen_ai.system_instructions` from the session's base instructions, and `gen_ai.tool.definitions` when the rollout lists its tools.
 - **Cursor, Pi, Hermes Agent**, and any turn without a usable transcript: every message the session's earlier turns added, then the user prompt, then each tool call and result that came before the request. Those messages are kept next to the turn's file (`<turn>.messages.json`) after it is sent, already redacted under `sanitized`, and are never kept under `metadata`. A turn with no model request keeps its prompt, its tool calls and results, and its final answer. Past 1 MiB of earlier turns' messages, the oldest whole turns are left out and a system message, `[N earlier turns omitted]`, stands in their place.
 
-A tool result is the text the model read, not the agent's raw tool response. The output is the assistant message, including reasoning and tool calls, and, for Claude Code, the stop reason as `finish_reason`. Reasoning is the readable text only. Encrypted reasoning, redacted thinking, and signatures are never sent.
+The sender uses the tool result from the model input when available. Otherwise it uses the hook result. The output contains the assistant message, readable reasoning, and tool calls. Claude Code also reports the stop reason as `finish_reason`. The sender omits encrypted reasoning, redacted thinking, and signatures.
 
 The system prompt, the tool definitions, and the earlier messages are redacted like any other text under `sanitized`, and dropped under `metadata`.
 
@@ -69,6 +69,8 @@ A transcript holds every earlier turn of the session, including turns that were 
 A request the server refuses as too large is split in two and each half sent again. A span the server refuses on its own is dropped alone, and the rest of the turn is still sent.
 
 ## Agent differences
+
+The [Antigravity CLI plugin](../antigravity/README.md) matches model responses to invocation steps. It uses tool hooks and delivered messages to reconstruct the available history. A resumed child keeps a separate history in the same session. Its next request belongs to the trace of the prompt that resumed it. A message to a peer does not count as an answer to the parent.
 
 Judgment counts non-cached input, cache reads, cache writes, output, and reasoning separately. Codex and Claude Code can include reasoning in the output total. The sender subtracts the reported reasoning count from that total for `judgment.usage.output_tokens`. The OpenTelemetry input and output fields keep the inclusive totals. The sender does not estimate an absent reasoning count.
 

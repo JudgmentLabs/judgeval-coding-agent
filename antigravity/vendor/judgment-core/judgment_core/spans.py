@@ -365,7 +365,13 @@ def _thread_io(
             by_id[call_id] = tool
     claimed = {call["id"] for model in models for call in _calls_of(model) if call["id"]}
     # A tool run inside a claimed call, such as a Codex code-mode command, is already in that call's result.
-    pending = [tool for tool in tools if str(tool.get("tool_call_id") or "") not in claimed and str(tool.get("parent_call_id") or "") not in claimed]
+    # Antigravity reports tools before PostInvocation. A late tool must never change the previous response.
+    pending = [
+        tool for tool in tools
+        if tool.get("harness") != "antigravity"
+        and str(tool.get("tool_call_id") or "") not in claimed
+        and str(tool.get("parent_call_id") or "") not in claimed
+    ]
     pending.sort(key=lambda tool: _ms(tool, 0))
     used: set[int] = set()
     seen_calls: set[str] = set()
@@ -556,14 +562,14 @@ def turn_start(events: list[dict]) -> int | None:
 
 
 class Turn(NamedTuple):
-    """One turn's trace, and the messages it added to the main thread.
+    """One trace and the messages it added. A map stores separate histories for resumable children.
 
     ``messages`` is None when the turn's llm inputs came from a transcript:
     the next turn reads its history from the transcript as well.
     """
 
     payload: dict
-    messages: list[dict] | None
+    messages: list[dict] | dict[str, list[dict]] | None
 
 
 def _conversation(role: str, text: str) -> str:
@@ -615,6 +621,7 @@ def build_request(
     *,
     update_id: int | None = None,
     history: list[dict] | None = None,
+    agent_history: dict[str, list[dict]] | None = None,
     redaction: dict | None = None,
 ) -> Turn | None:
     """``history`` is the messages the session's earlier turns added to the main thread, oldest first.
@@ -692,11 +699,6 @@ def build_request(
                         break
         if event.get("output") and event.get("event") in ("subagent_end", "model"):
             slot["output"] = _text(event.get("output"))
-        # Antigravity can finish the parent after a message and never send a child Stop.
-        if harness == "antigravity" and event.get("tool_name") == "send_message" and event.get("event") == "tool" and not event.get("is_error"):
-            args = event.get("tool_input")
-            if isinstance(args, dict) and args.get("Message"):
-                slot["output"] = _text(args["Message"])
 
     has_work = any(
         event.get("event") in ("model", "tool", "thought", "turn_start", "turn_end", "subagent_start", "subagent_end", "subagent_prompt")
@@ -889,13 +891,26 @@ def build_request(
             )
         )
 
+    child_messages = {}
     for agent_id, agent_events in by_agent.items():
         info = meta[agent_id]
         child_parent = agent_spans[agent_id]
         parent_agent = parents.get(agent_id, "")
         agent_models = [timed(event, "model") for event in agent_events if event.get("event") == "model"]
         agent_tools = [event for event in agent_events if event.get("event") == "tool"]
-        agent_io, _ = _thread_io(agent_models, agent_tools, info["prompt"])
+        agent_io, additions = _thread_io(agent_models, agent_tools, info["prompt"], context=(agent_history or {}).get(agent_id))
+        if harness == "antigravity":
+            if additions and agent_models:
+                child_messages[agent_id] = additions
+            # A message can reach the parent before the child reports a final answer.
+            if not info["output"]:
+                for tool in reversed(agent_tools):
+                    args = tool.get("tool_input")
+                    if tool.get("tool_name") != "send_message" or tool.get("is_error") or not isinstance(args, dict):
+                        continue
+                    if args.get("Recipient") == (parent_agent or session_id) and args.get("Message"):
+                        info["output"] = _text(args["Message"])
+                        break
         model_queue = list(agent_models)
         io_at = 0
         for index, event in enumerate(agent_events):
@@ -932,6 +947,7 @@ def build_request(
                 name=label,
                 start_ms=agent_start,
                 end_ms=agent_end,
+                error=any(event.get("is_error") for event in agent_events if event.get("event") == "subagent_end"),
                 attributes=_attrs(
                     [
                         ("judgment.span_kind", "agent"),
@@ -1103,4 +1119,6 @@ def build_request(
             }
         ]
     }
+    if child_messages and turn_messages is not None:
+        return Turn(payload, {"": turn_messages, **child_messages})
     return Turn(payload, turn_messages)

@@ -10,7 +10,7 @@ You can contribute in these ways:
 
 The shared code lives in `core/`. Each plugin carries a copy of it under `<agent>/vendor/judgment-core`, because an agent installs only that plugin's folder.
 
-1. Edit `core/`, or the agent's own folder (`claude-code/`, `codex/`, `cursor/`, `pi/`, `hermes/`).
+1. Edit `core/` or the agent's folder (`antigravity/`, `claude-code/`, `codex/`, `cursor/`, `pi/`, `hermes/`).
 2. Copy `core/` into every plugin:
 
    ```bash

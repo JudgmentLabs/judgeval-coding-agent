@@ -6,6 +6,7 @@
 ## 🧪 Tested with
 
 <!-- Which agents and surfaces you ran this in (CLI, desktop app, IDE), and the trace you checked. -->
+- [ ] Antigravity CLI
 - [ ] Claude Code
 - [ ] Codex
 - [ ] Cursor

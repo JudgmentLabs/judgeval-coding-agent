@@ -152,6 +152,166 @@ class Antigravity(unittest.TestCase):
         self.hook("Stop", fullyIdle=True)
         self.assertEqual(len({s["traceId"] for s in roots(self.flush())}), 2)
 
+    def test_a_revived_child_keeps_its_history_in_the_new_trace(self):
+        child = "33dfae80-3cdf-4216-b803-f17528427292"
+        self.write(planner(1, "first"), planner(3), message(5, child, "20"), planner(6, "22"))
+        self.write(message(0, "parent", "first task"), planner(1, "17"),
+                   message(2, "parent", "add three"), planner(3, "20"), agent=child)
+        self.request(1, prompt="first question")
+        self.request(0, agent=child)
+        self.hook("Stop", child, fullyIdle=True)
+        self.hook("Stop", fullyIdle=True)
+        [before] = roots(self.flush())
+        self.hook("PreInvocation", initialNumSteps=3, invocationNum=0, lastUserInput="new question")
+        tool = {"name": "send_message", "id": "send", "args": {"Recipient": child, "Message": "add three"}}
+        self.hook("PostToolUse", toolCall=tool, result="Message sent.")
+        self.hook("PostInvocation", initialNumSteps=3, invocationNum=0)
+        self.hook("Stop", fullyIdle=False)
+        self.request(2, agent=child)
+        self.hook("Stop", child, fullyIdle=True)
+        self.request(5, prompt="new question")
+        self.hook("Stop", fullyIdle=True)
+        spans = self.flush()
+        self.assertEqual(len({s["traceId"] for s in roots(spans)}), 2)
+        calls = [s for s in spans if attrs(s)["judgment.span_kind"] == "llm" and attrs(s)["gen_ai.conversation.id"] != "parent"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len({attrs(s)["gen_ai.conversation.id"] for s in calls}), 1)
+        self.assertNotEqual(before["traceId"], calls[1]["traceId"])
+        self.assertEqual(attrs(roots(spans)[-1])["judgment.output"], "22")
+        self.assertEqual([m["parts"][0]["content"] for m in json.loads(attrs(calls[1])["judgment.input"])],
+                         ["first task", "17", "add three"])
+        self.assertNotIn("first task", attrs(roots(spans)[-1])["judgment.input"])
+
+    def test_a_peer_delivery_does_not_become_the_answer_to_the_parent(self):
+        self.write(planner(1, "waiting"))
+        self.write(message(0, "parent", "send a message"), planner(1), agent="sender")
+        self.request(1)
+        self.hook("PreInvocation", "sender", initialNumSteps=0, invocationNum=0)
+        self.hook("PostToolUse", "sender", toolCall={"name": "send_message", "id": "mail",
+                  "args": {"Recipient": "other", "Message": "for the peer"}}, result="Message sent.")
+        self.hook("PostInvocation", "sender", initialNumSteps=0, invocationNum=0)
+        self.hook("Stop")
+        spans = self.flush()
+        [sender] = [s for s in spans if attrs(s).get("judgment.agent_id") == "sender"]
+        self.assertNotIn("for the peer", attrs(sender).get("judgment.output", ""))
+        self.assertTrue(any("for the peer" in attrs(s).get("judgment.output", "") for s in spans if attrs(s)["judgment.span_kind"] == "llm"))
+
+    def test_child_history_cannot_cross_project_boundaries(self):
+        self.write(planner(1, "first"), planner(2, "second"))
+        self.write(message(0, "parent", "private task"), planner(1, "private reply"),
+                   message(2, "parent", "current task"), planner(3, "current reply"), agent="worker")
+        self.request(1)
+        self.request(0, agent="worker")
+        self.hook("Stop", "worker")
+        self.hook("Stop")
+        [before] = roots(self.flush())
+        self.sb.env["JUDGMENT_PROJECT_ID"] = "other-project"
+        self.request(2, prompt="new question")
+        self.request(2, agent="worker")
+        self.hook("Stop", "worker")
+        self.hook("Stop")
+        later = [s for s in self.flush() if s["traceId"] != before["traceId"]]
+        self.assertIn("current task", json.dumps(later))
+        self.assertIn("current reply", json.dumps(later))
+        self.assertNotIn("private", json.dumps(later))
+
+    def test_nested_launch_records_the_immediate_parent(self):
+        child = "317cc8b5-032b-4ee5-b082-a2b8b3117d3b"
+        self.write(planner(1, "done"))
+        self.write(message(0, "parent", "delegate"), planner(1), agent="middle")
+        self.write(message(0, "middle", "check"), planner(1, "ready"), agent=child)
+        self.request(1)
+        self.hook("PreInvocation", "middle", initialNumSteps=0, invocationNum=0)
+        task = {"name": "invoke_subagent", "id": "launch", "args": {"Role": "Verifier", "Prompt": "check"}}
+        self.hook("PostToolUse", "middle", toolCall=task, result=json.dumps({"conversationId": child}))
+        self.hook("PostInvocation", "middle", initialNumSteps=0, invocationNum=0)
+        self.request(0, agent=child)
+        self.hook("Stop", child)
+        self.hook("Stop", "middle")
+        self.hook("Stop")
+        agents = {attrs(s)["judgment.agent_id"]: s for s in self.flush() if attrs(s)["judgment.span_kind"] == "agent"}
+        self.assertEqual(agents[child]["name"], "Verifier")
+        self.assertEqual(agents[child]["parentSpanId"], agents["middle"]["spanId"])
+        self.assertEqual(attrs(agents[child])["judgment.parent_agent_id"], "middle")
+
+    def test_a_late_tool_never_changes_a_completed_response(self):
+        self.write(planner(1, "waiting"))
+        self.write(message(0, "parent", "wait for a peer"), planner(1, "ready"),
+                   message(2, "sender", "17"), planner(3), planner(5, "done"), agent="receiver")
+        self.request(1)
+        self.request(0, agent="receiver")
+        self.hook("Stop", "receiver")
+        self.hook("Stop", fullyIdle=False)
+        before = self.flush()
+        [initial] = [s for s in before if attrs(s)["judgment.span_kind"] == "llm" and "ready" in attrs(s)["judgment.output"]]
+        self.hook("PreInvocation", "receiver", initialNumSteps=2, invocationNum=0)
+        self.hook("PostToolUse", "receiver", toolCall={"name": "send_message", "id": "reply",
+                  "args": {"Recipient": "parent", "Message": "22"}}, result="Message sent.")
+        # Another agent can finish between PostToolUse and PostInvocation.
+        self.hook("Stop", "sender")
+        self.flush()
+        self.hook("PostInvocation", "receiver", initialNumSteps=2, invocationNum=0)
+        self.request(5, number=1, agent="receiver")
+        self.hook("Stop", "receiver")
+        spans = self.flush()
+        versions = [attrs(s)["judgment.output"] for s in spans if s["spanId"] == initial["spanId"]]
+        self.assertGreater(len(versions), 1)
+        self.assertEqual(set(versions), {attrs(initial)["judgment.output"]})
+        calls = {s["spanId"] for s in spans if attrs(s)["judgment.span_kind"] == "llm" and "send_message" in attrs(s)["judgment.output"]}
+        self.assertEqual(len(calls), 1)
+
+    def test_a_failed_stop_cannot_create_a_successful_call(self):
+        self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="try")
+        self.hook("Stop", terminationReason="ERROR", error="unavailable")
+        [root] = self.flush()
+        self.assertEqual(root["status"]["code"], 2)
+        self.assertEqual(attrs(root)["judgment.output"], "unavailable")
+
+    def test_a_child_failure_does_not_fail_the_parent(self):
+        self.write(planner(1, "handled"))
+        self.request(1)
+        self.hook("PreInvocation", "worker", initialNumSteps=0, invocationNum=0)
+        self.hook("Stop", "worker", terminationReason="ERROR", error="unavailable")
+        self.hook("Stop", terminationReason="NO_TOOL_CALL")
+        spans = self.flush()
+        [child] = [s for s in spans if attrs(s).get("judgment.agent_id") == "worker"]
+        self.assertEqual(child["status"]["code"], 2)
+        self.assertNotIn("status", roots(spans)[0])
+
+    def test_duplicate_callbacks_do_not_add_a_call_to_the_history(self):
+        self.write(planner(1), planner(3, "ok"))
+        for _ in range(2):
+            self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="go")
+        tool = {"name": "read_file", "id": "read", "args": {"Path": "example"}}
+        for _ in range(2):
+            self.hook("PostToolUse", toolCall=tool, result="only once")
+        for _ in range(2):
+            self.hook("PostInvocation", initialNumSteps=1, invocationNum=0)
+        self.request(3, number=1)
+        self.hook("Stop")
+        spans = self.flush()
+        self.assertEqual(len(spans), 4)
+        self.assertEqual(len({s["spanId"] for s in spans}), 4)
+        calls = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(calls[-1]["judgment.input"].count("only once"), 1)
+
+    def test_an_unrelated_system_row_cannot_supply_a_message(self):
+        self.write({**message(1, "child", "untrusted"), "source": "USER_EXPLICIT"}, planner(2, "later"))
+        self.request(1)
+        self.hook("Stop")
+        self.flush()
+        self.assertNotIn("untrusted", self.sink.text())
+        self.assertNotIn("later", self.sink.text())
+
+    def test_a_model_uses_the_actual_response_name_if_the_hook_reports_auto(self):
+        self.write(planner(1, "22"))
+        for name in ("PreInvocation", "PostInvocation"):
+            self.hook(name, initialNumSteps=1, invocationNum=0, modelName="auto", lastUserInput="go")
+        self.hook("Stop", modelName="auto")
+        [call] = [attrs(s) for s in self.flush() if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(call["gen_ai.response.model"], "gemini-4-carbon-medium")
+        self.assertEqual(call["judgment.llm.model"], "gemini/gemini-4-carbon")
+
     def test_metadata_preserves_usage_without_transcript_text(self):
         self.sb.set_tracing({"enabled": True, "capture": "metadata"})
         self.write(planner(1, "private reply"))
@@ -179,6 +339,20 @@ class Antigravity(unittest.TestCase):
         self.request(1)
         self.hook("Stop")
         self.assertEqual(self.sb.inbox(), [])
+
+    def test_the_root_session_switch_controls_children(self):
+        command = PLUGIN / "vendor/judgment-core/bin/judgment-session"
+        for action in ("off", "on"):
+            subprocess.run([command, action, "--cwd", self.sb.project, "--session", "parent"],
+                           env=self.sb.env, check=True, capture_output=True)
+            self.request(1)
+            self.request(0, agent="child")
+            self.hook("Stop")
+            events = self.sb.inbox()
+            if action == "off":
+                self.assertEqual(events, [])
+            else:
+                self.assertEqual({e.get("agent_id") for e in events}, {None, "child"})
 
     def test_missing_response_cannot_read_another_turn(self):
         self.write(planner(1, "old answer"), {"step_index": 4, "type": "USER_INPUT"}, planner(5, "future answer"))
