@@ -38,7 +38,9 @@ select((has("conversation_id") or has("workspace_roots")) | not)
 | (.agent_id // "") as $agent
 | (.prompt | trimmed) as $prompt
 | (command_name($prompt)) as $command
-| if $event == "UserPromptSubmit" and $command != "" then
+| if $event == "UserPromptSubmit" and $agent != "" then
+    base + {event: "subagent_prompt", agent_id: $agent, agent_type: (.agent_type // ""), prompt: (.prompt // "")}
+  elif $event == "UserPromptSubmit" and $command != "" then
     {
       kind: "command",
       name: $command,
@@ -51,26 +53,43 @@ select((has("conversation_id") or has("workspace_roots")) | not)
   elif $event == "UserPromptSubmit" then
     base + {event: "turn_start", prompt: (.prompt // "")}
   elif $event == "Stop" or $event == "StopFailure" then
-    base + {event: "turn_end", output: (.last_assistant_message // "")}
-  elif $event == "PostToolUse" and .tool_name == "Agent" then
-    (base + {
-      event: "subagent_end",
-      agent_id: (.tool_response.agentId // .agent_id // .tool_use_id // "agent"),
-      agent_type: (.tool_input.subagent_type // "Agent"),
-      prompt: (.tool_input.prompt // ""),
-      output: agent_text
-    }),
-    (if (agent_text != "") or ((.tool_response.usage.input_tokens // .tool_response.usage.output_tokens) != null) then
-      base + {
-        event: "model",
-        agent_id: (.tool_response.agentId // .agent_id // .tool_use_id // "agent"),
-        model: (.tool_response.resolvedModel // ""),
+    base + {
+      event: (if $agent == "" then "turn_end" else "subagent_end" end),
+      output: (.last_assistant_message // ""),
+      is_error: ($event == "StopFailure")
+    } | with_agent($agent)
+  elif $event == "PostToolUse" and (.tool_name == "Agent" or .tool_name == "Task") and (.tool_response | type) == "object" then
+    (.tool_response.agentId // .tool_use_id // "") as $child
+    | (.tool_response.isAsync == true or .tool_response.status == "async_launched") as $background
+    | (agent_text) as $answer
+    | (base + {
+        event: "tool",
+        tool_name: .tool_name,
+        tool_call_id: (.tool_use_id // ""),
+        tool_input: .tool_input,
+        tool_output: (if $answer != "" then $answer else (.tool_response.status // "") end),
+        duration_ms: (.duration_ms // null)
+      } | with_agent($agent)),
+      (base + {
+        event: (if $background then "subagent_prompt" else "subagent_end" end),
+        agent_id: $child,
+        parent_agent_id: $agent,
+        tool_call_id: (.tool_use_id // ""),
+        agent_type: (.tool_input.subagent_type // "Agent"),
         prompt: (.tool_input.prompt // ""),
-        output: agent_text,
-        usage: (.tool_response.usage // null),
-        duration_ms: (.tool_response.totalDurationMs // .duration_ms // null)
-      }
-    else empty end)
+        output: $answer
+      } | select($child != "")),
+      (if $child != "" and ($background | not) and ((.tool_response.usage.input_tokens // .tool_response.usage.output_tokens) != null) then
+        base + {
+          event: "model",
+          agent_id: $child,
+          model: (.tool_response.resolvedModel // ""),
+          prompt: (.tool_input.prompt // ""),
+          output: $answer,
+          usage: (.tool_response.usage // null),
+          duration_ms: (.tool_response.totalDurationMs // .duration_ms // null)
+        }
+      else empty end)
   elif $event == "PostToolUse" or $event == "PostToolUseFailure" then
     (base + {
       event: "tool",

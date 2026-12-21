@@ -447,6 +447,7 @@ class ClaudeTest(Shared):
         inputs, output = io(spans[0])
         self.assertEqual(inputs[0]["parts"][0]["content"], "<system-reminder>env</system-reminder>")
         self.assertEqual(output["finish_reason"], "tool_use")
+        self.assertEqual(spans[0]["gen_ai.response.id"], "msg_r1")
         self.assertEqual(output["parts"][0], {"type": "reasoning", "content": "Read it first."})
         self.assertEqual(output["parts"][1]["arguments"], {"file": "a"})
         self.assertEqual(json.loads(spans[0]["gen_ai.system_instructions"]), [{"type": "text", "content": "You are Claude Code."}])
@@ -461,6 +462,100 @@ class ClaudeTest(Shared):
         self.assert_appends(spans)
         self.assertNotIn("gen_ai.system_instructions", spans[0])
         self.assertEqual(io(spans[1])[0][-1]["parts"][0]["response"], BIG)
+
+    def test_an_unknown_prompt_id_does_not_reuse_an_earlier_answer(self) -> None:
+        path = self.transcript(logged=True)
+        base = {"harness": "claude-code", "session_id": "session", "turn_id": "missing", "transcript_path": str(path)}
+        events = enrich_claude_events([{**base, "event": "turn_start", "prompt": "add a test"}], attempts=1)
+        self.assertFalse(any(e["event"] == "model" for e in events))
+
+    def test_legacy_prompt_must_match_the_whole_user_message(self) -> None:
+        rows = [_prompt("a", "", "old request", 1),
+                _assistant("b", "r", {"type": "text", "text": "other answer"}, "end_turn", 2)]
+        for prompt in ("request", "new"):
+            self.assertEqual(claude_transcript._assistant_after(rows, prompt), [])
+        self.assertEqual(len(claude_transcript._assistant_after(rows, "old request")), 1)
+        self.assertEqual(claude_transcript._assistant_after(rows, "old request", anchor_ms=T0 + 60_000), [])
+
+    def test_thinking_is_a_subset_of_the_response_total(self) -> None:
+        reply = _assistant("a", "r", {"type": "text", "text": "added"}, "end_turn", 2)
+        reply["message"]["usage"]["output_tokens_details"] = {"thinking_tokens": 3}
+        path = _jsonl(self.tmpdir() / "session.jsonl", [_prompt("u", "p1", "add a test", 1), reply])
+        [span] = self.spans(path)
+        self.assertEqual(span["judgment.usage.output_tokens"], "2")
+        self.assertEqual(span["judgment.usage.reasoning_tokens"], "3")
+        self.assertEqual(span["gen_ai.usage.output_tokens"], "5")
+
+    def test_a_reused_call_id_cannot_copy_a_later_turn_result(self) -> None:
+        call = {"type": "tool_use", "id": "same", "name": "Read", "input": {"file_path": "example"}}
+        other = {**call, "input": {"file_path": "other file"}}
+        path = _jsonl(self.tmpdir() / "session.jsonl", [
+            _prompt("a", "p1", "read", 1), _assistant("b", "r1", call, "tool_use", 2),
+            _result("c", "p1", "same", "first", 3),
+            _prompt("d", "p2", "again", 4), _assistant("e", "r2", other, "tool_use", 5),
+            _result("f", "p2", "same", "other task", 6),
+            {"type": "api-request-blob", "hash": "b", "message": {"role": "assistant", "content": [other]}},
+            {"type": "api-request", "id": "r3", "tail": ["b"]},
+        ])
+        base = {"harness": "claude-code", "session_id": "s", "turn_id": "p1", "transcript_path": str(path)}
+        events = enrich_claude_events([{**base, "event": "turn_start", "prompt": "read"},
+                                      {**base, "event": "tool", "tool_call_id": "same", "tool_name": "Read"}], attempts=1)
+        self.assertEqual(next(e["tool_output"] for e in events if e["event"] == "tool"), "first")
+        self.assertNotIn("other task", json.dumps(events))
+        self.assertNotIn("other file", json.dumps(events))
+
+    def test_a_child_transcript_cannot_supply_the_parent_request(self) -> None:
+        path = self.transcript(logged=True)
+        base = {"harness": "claude-code", "session_id": "s", "turn_id": "p1"}
+        events = enrich_claude_events([{**base, "event": "turn_start", "prompt": "add a test"},
+                                      {**base, "event": "tool", "agent_id": "child", "transcript_path": str(path)}], attempts=1)
+        self.assertFalse(any(e["event"] == "model" and not e.get("agent_id") for e in events))
+
+    def test_interrupted_prompt_does_not_take_the_next_answer(self) -> None:
+        rows = [_prompt("a", "p1", "stop", 1), _prompt("b", "p2", "next", 2),
+                _assistant("c", "r", {"type": "text", "text": "other answer"}, "end_turn", 3)]
+        self.assertEqual(claude_transcript._assistant_after(rows, "stop", turn_id="p1"), [])
+
+    def test_task_notification_requires_transcript_evidence(self) -> None:
+        prompt = "<task-notification>done</task-notification>"
+        for origin in ("task_notification", "sdk"):
+            with self.subTest(origin=origin):
+                path = _jsonl(self.tmpdir() / "session.jsonl", [
+                    {**_prompt("a", "p1", prompt, 1), "turnOrigin": origin},
+                    _assistant("b", "r", {"type": "text", "text": "received"}, "end_turn", 2),
+                ])
+                start = {"harness": "claude-code", "session_id": "s", "turn_id": "p1", "event": "turn_start",
+                         "transcript_path": str(path), "prompt": prompt, "ts": T0 + 1000}
+                events = enrich_claude_events([start], attempts=1)
+                root = build_request(events).payload["resourceSpans"][0]["scopeSpans"][0]["spans"][-1]
+                fields = {a["key"]: a["value"]["stringValue"] for a in root["attributes"] if "stringValue" in a["value"]}
+                self.assertEqual(fields.get("agent.turn_origin"), origin if origin == "task_notification" else None)
+
+    def test_an_agent_reply_matches_its_launch_even_when_the_prompts_match(self) -> None:
+        calls = [{"id": name, "name": "Agent", "arguments": {"prompt": "check"}} for name in ("a", "b")]
+        events = [{"event": "subagent_end", "prompt": "check", "tool_call_id": name, "output": name} for name in ("b", "a")]
+        events.append({"event": "subagent_end", "tool_call_id": "a", "parent_agent_id": "nested", "output": "nested answer"})
+        self.assertEqual(claude_transcript._agent_answers([{"tool_calls": calls}], events), {"a": "a", "b": "b"})
+
+    def test_a_peer_message_stays_with_its_sender_and_recipient(self) -> None:
+        directory = self.tmpdir()
+        base = {"harness": "claude-code", "session_id": "s", "turn_id": "p"}
+        events = [{**base, "event": "turn_start", "prompt": "compare"}]
+        for agent in ("sender", "receiver", "other"):
+            rows = [_prompt("u", "p", agent + " task", 1)]
+            if agent == "sender":
+                args = {"to": "receiver", "message": "station 17"}
+                call = {"type": "tool_use", "id": "mail", "name": "SendMessage", "input": args}
+                rows += [_assistant("a", "a", call, "tool_use", 2), _result("res", "p", "mail", "delivered", 3)]
+            if agent == "receiver":
+                rows.append({**_prompt("notice", "p", "from sender: station 17", 3), "isMeta": True})
+            rows.append(_assistant("b", "b", {"type": "text", "text": "done"}, "end_turn", 4))
+            path = _jsonl(directory / f"{agent}.jsonl", [{**r, "agentId": agent, "isSidechain": True} for r in rows])
+            events.append({**base, "event": "subagent_start", "agent_id": agent, "agent_transcript_path": str(path)})
+        models = [e for e in enrich_claude_events(events, attempts=1) if e["event"] == "model"]
+        self.assertEqual([e["agent_id"] for e in models if e.get("tool_calls")], ["sender"])
+        self.assertEqual([e["agent_id"] for e in models if "station 17" in json.dumps(e["input_messages"])], ["sender", "receiver"])
+        self.assertEqual(len(llm_spans(build_request(models).payload)), 4)
 
     def test_a_logged_request_missing_a_message_keeps_its_system_prompt_and_tools(self) -> None:
         spans = self.spans(self.transcript(logged=True, lost=True))

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
@@ -68,10 +69,20 @@ def _result_text(content: object) -> str:
     return "\n".join(parts)
 
 
-def _tool_results(rows: list[dict]) -> dict[str, str]:
-    """Every tool_result in a transcript, by tool_use id. A blocked call has one too."""
+def _tool_results(rows: list[dict], groups: list[dict], turn_id: str) -> dict[str, str]:
+    """Read only results after the first selected request and before the next prompt."""
+    if not groups:
+        return {}
+    first = groups[0]["rows"][0]
     found = {}
+    active = False
     for row in rows:
+        if row is first:
+            active = True
+        if not active:
+            continue
+        if _ends_turn(row, turn_id):
+            break
         content = _message(row).get("content") if _role(row) == "user" else None
         if not isinstance(content, list):
             continue
@@ -101,6 +112,9 @@ def _usage(message: dict) -> dict | None:
     ):
         if raw.get(key) is not None:
             found[key] = raw[key]
+    details = raw.get("output_tokens_details")
+    if isinstance(details, dict) and details.get("thinking_tokens") is not None:
+        found["reasoning_tokens"] = details["thinking_tokens"]
     return found or None
 
 
@@ -409,7 +423,11 @@ def _exact_requests(rows: list[dict]) -> tuple[dict[str, dict], dict[tuple[str, 
     """
     shapes = {str(row.get("shapeHash")): row.get("shape") for row in rows if row.get("type") == "api-request-shape" and isinstance(row.get("shape"), dict)}
     blobs = {str(row.get("hash")): row.get("message") for row in rows if row.get("type") == "api-request-blob" and isinstance(row.get("message"), dict)}
-    sent_replies = {_call_ids(message.get("content")): message for message in blobs.values() if message.get("role") == "assistant" and _call_ids(message.get("content"))}
+    # A reused ID cannot identify the original arguments. Keep each transcript row in that case.
+    replies = [(_call_ids(message.get("content")), message) for message in blobs.values() if message.get("role") == "assistant"]
+    counts = Counter(ids for ids, _ in replies)
+    occurrences = Counter(_call_ids(_message(row).get("content")) for row in rows if _role(row) == "assistant")
+    sent_replies = {ids: message for ids, message in replies if ids and counts[ids] == 1 and occurrences[ids] <= 1}
     logged = {str(row.get("id")): row for row in rows if row.get("type") == "api-request" and row.get("id")}
     # A message the transcript already holds is not logged as a blob: a request names it by its hash. That is a user
     # row's message as written, or with the user rows since the last reply joined into one list of blocks, and an
@@ -637,7 +655,7 @@ def _model_event(seed: dict, assistant: dict, *, prompt: str) -> dict:
         item["tool_results"] = assistant["tool_results"]
     if assistant.get("agent_id"):
         item["agent_id"] = assistant["agent_id"]
-    for key in ("input_messages", "output_message", "system_instructions", "tool_definitions", "finish_reason"):
+    for key in ("input_messages", "output_message", "system_instructions", "tool_definitions", "finish_reason", "response_id"):
         if assistant.get(key):
             item[key] = assistant[key]
     if "input_messages" in item:
@@ -669,7 +687,8 @@ def enrich_claude_events(
         return events
     events = _drop_internal_forks(events)
     source = events
-    path_value = next((event.get("transcript_path") for event in source if event.get("transcript_path")), "")
+    main = [event for event in source if not event.get("agent_id")]
+    path_value = next((event.get("transcript_path") for event in main if event.get("transcript_path")), "")
     path = Path(str(path_value)) if path_value else None
     prompt = next(
         (str(event.get("prompt")) for event in source if event.get("event") == "turn_start" and event.get("prompt")),
@@ -681,13 +700,13 @@ def enrich_claude_events(
     )
     anchor = next((event.get("ts") for event in source if event.get("event") == "turn_start" and event.get("ts") is not None), None)
     end_ms = next((event.get("ts") for event in reversed(source) if event.get("event") == "turn_end" and event.get("ts") is not None), None)
-    turn_id = next((str(event.get("turn_id")) for event in source if event.get("turn_id")), "")
+    turn_id = next((str(event["turn_id"]) for event in (main or source) if event.get("turn_id")), "")
     session_id = next((str(event.get("session_id")) for event in source if event.get("session_id")), "")
     if turn_id and turn_id == session_id:
         turn_id = ""
     added: list[dict] = []
     results: dict[str, dict[str, str]] = {}
-    seed = events[0] if events else (source[0] if source else {})
+    seed = main[0] if main else (source[0] if source else {})
     # A late flush rebuilds the turn, so the main requests have to be in that
     # payload too. Otherwise the resent root starts at the hook time and the
     # model span already stored still starts at the earlier transcript time.
@@ -695,18 +714,15 @@ def enrich_claude_events(
         rows: list[dict] = []
         since = min((_as_int(event.get("ts")) or 0 for event in source), default=0) or None
         for attempt in range(max(attempts, 1)):
-            rows = _records(path, since, _is_compaction, _pins)
-            found = _assistant_after(rows, prompt, anchor_ms=_as_int(anchor), end_ms=_as_int(end_ms), turn_id=turn_id)
-            if found and (not final or _contains(rows, final)):
+            rows = [row for row in _records(path, since, _is_compaction, _pins) if not _agent_of(row)]
+            assistants = _assistant_after(rows, prompt, anchor_ms=_as_int(anchor), end_ms=_as_int(end_ms), turn_id=turn_id)
+            if assistants and (not final or _contains(rows, final)):
                 break
             if attempt + 1 < attempts:
                 time.sleep(pause)
-        assistants = [
-            item
-            for item in _assistant_after(rows, prompt, anchor_ms=_as_int(anchor), end_ms=_as_int(end_ms), turn_id=turn_id)
-            if not item.get("agent_id")
-        ]
-        results[""] = _tool_results([row for row in rows if not row.get("isSidechain")])
+        if turn_id and any(_is_prompt(row) and _row_turn_id(row) == turn_id and row.get("turnOrigin") == "task_notification" for row in rows):
+            events = [{**event, "turn_origin": "task_notification"} if event.get("event") == "turn_start" else event for event in events]
+        results[""] = _tool_results(rows, assistants, turn_id)
         _attach_results(assistants, {**_agent_answers(assistants, source), **results[""]})
         _add_context(rows, assistants, turn_id, main=True)
         first_main = True
@@ -722,7 +738,7 @@ def enrich_claude_events(
         agent_id = str(event.get("agent_id") or "")
         if not agent_id or agent_id in seen_agents:
             continue
-        if event.get("event") not in ("subagent_start", "subagent_end", "tool", "model"):
+        if event.get("event") not in ("subagent_start", "subagent_prompt", "subagent_end", "tool", "model"):
             continue
         seen_agents.add(agent_id)
         explicit = next(
@@ -756,6 +772,7 @@ def enrich_claude_events(
         else:
             sub_path = _subagent_transcript(path, agent_id, explicit)
             sub_rows = _records(sub_path) if sub_path is not None else []
+        sub_rows = [row for row in sub_rows if _agent_of(row) in ("", "sidechain", agent_id)]
         groups = _assistant_after(sub_rows, "", turn_id=turn_id, include_agents=True) if sub_rows else []
         if not groups:
             continue
@@ -772,8 +789,8 @@ def enrich_claude_events(
             else item
             for item in events
         ]
-        results[agent_id] = _tool_results([row for row in sub_rows if not row.get("agentId") or row["agentId"] == agent_id])
-        _attach_results(groups, results[agent_id])
+        results[agent_id] = _tool_results(sub_rows, groups, turn_id)
+        _attach_results(groups, {**_agent_answers(groups, source, agent_id), **results[agent_id]})
         _add_context(sub_rows, groups, turn_id, main=False)
         for index, assistant in enumerate(groups):
             assistant["agent_id"] = assistant.get("agent_id") or agent_id
@@ -791,19 +808,29 @@ def _as_seen(event: dict, results: dict[str, str]) -> dict:
     return {**event, "tool_output": results[call_id]}
 
 
-def _agent_answers(assistants: list[dict], source: list[dict]) -> dict[str, str]:
-    """An Agent call with no tool_result yet still returned its subagent's answer. Match the two by prompt."""
-    answers = {
-        str(event.get("prompt")): str(event.get("output"))
-        for event in source
-        if event.get("event") == "subagent_end" and event.get("prompt") and event.get("output")
-    }
-    found = {}
+def _agent_answers(assistants: list[dict], source: list[dict], parent: str = "") -> dict[str, str]:
+    """Match a missing tool result by launch ID. Older hooks only have the task text."""
+    found: dict[str, str] = {}
+    answers: dict[str, list[str]] = {}
+    for event in source:
+        if event.get("event") != "subagent_end" or not event.get("output"):
+            continue
+        if (event.get("parent_agent_id") or "") != parent:
+            continue
+        if event.get("tool_call_id"):
+            found[str(event["tool_call_id"])] = str(event["output"])
+        elif event.get("prompt"):
+            answers.setdefault(str(event["prompt"]), []).append(str(event["output"]))
+    candidates: dict[str, list[str]] = {}
     for assistant in assistants:
         for call in assistant.get("tool_calls") or []:
             arguments = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
-            if call.get("name") in ("Agent", "Task") and arguments.get("prompt") in answers:
-                found[call["id"]] = answers[arguments["prompt"]]
+            prompt = arguments.get("prompt")
+            if call.get("name") in ("Agent", "Task") and isinstance(prompt, str) and prompt in answers:
+                candidates.setdefault(prompt, []).append(call["id"])
+    for prompt, ids in candidates.items():
+        if len(ids) == len(answers[prompt]) == 1:
+            found.setdefault(ids[0], answers[prompt][0])
     return found
 
 
@@ -832,13 +859,7 @@ def _row_turn_id(row: dict) -> str:
     return ""
 
 
-def _prompt_matches(row: dict, prompt: str, turn_id: str) -> bool:
-    if turn_id and _row_turn_id(row) == turn_id:
-        return True
-    return bool(prompt) and prompt in _user_text(row)
-
-
-def _choose_user_row(rows: list[dict], prompt: str, anchor_ms: int | None, end_ms: int | None, turn_id: str) -> tuple[int, int | None]:
+def _choose_user_row(rows: list[dict], prompt: str, anchor_ms: int | None, end_ms: int | None, turn_id: str) -> tuple[int, int | None] | None:
     """Pick the user row for this turn. The same prompt text can occur more than once."""
     matches: list[tuple[int, int | None]] = []
     for index, row in enumerate(rows):
@@ -846,10 +867,10 @@ def _choose_user_row(rows: list[dict], prompt: str, anchor_ms: int | None, end_m
             continue
         if turn_id and _row_turn_id(row) == turn_id:
             return index, _timestamp_ms(row)
-        if prompt and prompt in _user_text(row):
+        if prompt and prompt.strip() == _user_text(row).strip():
             matches.append((index, _timestamp_ms(row)))
     if not matches:
-        return 0, None
+        return None
     dated = [(index, stamp) for index, stamp in matches if stamp is not None]
     if anchor_ms is not None and dated:
         slack = 15_000
@@ -859,8 +880,7 @@ def _choose_user_row(rows: list[dict], prompt: str, anchor_ms: int | None, end_m
                 continue
             if stamp + slack >= anchor_ms:
                 window.append((index, stamp))
-        pool = window or dated
-        return min(pool, key=lambda item: (abs(item[1] - anchor_ms), -item[0]))
+        return min(window, key=lambda item: (abs(item[1] - anchor_ms), -item[0]), default=None)
     return matches[-1]
 
 
@@ -876,17 +896,23 @@ def _assistant_after(
     start = 0
     boundary = None
     prompt_id = turn_id
-    if (prompt or turn_id) and any(
-        _is_prompt(row) and _prompt_matches(row, prompt, turn_id) for row in rows
-    ):
-        index, boundary = _choose_user_row(rows, prompt, anchor_ms, end_ms, turn_id)
+    if turn_id:
+        # A delayed transcript can still end at an older turn with the same prompt.
+        known = {_row_turn_id(row) for row in rows if _is_prompt(row) and (row.get("promptId") or row.get("prompt_id"))}
+        if known and turn_id not in known:
+            return []
+    match = _choose_user_row(rows, prompt, anchor_ms, end_ms, turn_id)
+    if match:
+        index, boundary = match
         start = index + 1
         prompt_id = turn_id or str(rows[index].get("promptId") or "")
+    elif prompt and any(_is_prompt(row) for row in rows):
+        return []
     groups: list[dict] = []
     index_by_id: dict[str, int] = {}
     for row in rows[start:]:
         if _ends_turn(row, prompt_id):
-            if groups:
+            if groups or (prompt_id and row.get("promptId") and row["promptId"] != prompt_id):
                 break
             stamp = _timestamp_ms(row)
             if stamp is not None:
@@ -924,6 +950,8 @@ def _assistant_after(
                 group["usage"] = usage
             if model and not group["model"]:
                 group["model"] = model
+            if not group["response_id"]:
+                group["response_id"] = _message_id(row)
             if calls:
                 _extend_calls(group, calls)
             group["rows"].append(row)
@@ -938,6 +966,7 @@ def _assistant_after(
         start_ms = boundary if boundary is not None and (stamp is None or boundary < stamp) else stamp
         group = {
             "id": _message_id(row) or _request_id(row),
+            "response_id": _message_id(row),
             "model": model,
             "text": text,
             "usage": usage,

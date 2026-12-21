@@ -938,6 +938,7 @@ def build_request(
         )
 
     model_events = [event for event in main if event.get("event") == "model"]
+    failed = any(event.get("is_error") for event in main if event.get("event") == "turn_end")
     named = next(
         (str(event.get("model")) for event in reversed(main) if event.get("model") and event.get("event") in ("turn_start", "turn_end", "model")),
         "",
@@ -978,7 +979,7 @@ def build_request(
                 }
             )
             begin = stamp
-    elif not model_events and (prompt or final or tokenized) and ((harness == "cursor" and tokenized) or (harness != "cursor" and (named or found_usage))):
+    elif not failed and not model_events and (prompt or final or tokenized) and ((harness == "cursor" and tokenized) or (harness != "cursor" and (named or found_usage))):
         model_events = [
             {
                 "event": "model",
@@ -1042,6 +1043,7 @@ def build_request(
             name=f"{harness} turn",
             start_ms=start_ms,
             end_ms=end_ms,
+            error=failed,
             attributes=_attrs(
                 [
                     ("judgment.span_kind", "agent"),
@@ -1053,6 +1055,7 @@ def build_request(
                     ("judgment.input", prompt),
                     ("judgment.output", final),
                     ("agent.workspace_name", workspace),
+                    ("agent.turn_origin", next((event["turn_origin"] for event in main if event.get("turn_origin")), None)),
                 ]
             ),
         )

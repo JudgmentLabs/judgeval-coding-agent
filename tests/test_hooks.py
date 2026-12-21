@@ -125,6 +125,43 @@ class HookTests(unittest.TestCase):
             for field in ("session_id", "turn_id", "ts", "start_ts", "end_ts", "usage", "tool_call_id", "model"):
                 self.assertEqual(event.get(field), payload.get(field), field)
 
+    def test_claude_child_prompt_cannot_change_session_tracing(self):
+        payload = {"session_id": "s", "prompt_id": "p", "cwd": str(self.sb.project), "agent_id": "child", "prompt": "/judgment off"}
+        self.sb.hook("claude", "UserPromptSubmit", payload)
+        self.sb.hook("claude", "PostToolUse", {**payload, "tool_name": "Read", "tool_use_id": "r", "tool_response": "ok"})
+        events = self.sb.inbox()
+        self.assertEqual([(event["event"], event["agent_id"]) for event in events], [("subagent_prompt", "child"), ("tool", "child")])
+
+    def test_claude_stop_failure_marks_the_turn_without_a_synthetic_model(self):
+        from judgment_core.spans import build_request
+
+        payload = {"session_id": "s", "prompt_id": "p", "cwd": str(self.sb.project)}
+        self.sb.hook("claude", "UserPromptSubmit", {**payload, "prompt": "go"})
+        self.sb.hook("claude", "StopFailure", {**payload, "error": "rate_limit"})
+        events = [{**event, "model": "claude-sonnet-4-5"} for event in self.sb.inbox()]
+        [root] = build_request(events).payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        self.assertEqual(root["status"]["code"], 2)
+
+    def test_claude_background_launch_does_not_close_the_child(self):
+        payload = {"session_id": "session", "prompt_id": "p", "cwd": str(self.sb.project), "agent_id": "parent",
+                   "tool_name": "Agent", "tool_use_id": "launch", "tool_input": {"prompt": "check", "subagent_type": "reviewer"},
+                   "tool_response": {"agentId": "child", "status": "async_launched", "isAsync": True, "outputFile": "local-only"}}
+        self.sb.hook("claude", "PostToolUse", payload)
+        events = self.sb.inbox()
+        self.assertEqual({e["event"] for e in events}, {"tool", "subagent_prompt"})
+        launch = next(e for e in events if e["event"] == "tool")
+        self.assertEqual((launch["agent_id"], launch["tool_call_id"], launch["tool_output"]), ("parent", "launch", "async_launched"))
+        task = next(e for e in events if e["event"] == "subagent_prompt")
+        self.assertEqual((task["agent_id"], task["parent_agent_id"], task["prompt"]), ("child", "parent", "check"))
+        self.assertNotIn("local-only", self.sb.state_text())
+
+    def test_claude_summary_without_usage_is_not_a_model_call(self):
+        payload = {"session_id": "session", "prompt_id": "p", "cwd": str(self.sb.project),
+                   "tool_name": "Agent", "tool_use_id": "launch", "tool_input": {"prompt": "check"},
+                   "tool_response": {"agentId": "child", "content": [{"type": "text", "text": "done"}]}}
+        self.sb.hook("claude", "PostToolUse", payload)
+        self.assertEqual({e["event"] for e in self.sb.inbox()}, {"tool", "subagent_end"})
+
     def test_cursor_permission_answer_is_unchanged(self):
         steps = dict(adapter_turns(str(self.sb.project))["cursor"])
         for tracing in ({"enabled": True}, {"enabled": True, "redactPatterns": ["(bad"]}, None):
