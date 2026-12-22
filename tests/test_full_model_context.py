@@ -569,12 +569,12 @@ class ClaudeTest(Shared):
                        {"turnPromptId": "queue-id"}, {"turnOrigin": "task_notification"}, self._notice("other")):
             with self.subTest(change=change):
                 rows = [*self._launch(), {**self._notice(), **change}, {**_prompt("a", "now", "next", 4), "turnPromptId": "now"}]
-                claude_transcript._bind_queued_notices(rows)
+                claude_transcript._bind_queued_notices(rows, lambda turn: T0 + 5000)
                 self.assertIn("queue-id", claude_transcript._earlier_turns(rows, len(rows), "now", main=True))
 
     def test_a_notice_before_the_first_known_launch_is_not_replayable(self) -> None:
         rows = [self._notice(), {**_prompt("a", "now", "next", 4), "turnPromptId": "now"}]
-        claude_transcript._bind_queued_notices(rows)
+        claude_transcript._bind_queued_notices(rows, lambda turn: T0 + 5000)
         self.assertEqual(claude_transcript._earlier_turns(rows, 2, "now", main=True), ["queue-id"])
 
     def test_an_unattached_notification_cannot_supply_a_reply_or_history(self) -> None:
@@ -590,6 +590,23 @@ class ClaudeTest(Shared):
         second = enrich_claude_events([{**start, "turn_id": "p2", "prompt": "next"}], attempts=1)
         self.assertEqual(next(e["replay_turns"] for e in second if e["event"] == "model"), ["p1", "queue-id"])
 
+    def test_a_queued_notice_cannot_extend_an_interrupted_or_closed_request(self) -> None:
+        path = _jsonl(self.tmpdir() / "session.jsonl", [
+            *self._launch(), self._notice(),
+            _assistant("c", "off", {"type": "text", "text": "untraced reply"}, "end_turn", 4),
+            _prompt("d", "p2", "next", 6),
+            _assistant("e", "r2", {"type": "text", "text": "done"}, "end_turn", 7),
+        ])
+        start = {"harness": "claude-code", "session_id": "s", "turn_id": "p1", "event": "turn_start",
+                 "prompt": "launch peers", "transcript_path": str(path)}
+        for stop in ({"interrupted": True, "ts": T0 + 5000}, {"ts": T0 + 3500}):
+            with self.subTest(stop=stop):
+                events = enrich_claude_events([start, {**start, **stop, "event": "turn_end"}], attempts=1)
+                self.assertNotIn("untraced reply", json.dumps(events))
+        next_turn = {**start, "prompt": "next", "turn_id": "p2"}
+        later = enrich_claude_events([next_turn], attempts=1)
+        self.assertIn("queue-id", next(e["replay_turns"] for e in later if e["event"] == "model"))
+
     def test_queued_notice_after_a_tool_result_does_not_end_the_request(self) -> None:
         path = _jsonl(self.tmpdir() / "session.jsonl", [
             *self._launch(), self._notice(),
@@ -597,11 +614,21 @@ class ClaudeTest(Shared):
         ])
         start = {"harness": "claude-code", "session_id": "s", "turn_id": "p1", "event": "turn_start",
                  "prompt": "launch peers", "transcript_path": str(path)}
-        events = enrich_claude_events([start], attempts=1)
+        end = {**start, "event": "turn_end", "ts": T0 + 6000}
+        events = enrich_claude_events([start, end], attempts=1)
         first, last = [e for e in events if e["event"] == "model"]
         self.assertEqual([first["output"], last["output"]], ["", "done"])
         self.assertIn("sender resumed", json.dumps(last["input_messages"]))
         self.assertEqual(last["replay_turns"], [])
+
+        rows = [*self._launch(), self._notice(),
+                _assistant("d", "r2", {"type": "text", "text": "done"}, "end_turn", 5),
+                _prompt("e", "p2", "again", 7),
+                _assistant("f", "r3", {"type": "text", "text": "next"}, "end_turn", 8)]
+        _jsonl(path, rows)
+        index = {"claude-code\ts\tp1": {"claude_stop": end["ts"]}}
+        later = flush._enrich([{**start, "prompt": "again", "turn_id": "p2"}], index, "claude-code\ts\tp2")
+        self.assertEqual(next(e["replay_turns"] for e in later if e["event"] == "model"), ["p1"])
 
     def test_an_earlier_identical_answer_cannot_complete_a_late_transcript(self) -> None:
         path = self.tmpdir() / "session.jsonl"

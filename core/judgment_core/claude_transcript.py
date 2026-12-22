@@ -147,7 +147,7 @@ def _queued_task(row: dict) -> str:
     return match[1] if match else ""
 
 
-def _bind_queued_notices(rows: list[dict]) -> None:
+def _bind_queued_notices(rows: list[dict], stop_time: Callable[[str], int | None]) -> None:
     """Bind a notice to a tool result or the next prompt in the same request. Keep the launch in replay checks."""
     if not any(row.get("queueTranscriptOnly") is True for row in rows):
         return
@@ -158,6 +158,13 @@ def _bind_queued_notices(rows: list[dict]) -> None:
     result_owner = ""
     for row in rows:
         role = _role(row)
+        if role == "assistant" and pending and result_owner:
+            # An interrupted request can end at the tool result. Only a recorded stop can confirm a later reply.
+            stop = stop_time(result_owner)
+            stamp = _timestamp_ms(row)
+            if stop is not None and stamp is not None and stamp <= stop:
+                for notice in pending:
+                    notice["promptId"] = result_owner
         if role == "assistant" or row.get("type") in ("system", "api-request"):
             pending.clear()
             result_owner = ""
@@ -174,10 +181,7 @@ def _bind_queued_notices(rows: list[dict]) -> None:
             ):
                 agents.add(str(tool["agentId"]))
         if _queued_task(row) in agents:
-            if result_owner:
-                row["promptId"] = result_owner
-            else:
-                pending.append(row)
+            pending.append(row)
         elif prompt_id and (result or row.get("turnPromptId") == prompt_id):
             for notice in pending:
                 notice["promptId"] = prompt_id
@@ -764,6 +768,7 @@ def enrich_claude_events(
     *,
     attempts: int = 4,
     pause: float = 0.25,
+    prior_stop: Callable[[str], int | None] | None = None,
 ) -> list[dict]:
     if not any(event.get("harness") == "claude-code" for event in events):
         return events
@@ -789,6 +794,14 @@ def enrich_claude_events(
     added: list[dict] = []
     results: dict[str, dict[str, str]] = {}
     seed = main[0] if main else (source[0] if source else {})
+
+    def stop_time(prompt_id: str) -> int | None:
+        if prompt_id != turn_id:
+            return prior_stop(prompt_id) if prior_stop else None
+        if any(event.get("interrupted") for event in main):
+            return None
+        return _as_int(end_ms)
+
     # A late flush rebuilds the turn, so the main requests have to be in that
     # payload too. Otherwise the resent root starts at the hook time and the
     # model span already stored still starts at the earlier transcript time.
@@ -797,7 +810,7 @@ def enrich_claude_events(
         since = min((_as_int(event.get("ts")) or 0 for event in source), default=0) or None
         for attempt in range(max(attempts, 1)):
             rows = [row for row in _records(path, since, _is_compaction, _pins) if not _agent_of(row)]
-            _bind_queued_notices(rows)
+            _bind_queued_notices(rows, stop_time)
             assistants = _assistant_after(rows, prompt, anchor_ms=_as_int(anchor), end_ms=_as_int(end_ms), turn_id=turn_id)
             if assistants and (not final or final in assistants[-1]["text"]):
                 break
@@ -856,7 +869,7 @@ def enrich_claude_events(
             sub_path = _subagent_transcript(path, agent_id, explicit)
             sub_rows = _records(sub_path) if sub_path is not None else []
         sub_rows = [row for row in sub_rows if row.get("type") == "fork-context-ref" or _agent_of(row) in ("", "sidechain", agent_id)]
-        _bind_queued_notices(sub_rows)
+        _bind_queued_notices(sub_rows, stop_time)
         fork = _fork_context(rows, sub_rows, session_id, turn_id, agent_id)
         # The copied launch belongs to the parent. The fork starts work after the first user row.
         start = next((i for i, row in enumerate(sub_rows) if _role(row) == "user"), len(sub_rows)) if fork else 0
