@@ -52,35 +52,54 @@ judgment_tracing_off && exit 0
 payload=$(cat) || exit 0
 [ -n "$payload" ] || exit 0
 
-judgment_field "$payload" cwd
-if [ "$BLOCK" = "antigravity" ] && [ -z "$JR" ]; then
-  # A workspace-free session runs the hook in the plugin directory.
-  exit 0
+# A tool can have its own cwd and session ID. Only the outer object selects the project and session.
+if command -v jq >/dev/null 2>&1; then
+  route=$(jq -ers --arg block "$BLOCK" '
+    select(length == 1) | .[0] | select(type == "object")
+    | (if $block == "antigravity" then [.cwd, .rootConversationId // .conversationId]
+       elif $block == "cursor" then [.cwd // .workspace_roots[0] // "", .parent_conversation_id // .conversation_id // .session_id]
+       else [.cwd // "", .session_id] end)
+    # A workspace-free Antigravity hook runs in the plugin directory.
+    | select($block != "antigravity" or .[0] != "")
+    | select(all(.[]; type == "string" and (test("[[:cntrl:]]") | not)) and .[1] != "")
+    | .[]' <<JUDGMENT_ROUTE
+$payload
+JUDGMENT_ROUTE
+  ) || exit 0
+  {
+    IFS= read -r cwd
+    IFS= read -r session_id
+  } <<JUDGMENT_FIELDS
+$route
+JUDGMENT_FIELDS
+else
+  [ "$RAW" -eq 1 ] || exit 0
+  # Pi can send metadata without jq. Discard nested objects before the shell reads any fields.
+  route=$(python3 -IS -c '
+import json, sys
+event = json.load(sys.stdin)
+for field in ("cwd", "session_id"):
+    value = event.get(field)
+    if not isinstance(value, str) or not value.isprintable():
+        sys.exit(1)
+    print(value)
+print(json.dumps({k: v for k, v in event.items() if isinstance(v, (str, int))}))
+' <<JUDGMENT_RAW
+$payload
+JUDGMENT_RAW
+  ) || exit 0
+  {
+    IFS= read -r cwd
+    IFS= read -r session_id
+    IFS= read -r payload
+  } <<JUDGMENT_FIELDS
+$route
+JUDGMENT_FIELDS
 fi
-if [ -z "$JR" ]; then
-  # Cursor sends workspace_roots, not cwd, and the desktop app runs most hooks outside the project.
-  case $payload in
-    *'"workspace_roots":'*)
-      JR=${payload#*'"workspace_roots":'}
-      JR=${JR#"${JR%%[!][ ]*}"}
-      case $JR in
-        '"'*) JR=${JR#\"}; JR=${JR%%\"*} ;;
-        *) JR= ;;
-      esac
-      ;;
-  esac
-fi
-judgment_project_root "$JR" || exit 0
+[ -n "$session_id" ] || exit 0
+judgment_project_root "$cwd" || exit 0
 root=$JR
 opt="$root/.judgment/tracing.json"
-
-session_id=
-session_fields="session_id parent_conversation_id conversation_id"
-if [ "$BLOCK" = "antigravity" ]; then session_fields="rootConversationId conversationId"; fi
-for field in $session_fields; do
-  judgment_field "$payload" "$field" && [ -n "$JR" ] && { session_id=$JR; break; }
-done
-[ -n "$session_id" ] || exit 0
 
 if [ -n "${JUDGMENT_STATE_DIR:-}" ]; then
   STATE=$JUDGMENT_STATE_DIR
@@ -223,13 +242,13 @@ flush=0
 # One file per event: concurrent hooks never share a file, so no lock and no torn lines.
 record() {
   line=$1
-  judgment_field "$line" kind
-  if [ "$JR" = command ]; then
-    judgment_field "$line" name; name=$JR
-    msg=$("$HERE_HOOK/judgment-session" "$name" --cwd "$root" --session "$session_id" 2>/dev/null || true)
-    emit_block "$msg"
-    return 0
-  fi
+  case $line in
+    '{"kind":"command","name":'*)
+      judgment_field "$line" name; name=$JR
+      msg=$("$HERE_HOOK/judgment-session" "$name" --cwd "$root" --session "$session_id" 2>/dev/null || true)
+      emit_block "$msg"
+      return 0 ;;
+  esac
   judgment_field "$line" event || return 0
   case $JR in
     turn_end|session_end|subagent_start|subagent_end) flush=1 ;;
@@ -238,11 +257,21 @@ record() {
   case $line in
     *'"agent_id":"'?*) flush=1 ;;
   esac
+  # Check the depth only for events with these keys. A tool can return the same keys.
+  stamp=all
   case $line in
-    *'"export_fp":'*) ;;
-    # An event whose redaction failed keeps no label (redact.outcome), so it carries no person.
-    *'"redaction_error":true'*) line="${line%?}${STAMP}}" ;;
-    *)
+    *'"export_fp":'*|*'"redaction_error":true'*)
+      stamp=destination
+      if command -v jq >/dev/null 2>&1; then
+        stamp=$(jq -r 'if has("export_fp") then "none" elif .redaction_error then "destination" else "all" end' <<JUDGMENT_STAMP
+$line
+JUDGMENT_STAMP
+        ) || return 0
+      fi ;;
+  esac
+  case $stamp in
+    destination) line="${line%?}${STAMP}}" ;;
+    all)
       [ "$user_done" -eq 1 ] || stamp_customer_user
       line="${line%?}${STAMP}${USER_STAMP}}"
       ;;

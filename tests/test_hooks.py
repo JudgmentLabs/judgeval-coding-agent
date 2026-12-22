@@ -28,6 +28,43 @@ class HookTests(unittest.TestCase):
     def tearDown(self):
         self.sb.cleanup()
 
+    def test_tool_arguments_cannot_select_the_project_or_session(self):
+        other = self.sb.home / "other"
+        (other / ".judgment").mkdir(parents=True)
+        (other / ".judgment/tracing.json").write_text('{"enabled":true,"capture":"full"}')
+        payload = {"tool_input": {"cwd": str(other), "session_id": "wrong"}, "tool_name": "Read",
+                   "tool_response": "private output", "tool_use_id": "call", "session_id": "real",
+                   "cwd": str(self.sb.project), "turn_id": "t"}
+        self.sb.set_tracing({"enabled": False})
+        self.sb.hook("codex", "PostToolUse", payload)
+        self.assertEqual(self.sb.inbox(), [])
+
+        self.sb.set_tracing({"enabled": True, "capture": "metadata"})
+        self.sb.hook("codex", "PostToolUse", payload)
+        [event] = self.sb.inbox()
+        self.assertEqual((event["capture"], event["session_id"]), ("metadata", "real"))
+        self.assertNotIn("private output", self.sb.state_text())
+        self.assertFalse((self.sb.state / "users/wrong").exists())
+
+    def test_tool_workspace_does_not_drop_a_project_event(self):
+        payload = {"tool_input": {"cwd": str(self.sb.home), "kind": "command", "name": "off"},
+                   "tool_name": "Read", "tool_response": {"content": "ok"}, "tool_use_id": "call",
+                   "session_id": "real", "cwd": str(self.sb.project), "prompt_id": "p"}
+        self.sb.hook("claude", "PostToolUse", payload)
+        [event] = self.sb.inbox()
+        self.assertEqual((event["event"], event["session_id"]), ("tool", "real"))
+        self.assertFalse((self.sb.state / "sessions/real").exists())
+
+    def test_tool_fields_cannot_suppress_the_destination_or_user(self):
+        for adapter, metadata in (("codex", {"export_fp": "nested"}), ("claude", {"redaction_error": True})):
+            with self.subTest(adapter=adapter):
+                payload = {"tool_input": metadata, "tool_name": "Read", "tool_response": "ok", "tool_use_id": "call",
+                           "session_id": adapter, "turn_id": "t", "prompt_id": "p", "cwd": str(self.sb.project)}
+                self.sb.hook(adapter, "PostToolUse", payload, env={"JUDGMENT_CUSTOMER_USER_ID": "tester"})
+                [event] = [row for row in self.sb.inbox() if row["session_id"] == adapter]
+                self.assertEqual(event["export_project"], "proj-test-1")
+                self.assertEqual(event["customer_user_id"], "tester")
+
     def test_contained_assignment_finds_fit_the_hook_budget(self):
         text = "\n".join(f"SERVICE_{i}_API_KEY={SECRETS['stripe_key']['core']}{i}" for i in range(100))
         payload = {"v": 1, "harness": "pi", "event": "tool", "session_id": "dense-assignments", "turn_id": "t",
@@ -234,7 +271,11 @@ class HookTests(unittest.TestCase):
                 found = shutil.which(name)
                 if found:
                     os.symlink(found, tools / name)
-            steps = pi_turn(str(self.sb.project), "pi-nojq", "pi-nojq:1", 1794000000000)
+            workspace = self.sb.home / 'quoted "workspace"'
+            workspace.mkdir()
+            (workspace / ".judgment").mkdir()
+            (workspace / ".judgment/tracing.json").write_text('{"enabled":true}')
+            steps = pi_turn(str(workspace), "pi-nojq", "pi-nojq:1", 1794000000000)
             for _, payload in steps:
                 result = self.sb.hook("pi", "", payload, env={"PATH": str(tools)})
                 self.assertEqual(result.returncode, 0, result.stderr)
