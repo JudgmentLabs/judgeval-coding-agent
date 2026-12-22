@@ -162,6 +162,94 @@ class HookTests(unittest.TestCase):
             for field in ("session_id", "turn_id", "ts", "start_ts", "end_ts", "usage", "tool_call_id", "model"):
                 self.assertEqual(event.get(field), payload.get(field), field)
 
+    def test_claude_child_prompt_cannot_change_session_tracing(self):
+        payload = {"session_id": "s", "prompt_id": "p", "cwd": str(self.sb.project), "agent_id": "child", "prompt": "/judgment off"}
+        self.sb.hook("claude", "UserPromptSubmit", payload)
+        self.sb.hook("claude", "PostToolUse", {**payload, "tool_name": "Read", "tool_use_id": "r", "tool_response": "ok"})
+        events = self.sb.inbox()
+        self.assertEqual([(event["event"], event["agent_id"]) for event in events], [("subagent_prompt", "child"), ("tool", "child")])
+
+    def test_claude_stop_failure_marks_the_turn_without_a_synthetic_model(self):
+        from judgment_core.spans import build_request
+
+        payload = {"session_id": "s", "prompt_id": "p", "cwd": str(self.sb.project)}
+        self.sb.hook("claude", "UserPromptSubmit", {**payload, "prompt": "go"})
+        self.sb.hook("claude", "StopFailure", {**payload, "error": "rate_limit"})
+        events = [{**event, "model": "claude-sonnet-4-5"} for event in self.sb.inbox()]
+        [root] = build_request(events).payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        self.assertEqual(root["status"]["code"], 2)
+
+    def test_claude_failed_delivery_and_retry_have_separate_status(self):
+        from judgment_core.spans import build_request
+
+        payload = {"session_id": "s", "prompt_id": "p", "cwd": str(self.sb.project),
+                   "agent_id": "sender", "tool_name": "SendMessage"}
+        for target, success in (("name", False), ("id", True)):
+            self.sb.hook("claude", "PostToolUse", {**payload, "tool_use_id": target,
+                         "tool_input": {"to": target, "message": "17"}, "tool_response": {"success": success}})
+        events = self.sb.inbox()
+        self.assertEqual([(e["tool_call_id"], e["is_error"]) for e in events], [("name", True), ("id", False)])
+        spans = build_request(events).payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        self.assertEqual([s.get("status") for s in spans if s["name"] == "SendMessage"], [{"code": 2}, None])
+        self.assertNotIn("status", spans[-1])
+
+    def test_claude_background_launch_does_not_close_the_child(self):
+        from judgment_core.assemble import Fold
+
+        payload = {"session_id": "session", "prompt_id": "p", "cwd": str(self.sb.project), "agent_id": "parent",
+                   "tool_name": "Agent", "tool_use_id": "launch", "tool_input": {"prompt": "check", "subagent_type": "reviewer"},
+                   "tool_response": {"agentId": "child", "status": "async_launched", "isAsync": True, "outputFile": "local-only"}}
+        self.sb.hook("claude", "PostToolUse", payload)
+        events = self.sb.inbox()
+        self.assertEqual({e["event"] for e in events}, {"tool", "subagent_prompt"})
+        launch = next(e for e in events if e["event"] == "tool")
+        self.assertEqual((launch["agent_id"], launch["tool_call_id"], launch["tool_output"], launch.get("bind_agent")),
+                         ("parent", "launch", "async_launched", "child"))
+        task = next(e for e in events if e["event"] == "subagent_prompt")
+        self.assertEqual((task["agent_id"], task["parent_agent_id"], task["prompt"]), ("child", "parent", "check"))
+        self.assertNotIn("local-only", self.sb.state_text())
+
+        # Task with async_launched status also binds the child and holds the turn when Stop precedes SubagentStart.
+        self.sb.hook("claude", "UserPromptSubmit", {"session_id": "s2", "prompt_id": "p1", "cwd": str(self.sb.project), "prompt": "run task"})
+        self.sb.hook("claude", "PostToolUse", {
+            "session_id": "s2", "prompt_id": "p1", "cwd": str(self.sb.project),
+            "tool_name": "Task", "tool_use_id": "task_call", "tool_input": {"prompt": "audit", "subagent_type": "worker"},
+            "tool_response": {"agentId": "task_child", "status": "async_launched"},
+        })
+        self.sb.hook("claude", "Stop", {"session_id": "s2", "prompt_id": "p1", "cwd": str(self.sb.project), "last_assistant_message": "started"})
+        fold = Fold()
+        for item in [e for e in self.sb.inbox() if e["session_id"] == "s2"]:
+            fold.step(item)
+        self.assertTrue(fold.running("claude-code\ts2\tp1"))
+
+    def test_claude_background_launch_without_child_id_does_not_bind_tool_use_id(self):
+        from judgment_core.assemble import Fold
+
+        for tool_name, response in (("Agent", {"isAsync": True}), ("Task", {"status": "async_launched", "isAsync": True})):
+            with self.subTest(tool_name=tool_name):
+                session = f"no-id-{tool_name}"
+                self.sb.hook("claude", "UserPromptSubmit", {"session_id": session, "prompt_id": "p1", "cwd": str(self.sb.project), "prompt": "go"})
+                self.sb.hook("claude", "PostToolUse", {
+                    "session_id": session, "prompt_id": "p1", "cwd": str(self.sb.project),
+                    "tool_name": tool_name, "tool_use_id": "call_only", "tool_input": {"prompt": "check"},
+                    "tool_response": response,
+                })
+                self.sb.hook("claude", "Stop", {"session_id": session, "prompt_id": "p1", "cwd": str(self.sb.project), "last_assistant_message": "done"})
+                events = [e for e in self.sb.inbox() if e["session_id"] == session]
+                self.assertFalse(any(e.get("bind_agent") for e in events))
+                self.assertFalse(any(e.get("agent_id") == "call_only" for e in events))
+                fold = Fold()
+                for item in events:
+                    fold.step(item)
+                self.assertFalse(fold.running(f"claude-code\t{session}\tp1"))
+
+    def test_claude_summary_without_usage_is_not_a_model_call(self):
+        payload = {"session_id": "session", "prompt_id": "p", "cwd": str(self.sb.project),
+                   "tool_name": "Agent", "tool_use_id": "launch", "tool_input": {"prompt": "check"},
+                   "tool_response": {"agentId": "child", "content": [{"type": "text", "text": "done"}]}}
+        self.sb.hook("claude", "PostToolUse", payload)
+        self.assertEqual({e["event"] for e in self.sb.inbox()}, {"tool", "subagent_end"})
+
     def test_cursor_permission_answer_is_unchanged(self):
         steps = dict(adapter_turns(str(self.sb.project))["cursor"])
         for tracing in ({"enabled": True}, {"enabled": True, "redactPatterns": ["(bad"]}, None):

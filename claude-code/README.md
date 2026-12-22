@@ -49,11 +49,21 @@ Skill names in a plugin keep the plugin prefix. See [Slash commands](https://cod
 | Subagent text | `SubagentStop` `last_assistant_message` |
 | Subagent tokens | `PostToolUse` on `Agent`, `tool_response.usage` |
 
-`tool_response.usage` is the subagent's final request only. `totalTokens` on that result is the same request, not the whole subagent run. The main turn's hook payloads do not include token counts. After the turn is spooled, the exporter reads `transcript_path`. Each API request becomes one model span. Rows that share a message id or a request id are one request, including parallel tool calls split across rows. Model and usage come from the row that has them, and a tool call is stored once. A tool result is not a new user prompt, so later requests in the same turn are included. When a row has a timestamp, the span uses it. That read is not on the hook path. A background subagent that finishes after `Stop` is exported again with the same span ids. The root is `claude-code turn`. That resend includes the root, with `judgment.update_id`, so its start and end cover the children. The same `judgment.session_id` on every span groups the traces from one conversation. Each subagent request is read from `subagents/agent-<id>.jsonl` next to the session transcript, or from `agent_transcript_path` on `SubagentStop`. A `SubagentStop` with an empty `agent_type` and no matching Agent tool or `SubagentStart` is an internal fork, such as a prompt suggestion, and is ignored.
+The sender reads the transcript after the hook returns. Each request has one model span. The sender combines rows with the same message ID or request ID. It sets `gen_ai.response.id` from the assistant message ID when available. A missing prompt ID match cannot select another identified turn.
 
-Tool calls inside a subagent include `agent_id` on `PostToolUse`. Those tool spans are children of the subagent span.
+The sender separates thinking tokens from output tokens when Claude Code reports both. A `StopFailure` marks the trace root as an error. The sender does not infer a model call from that failure.
 
-Assistant `tool_use` blocks and the following `tool_result` rows become the tool calls on that model span and the context of the next one. The trace root is `claude-code turn`. A later subagent flush sends that root again with `judgment.update_id` so its end time covers the new children.
+An `Agent` or `Task` call has a tool span in the caller's conversation. The child has its own conversation and its own spans in the same trace. The sender matches replies by tool call ID. It uses task text only for unambiguous older records.
+
+The sender reads the child transcript from `agent_transcript_path` or the session's `subagents` directory. Without a transcript, the hook can report usage for the last child request. A summary without usage does not create a model span.
+
+An asynchronous launch keeps the child open until `SubagentStop`. A late result updates the same trace. When Claude Code starts a new turn for a task notification, its root has `agent.turn_origin=task_notification`. The sender ignores internal stops with no agent type, start, or associated launch.
+
+Claude Code can include a queued task notification in the next request without a separate prompt hook. The sender checks the task ID against a prior launch. It keeps the notice with the adjacent tool result or prompt. Each earlier turn must still qualify for replay in the same project.
+
+A fork can refer to the parent history. The sender checks the session, agent, and message IDs against the parent transcript. It checks the parent row ID too. If a check fails, it omits the inherited input. The copied launch counts only once, in the parent conversation.
+
+A `SendMessage` call stays with its sender. A result with `success: false` marks that attempt as an error. A successful retry has its own tool span. If Claude Code resumes a child, the next request uses that child's conversation ID. A child prompt cannot change the session's tracing setting.
 
 Hook reference: [Claude Code hooks](https://code.claude.com/docs/en/hooks).
 
