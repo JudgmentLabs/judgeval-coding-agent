@@ -531,15 +531,22 @@ class ClaudeTest(Shared):
                 fields = {a["key"]: a["value"]["stringValue"] for a in root["attributes"] if "stringValue" in a["value"]}
                 self.assertEqual(fields.get("agent.turn_origin"), origin if origin == "task_notification" else None)
 
+    def _launch(self) -> list[dict]:
+        call = {"type": "tool_use", "id": "start", "name": "Agent", "input": {}}
+        return [_prompt("a", "p1", "launch peers", 1), _assistant("launch", "req", call, "tool_use", 2),
+                {**_result("result", "p1", "start", "started", 2), "toolUseResult": {"agentId": "sender"}}]
+
+    def _notice(self, task: str = "sender") -> dict:
+        text = f"<task-notification>\n<task-id>{task}</task-id>\nsender resumed</task-notification>"
+        return {**_prompt("q", "queue-id", text, 3), "queueTranscriptOnly": True, "promptSource": "system",
+                "origin": {"kind": "task-notification"}, "rowSource": "recorded"}
+
     def test_queued_task_notice_is_input_without_a_separate_turn(self) -> None:
-        notice = {**_prompt("q", "queue-id", "sender resumed", 3), "queueTranscriptOnly": True,
-                  "promptSource": "system", "origin": {"kind": "task-notification"}, "rowSource": "recorded"}
         path = _jsonl(self.tmpdir() / "session.jsonl", [
-            _prompt("a", "p1", "launch peers", 1),
-            _assistant("b", "r1", {"type": "text", "text": "waiting"}, "end_turn", 2),
-            notice,
-            {**_prompt("c", "p2", "receiver sent 31", 4), "turnOrigin": "task_notification"},
-            {**_prompt("d", "p3", "sender done", 5), "turnOrigin": "task_notification"},
+            *self._launch(), _assistant("b", "r1", {"type": "text", "text": "waiting"}, "end_turn", 2),
+            self._notice(),
+            {**_prompt("c", "p2", "receiver sent 31", 4), "turnOrigin": "task_notification", "turnPromptId": "p2"},
+            {**_prompt("d", "p3", "sender done", 5), "turnOrigin": "task_notification", "turnPromptId": "p3"},
             _assistant("e", "r2", {"type": "text", "text": "31"}, "end_turn", 6),
         ])
         start = {"harness": "claude-code", "session_id": "s", "turn_id": "p3", "event": "turn_start",
@@ -550,20 +557,65 @@ class ClaudeTest(Shared):
         sent = {"replay": "transcript", "dest": "project"}
         index = {"claude-code\ts\tp1": sent, "claude-code\ts\tp2": sent}
         kept = flush._replayable(index, "claude-code\ts\tp3", "project", [model])[0]
-        self.assertEqual([m["parts"][0]["content"] for m in kept["input_messages"]],
-                         ["launch peers", "waiting", "sender resumed", "receiver sent 31", "sender done"])
-        del index["claude-code\ts\tp2"]
-        self.assertNotIn("input_messages", flush._replayable(index, "claude-code\ts\tp3", "project", [model])[0])
+        inputs = json.dumps(kept["input_messages"])
+        for text in ("launch peers", "waiting", "sender resumed", "receiver sent 31", "sender done"):
+            self.assertIn(text, inputs)
+        for key in index:
+            partial = {key: sent}
+            self.assertNotIn("input_messages", flush._replayable(partial, "claude-code\ts\tp3", "project", [model])[0])
 
     def test_queue_flag_alone_cannot_authorize_a_prompt(self) -> None:
-        notice = {**_prompt("q", "off", "<task-notification>private</task-notification>", 1),
-                  "queueTranscriptOnly": True, "promptSource": "system", "rowSource": "recorded",
-                  "origin": {"kind": "task-notification"}}
         for change in ({"promptSource": "sdk"}, {"origin": None}, {"queueTranscriptOnly": False},
-                       {"turnPromptId": "off"}, {"turnOrigin": "task_notification"}):
+                       {"turnPromptId": "queue-id"}, {"turnOrigin": "task_notification"}, self._notice("other")):
             with self.subTest(change=change):
-                rows = [{**notice, **change}]
-                self.assertEqual(claude_transcript._earlier_turns(rows, 1, "now", main=True), ["off"])
+                rows = [*self._launch(), {**self._notice(), **change}, {**_prompt("a", "now", "next", 4), "turnPromptId": "now"}]
+                claude_transcript._bind_queued_notices(rows)
+                self.assertIn("queue-id", claude_transcript._earlier_turns(rows, len(rows), "now", main=True))
+
+    def test_a_notice_before_the_first_known_launch_is_not_replayable(self) -> None:
+        rows = [self._notice(), {**_prompt("a", "now", "next", 4), "turnPromptId": "now"}]
+        claude_transcript._bind_queued_notices(rows)
+        self.assertEqual(claude_transcript._earlier_turns(rows, 2, "now", main=True), ["queue-id"])
+
+    def test_an_unattached_notification_cannot_supply_a_reply_or_history(self) -> None:
+        path = _jsonl(self.tmpdir() / "session.jsonl", [
+            *self._launch(), _assistant("b", "r1", {"type": "text", "text": "waiting"}, "end_turn", 2),
+            self._notice(), _assistant("c", "off", {"type": "text", "text": "private reply"}, "end_turn", 4),
+            _prompt("d", "p2", "next", 5),
+            _assistant("e", "r2", {"type": "text", "text": "done"}, "end_turn", 6),
+        ])
+        start = {"harness": "claude-code", "session_id": "s", "event": "turn_start", "transcript_path": str(path)}
+        first = enrich_claude_events([{**start, "turn_id": "p1", "prompt": "launch peers"}], attempts=1)
+        self.assertNotIn("private reply", json.dumps(first))
+        second = enrich_claude_events([{**start, "turn_id": "p2", "prompt": "next"}], attempts=1)
+        self.assertEqual(next(e["replay_turns"] for e in second if e["event"] == "model"), ["p1", "queue-id"])
+
+    def test_queued_notice_after_a_tool_result_does_not_end_the_request(self) -> None:
+        path = _jsonl(self.tmpdir() / "session.jsonl", [
+            *self._launch(), self._notice(),
+            _assistant("d", "r2", {"type": "text", "text": "done"}, "end_turn", 5),
+        ])
+        start = {"harness": "claude-code", "session_id": "s", "turn_id": "p1", "event": "turn_start",
+                 "prompt": "launch peers", "transcript_path": str(path)}
+        events = enrich_claude_events([start], attempts=1)
+        first, last = [e for e in events if e["event"] == "model"]
+        self.assertEqual([first["output"], last["output"]], ["", "done"])
+        self.assertIn("sender resumed", json.dumps(last["input_messages"]))
+        self.assertEqual(last["replay_turns"], [])
+
+    def test_an_earlier_identical_answer_cannot_complete_a_late_transcript(self) -> None:
+        path = self.tmpdir() / "session.jsonl"
+        path.touch()
+        answer = {"type": "text", "text": "done"}
+        call = {"type": "tool_use", "id": "read", "name": "Read", "input": {}}
+        partial = [_prompt("a", "p1", "first", 1), _assistant("b", "r1", answer, "end_turn", 2),
+                   _prompt("c", "p2", "next", 3), _assistant("d", "r2", call, "tool_use", 4)]
+        complete = [*partial, _result("e", "p2", "read", "data", 5), _assistant("f", "r3", answer, "end_turn", 6)]
+        base = {"harness": "claude-code", "session_id": "s", "turn_id": "p2", "transcript_path": str(path)}
+        with mock.patch.object(claude_transcript, "_records", side_effect=[partial, complete]):
+            events = enrich_claude_events([{**base, "event": "turn_start", "prompt": "next"},
+                                           {**base, "event": "turn_end", "output": "done"}], attempts=2, pause=0)
+        self.assertEqual([e["response_id"] for e in events if e["event"] == "model"], ["msg_r2", "msg_r3"])
 
     def test_an_agent_reply_matches_its_launch_even_when_the_prompts_match(self) -> None:
         calls = [{"id": name, "name": "Agent", "arguments": {"prompt": "check"}} for name in ("a", "b")]
@@ -652,6 +704,40 @@ class ClaudeTest(Shared):
             tool, {**tool, "agent_id": "child", "agent_transcript_path": paths["child"]},
         ], attempts=1)
         self.assertEqual([e["tool_output"] for e in events if e["event"] == "tool"], ["main result", "child result"])
+
+    def test_fork_inherits_only_eligible_history_up_to_its_launch(self) -> None:
+        folder = self.tmpdir()
+        call = {"type": "tool_use", "name": "Agent", "id": "fork", "input": {"subagent_type": "fork"}}
+        launch = {**_assistant("launch", "r2", call, "tool_use", 4), "parentUuid": "u2", "sessionId": "s"}
+        path = _jsonl(folder / "parent.jsonl", [
+            _prompt("u1", "p1", "earlier request", 1),
+            _assistant("a1", "r1", {"type": "text", "text": "earlier answer"}, "end_turn", 2),
+            _prompt("u2", "p2", "delegate", 3), launch, _result("u3", "p2", "fork", "parent result", 6),
+        ])
+        ref = {"type": "fork-context-ref", "agentId": "child", "parentSessionId": "s", "parentLastUuid": "u2"}
+        local = _result("f", "p2", "fork", "child result", 4)
+        local["message"]["content"].append({"type": "text", "text": "child task"})
+        child = [{**launch, "parentUuid": None}, local, _assistant("a3", "r3", {"type": "text", "text": "31"}, "end_turn", 5)]
+        start = {"event": "turn_start", "harness": "claude-code", "session_id": "s", "turn_id": "p2",
+                 "prompt": "delegate", "transcript_path": str(path)}
+        for reference, allowed in ((ref, True), ({**ref, "parentLastUuid": "wrong"}, False),
+                                   ({**ref, "parentSessionId": "other"}, False)):
+            with self.subTest(reference=reference):
+                side = [{**row, "isSidechain": True, "agentId": "child"} for row in child]
+                sub = _jsonl(folder / "agent-child.jsonl", [reference, *side])
+                events = enrich_claude_events([start, {**start, "event": "subagent_start", "agent_id": "child",
+                                                        "agent_transcript_path": str(sub)}], attempts=1)
+                [model] = [e for e in events if e["event"] == "model" and e.get("agent_id") == "child"]
+                self.assertEqual(model["response_id"], "msg_r3")
+                self.assertNotIn("parent result", json.dumps(model))
+                for earlier in (None, {"dest": "other", "replay": "transcript"}, {"dest": "p", "replay": "none"},
+                                {"dest": "p", "replay": "transcript"}):
+                    index = {"claude-code\ts\tp1": earlier} if earlier else {}
+                    [kept] = flush._replayable(index, "claude-code\ts\tp2", "p", [model])
+                    eligible = allowed and earlier == {"dest": "p", "replay": "transcript"}
+                    self.assertEqual("earlier answer" in json.dumps(kept), eligible)
+                    if eligible:
+                        self.assertIn("child result", json.dumps(kept["input_messages"]))
 
     def test_a_subagent_replays_no_earlier_turn_of_the_main_thread(self) -> None:
         """Requests name the earlier turns they replay. A subagent's file holds only the task this turn gave it."""
