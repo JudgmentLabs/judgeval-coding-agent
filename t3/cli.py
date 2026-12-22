@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -22,6 +23,16 @@ class _SpanTooLarge(store.Unavailable):
     """The server rejected a batch that cannot be split further."""
 
 
+def _wire_span(span: dict) -> dict:
+    # Some collectors convert nanoseconds to a float before division. A rounded start can tie the previous call.
+    wire = span.copy()
+    for key in ("startTimeUnixNano", "endTimeUnixNano"):
+        nanos = int(span[key])
+        if int(float(nanos) / 1_000_000) < nanos // 1_000_000:
+            wire[key] = str(int(math.nextafter(nanos, math.inf)))
+    return wire
+
+
 def _send(folder: Path, payload: dict, creds: dict) -> None:
     headers = {
         "Authorization": "Bearer " + creds["JUDGMENT_API_KEY"],
@@ -32,7 +43,7 @@ def _send(folder: Path, payload: dict, creds: dict) -> None:
         headers["X-Organization-Id"] = creds["JUDGMENT_ORG_ID"]
     url = config.traces_url(creds["JUDGMENT_API_URL"])
     # A receipt requires every batch. Never mark a trace complete after a rejected span.
-    batches = flush._batches(export.trace_spans(payload))
+    batches = flush._batches([_wire_span(span) for span in export.trace_spans(payload)])
     while batches:
         batch = batches.pop(0)
         status = flush._post_retrying(folder, url, flush._body(payload, batch), headers)

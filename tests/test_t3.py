@@ -591,6 +591,21 @@ class T3Test(unittest.TestCase):
         second = "2026-01-01T00:00:06Z"
         self.check_late_antigravity_reply(second, second, second)
 
+    def test_adjacent_calls_keep_their_milliseconds_after_otlp_conversion(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        log = self.antigravity_log("planner", [request("Count")])
+        append_steps(log, END, response("17"), notice("system", "Add one"), response("18"),
+                     notice("system", "Add two"), response("20"))
+        self.trace(thread="planner")
+        calls = [s for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(len(calls), 3)
+        for index, call in enumerate(calls):
+            for offset, key in enumerate(("startTimeUnixNano", "endTimeUnixNano")):
+                expected = START + 6000 + index + offset
+                self.assertEqual(int(call[key]) // 1_000_000, expected)
+                self.assertEqual(int(float(call[key]) / 1_000_000), expected)
+
     def test_antigravity_reply_to_an_active_notice_can_start_after_the_turn_ends(self):
         self.thread("planner", "antigravity")
         self.turn("planner", "antigravity", "planner:turn:1")
