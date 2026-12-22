@@ -624,6 +624,21 @@ class ReplayTest(HookCase):
         self.assertEqual(len(spans), 1)
         return spans[0]
 
+    def test_late_child_cannot_make_the_next_turn_lose_its_history(self) -> None:
+        path = self.claude(reads_env=False)
+        self.turn("claude-code", path, "p1", "turn one plan", "done first", T0 + 1_000)
+        self.turn("claude-code", path, "p2", "turn two ask", "done second", T0 + 5_000)
+        self.hook({"v": 1, "harness": "claude-code", "session_id": "s2", "turn_id": "other",
+                   "cwd": str(self.project), "event": "turn_end", "output": "independent", "ts": T0 + 6_000})
+        # A late child extended the first turn's grace period past the second turn's deadline.
+        with mock.patch.object(flush, "_waiting", return_value={"claude-code\ts1\tp1"}):
+            self.assertEqual(self.export(), 1)
+        self.assertEqual(set(self.spans()), {"s2"})
+        self.assertEqual(self.export(), 2)
+        first, second = [span for body in Collector.bodies for span in llm_spans(body)]
+        self.assertIn("turn one plan", first["judgment.input"])
+        self.assertIn("done first", second["judgment.input"])
+
     def test_a_turn_not_sent_with_its_text_is_not_replayed(self) -> None:
         for harness in ("claude-code", "codex"):
             for before in ("off", "metadata"):

@@ -90,6 +90,8 @@ Each turn records the project ID, the API URL, and a fingerprint of the API key 
 
 A turn recorded under a different key stays queued until a sender with that key runs. One sender runs at a time. While it runs, one more sender per key waits for it, so a busy sender for one key never strands another key's turn.
 
+In Claude Code and Codex, a late child can extend the wait before the sender first exports a turn. Later turns in that session wait for the earlier turn so they can retain its history. Other sessions can proceed.
+
 A turn waits for its subagents to finish, for up to 10 minutes. A turn that never ends, because the agent was killed mid-turn, is sent as it stands after a day with no new events.
 
 Secrets are redacted twice: by the hook, before an event reaches the queue, and by the sender, after it reads transcript text. Both use the rules in `core/bin/redact-rules.json`, joined with the project's own from `.judgment/tracing.json` the same way.
