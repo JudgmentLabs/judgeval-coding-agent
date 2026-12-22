@@ -280,6 +280,10 @@ def jp_redact($c; $capture; finish):
            else .redactions = ($b[1] + (.redactions // []) | sort_by(.field, .rule)) end)
     catch ($raw | jp_pick($r.fields.bare) + jp_calls(false) + {redaction_error: true});
 
+def jp_capture_mode($cfg):
+  (if ($cfg | type) == "object" then $cfg else {} end) as $c
+  | {metadata: "metadata", full: "full", sanitized: "sanitized"}[$c.capture | strings] // if $c.redact == false then "full" else "sanitized" end;
+
 def jp_prepare($cfg; $mode; $root; $model; finish):
   if .kind == "command" then
     .
@@ -290,7 +294,7 @@ def jp_prepare($cfg; $mode; $root; $model; finish):
         empty
       else
         # The capture table. judgment_core/optin.py resolve_capture is the same table.
-        ({metadata: "metadata", full: "full", sanitized: "sanitized"}[$c.capture | strings] // if $c.redact == false then "full" else "sanitized" end) as $capture
+        jp_capture_mode($c) as $capture
         | if $capture == "full" then . else jp_redact($c; $capture; finish) end
         | . as $prepared | (if type == "array" then .[0].event else . end) as $event
         | {capture: $capture, ts: ($event.ts | numbers // (now * 1000 | floor)),

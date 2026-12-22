@@ -14,7 +14,7 @@ import json
 import re
 from pathlib import Path
 
-from judgment_core.antigravity_transcript import wake_kind, wake_sender
+from judgment_core.antigravity_transcript import bound_agents, launch_specs, wake_kind, wake_sender
 from judgment_core.identity import text_id
 
 _EMPTY = {
@@ -79,6 +79,10 @@ def _agent_path(transcript: str) -> str:
         except ValueError:
             pass
     return ""
+
+
+def _destination(event: dict) -> list:
+    return [event.get(field) for field in ("export_url", "export_org", "export_project", "capture")]
 
 
 class Fold:
@@ -211,25 +215,6 @@ class Fold:
                 end[field] = event[field]
         return [end]
 
-    def _antigravity_targets(self, event: dict) -> list[str]:
-        raw = event.get("bind_agent")
-        items = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
-        return [item.replace("\t", " ").replace("\n", " ") for item in items if isinstance(item, str) and item]
-
-    def _antigravity_launch_specs(self, event: dict, targets: list[str]) -> dict[str, dict]:
-        if event.get("event") != "tool" or event.get("tool_name") != "invoke_subagent" or event.get("is_error") or not targets:
-            return {}
-        args = event.get("tool_input")
-        subagents = args.get("Subagents") if isinstance(args, dict) and isinstance(args.get("Subagents"), list) else None
-        specs = {}
-        for index, target in enumerate(targets):
-            if subagents is not None:
-                spec = subagents[index] if len(targets) == len(subagents) and isinstance(subagents[index], dict) else {}
-            else:
-                spec = args if len(targets) == 1 and isinstance(args, dict) else {}
-            specs[target] = spec
-        return specs
-
     def _antigravity_bg_wake(self, event: dict, session: str, previous: str) -> bool:
         kind, sender = wake_kind(event, previous)
         if kind == "agent":
@@ -266,7 +251,7 @@ class Fold:
                     parent = saved.get("parent")
                     if isinstance(parent, str) and parent and parent not in (session, agent):
                         event.setdefault("parent_agent_id", parent)
-                    if event.get("capture") != "metadata" and not event.get("redaction_error") and saved.get("project") == event.get("export_project"):
+                    if event.get("capture") != "metadata" and not event.get("redaction_error") and saved.get("destination") == _destination(event):
                         if saved.get("name"):
                             event.setdefault("agent_name", saved["name"])
                         if saved.get("type"):
@@ -281,15 +266,15 @@ class Fold:
         event["turn_id"] = turn
         if event["event"] == "tool_start" and call_key:
             self.s["ag_calls"][call_key] = turn
-        targets = self._antigravity_targets(event)
-        specs = self._antigravity_launch_specs(event, targets)
+        targets = bound_agents(event)
+        specs = launch_specs(event, targets)
         launcher = agent or session
         for target in targets:
             if target != session:
                 self.s["binds"][_key(session, target)] = turn
             if target in specs and target != session and target != launcher:
-                spec = specs[target]
-                meta = {"parent": launcher, "project": event.get("export_project")}
+                spec = specs[target]["args"]
+                meta = {"parent": launcher, "destination": _destination(event)}
                 if isinstance(spec.get("Role"), str) and spec["Role"]:
                     meta["name"] = spec["Role"]
                 if isinstance(spec.get("TypeName"), str) and spec["TypeName"]:

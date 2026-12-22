@@ -3,11 +3,6 @@ include "prepare";
 def is_uuid:
   type == "string" and test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
 
-def capture_mode($cfg):
-  (if ($cfg | type) == "object" then $cfg else {} end) as $c
-  | {metadata: "metadata", full: "full", sanitized: "sanitized"}[$c.capture | strings]
-    // if $c.redact == false then "full" else "sanitized" end;
-
 # The launch result identifies new children. A later message can resume a child.
 def target_agents:
   if (.error // "") != "" then []
@@ -30,7 +25,7 @@ def target_agent:
   target_agents | if length == 0 then null elif length == 1 then .[0] else . end;
 
 # The invocation number restarts at zero for each prompt. The step index continues across turns.
-capture_mode($cfg[0]) as $capture
+jp_capture_mode($cfg[0]) as $capture
 | (.rootConversationId // .conversationId) as $root_id
 | select(($root_id | type) == "string" and $root_id != "" and (.conversationId | type) == "string" and .conversationId != "")
 | (.conversationId != $root_id) as $child
@@ -62,9 +57,10 @@ capture_mode($cfg[0]) as $capture
       + (if .hookEventName == "PreToolUse" then {event: "tool_start"}
          else {event: "tool", is_error: ((.error // "") != ""), bind_agent: target_agent,
                tool_output: (
-                 if (.error // "") != "" then .error
-                 elif .toolCall.name == "manage_task" and $capture != "full" then
-                   if (.result // "") == "" then "" else "[REDACTED:task_output]" end
+                 # The sender must verify the launch before it can restore a task log from the transcript.
+                 if .toolCall.name == "manage_task" and $capture != "full" then
+                   if (.result // "") == "" and (.error // "") == "" then "" else "[REDACTED:task_output]" end
+                 elif (.error // "") != "" then .error
                  else (.result // "") end
                )} end)
   elif .hookEventName == "Stop" then

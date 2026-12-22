@@ -521,6 +521,65 @@ class Antigravity(unittest.TestCase):
         llms = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
         self.assertIn("SAFE_LOG_LINE [REDACTED:github_token]", llms[-1]["judgment.input"])
 
+    def _launch_task(self, command="station report"):
+        task = "parent/task-2"
+        self.write(
+            planner(1),
+            {"step_index": 2, "type": "GENERIC", "content": f"Tool is running as a background task with task id: {task}"},
+            {"step_index": 3, "type": "USER_INPUT", "content": "status"},
+            planner(4),
+            {"step_index": 5, "type": "GENERIC", "content": f"Task: {task}\nStatus: DONE\nLog output:\nSAMPLE_RESULT"},
+            message(6, task, "Command output:\nSAMPLE_RESULT"),
+            planner(7, "done"),
+        )
+        self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="start")
+        launch = {"id": "run", "name": "run_command", "args": {"CommandLine": command}}
+        self.hook("PreToolUse", stepIdx=2, toolCall=launch)
+        self.hook("PostToolUse", stepIdx=2, toolCall=launch, result="started")
+        self.hook("PostInvocation", initialNumSteps=1, invocationNum=0)
+        self.hook("Stop")
+        self.flush()
+
+    def _read_task(self):
+        self.hook("PreInvocation", initialNumSteps=4, invocationNum=0, lastUserInput="status")
+        task = {"id": "status", "name": "manage_task", "args": {"Action": "status", "TaskId": "parent/task-2"}}
+        self.hook("PostToolUse", stepIdx=5, toolCall=task, result="SAMPLE_RESULT")
+        self.hook("PostInvocation", initialNumSteps=4, invocationNum=0)
+        self.request(6, number=1, prompt="status")
+        self.hook("Stop")
+        self.assertNotIn("SAMPLE_RESULT", self.sb.state_text())
+        spans = self.flush()
+        status = next(attrs(s)["judgment.output"] for s in spans if s["name"] == "manage_task")
+        last = next(attrs(s)["judgment.input"] for s in reversed(spans) if attrs(s)["judgment.span_kind"] == "llm")
+        return status, last
+
+    def test_a_verified_task_can_report_in_the_next_turn(self):
+        self._launch_task()
+        for value in self._read_task():
+            self.assertIn("SAMPLE_RESULT", value)
+
+    def test_a_task_obeys_both_the_original_and_current_project_rules(self):
+        self.sb.set_tracing({"enabled": True, "redactCommands": ["station +report"]})
+        self._launch_task()
+        self.sb.set_tracing({"enabled": True})
+        for value in self._read_task():
+            self.assertIn("[REDACTED:custom_command]", value)
+        self.assertNotIn("SAMPLE_RESULT", self.sink.text() + self.sb.state_text())
+
+    def test_a_new_rule_applies_to_old_task_results(self):
+        self._launch_task()
+        self.sb.set_tracing({"enabled": True, "redactCommands": ["station +report"]})
+        for value in self._read_task():
+            self.assertIn("[REDACTED:custom_command]", value)
+        self.assertNotIn("SAMPLE_RESULT", self.sink.text() + self.sb.state_text())
+
+    def test_a_task_cannot_replay_to_another_project(self):
+        self._launch_task()
+        self.sb.env["JUDGMENT_PROJECT_ID"] = "different"
+        for value in self._read_task():
+            self.assertIn("[REDACTED:task_output]", value)
+        self.assertNotIn("SAMPLE_RESULT", self.sink.text() + self.sb.state_text())
+
     def test_unverified_task_logs_withheld_by_default_and_kept_in_full_mode(self):
         task_id = "parent/task-9"
         manage_raw = f"Task: {task_id}\nStatus: DONE\nLog output:\nUNVERIFIED_LOG"

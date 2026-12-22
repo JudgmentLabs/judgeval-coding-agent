@@ -593,6 +593,9 @@ class HiddenCallTests(unittest.TestCase):
         ]
         py, _ = assert_parity(self, events, self.CFG)
         self.assertEqual([(event["tool_input"], event["tool_output"]) for event in py], [(self.BLANK, self.BLANK)] * len(events))
+        public, _ = assert_parity(self, events, {})
+        self.assertEqual([e["tool_input"] for e in public], [e["tool_input"] for e in events])
+        self.assertTrue(all(e["tool_output"] == "out" for e in public))
 
     def test_only_the_call_is_blanked_and_it_is_recorded(self):
         secret = "Qx7Lm2Tz9Rk4" + "Wp8Hn3Vb6Yc1"

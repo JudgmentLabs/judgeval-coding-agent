@@ -72,7 +72,9 @@ Each child has its own conversation in the root session. A peer message stays on
 
 An idle notice can resume a background turn. The sender checks the child ID in the notice against that turn. The CLI can reject an empty model response or record a system error step without a planner response and retry. The failed attempt keeps its status and any usage. The next request and later history omit any failed or empty assistant response.
 
-In sanitized capture (the default), `manage_task` results and task completion messages withhold task logs on disk and in exports unless the creating tool step in the same turn is verified as not redacted. Set `"capture": "full"` explicitly to keep raw task output without verification.
+In sanitized mode, the hook keeps task logs out of the queue. The sender checks the launch step for each task ID. It can use an earlier turn from the same agent and destination if that turn permits replay.
+
+The original rule and the current project rules both apply. If either rule hides a call, its log and completion notice use the same placeholder. If the sender cannot verify the launch, it uses `[REDACTED:task_output]`. This also applies when a status result has no single task ID.
 
 If the CLI stops before the final hook, the queue can hold a partial turn. A tool result that says a message was sent cannot confirm that the recipient ran. Check the recipient's next model input. For a test across turns, use [streamed prompts](https://antigravity.google/docs/cli/headless/) to keep one CLI process open.
 

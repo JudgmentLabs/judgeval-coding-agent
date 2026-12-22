@@ -45,7 +45,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from typing import Iterable
+from typing import Callable, Iterable
 from pathlib import Path
 
 from judgment_core import redact
@@ -527,8 +527,6 @@ def _redact_history(history: list[list[dict]], rs: redact.Ruleset, redactor: _Re
 
 
 def _enrich(events: list[dict]) -> list[dict]:
-    if events and events[0].get("harness") == "antigravity":
-        return enrich_antigravity_events(events)
     return enrich_cursor_events(enrich_codex_events(enrich_claude_events(events)))
 
 
@@ -639,16 +637,36 @@ def _replayable(index: dict, key: str, dest: str, prepared: list[dict]) -> list[
     return redact.blank_calls(out, redact.Ruleset(()), prior=prior) if prior else out
 
 
-def _history(state: Path, index: dict, key: str, dest: str, agents: set[str]) -> dict[str, list[list[dict]]]:
-    """Read earlier turns sent to this project. Each participating agent has its own history budget."""
+def _earlier_kept(index: dict, key: str, dest: str) -> list[tuple[int, str]]:
+    """Eligible turns in this session, oldest first."""
     harness, session, _turn = key.split("\t")
     prefix = f"{harness}\t{session}\t"
     start = int(index[key].get("start") or index[key].get("first") or 0)
-    earlier = sorted(
+    return sorted(
         (int(item.get("start") or 0), other)
         for other, item in index.items()
         if other != key and other.startswith(prefix) and item.get("replay") == "kept" and item.get("dest") == dest and int(item.get("start") or 0) < start
     )
+
+
+def _task_lookup(state: Path, index: dict, key: str, dest: str) -> Callable[[str, int], list[dict]]:
+    """Read earlier tool hooks only for a task whose creation step is absent from this turn."""
+    def lookup(agent: str, step: int) -> list[dict]:
+        for _start, other in reversed(_earlier_kept(index, key, dest)):
+            tools = [e for e in _read_jsonl(_turn_file(state, other))
+                     if e.get("event") in ("tool_start", "tool") and (e.get("agent_id") or "") == agent
+                     and e.get("message_id") == str(step)]
+            if tools:
+                return tools
+        return []
+
+    return lookup
+
+
+def _history(state: Path, index: dict, key: str, dest: str, agents: set[str]) -> dict[str, list[list[dict]]]:
+    """Read earlier turns sent to this project. Each participating agent has its own history budget."""
+    harness = key.split("\t", 1)[0]
+    earlier = _earlier_kept(index, key, dest)
     turns = {agent: [] for agent in agents}
     budget = {agent: HISTORY_BYTES for agent in agents}
     skipped = {agent: 0 for agent in agents}
@@ -736,7 +754,6 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
                 _log(state, "drop a turn: no export stamp names one project for every event")
             continue
         try:
-            prepared = _enrich(events)
             # Transcript events carry no stamp. The hook's events say how the turn was recorded.
             capture = turn_capture(events)
             # Whether the environment the hook redacted with is the one here. Full capture redacted with none.
@@ -745,6 +762,11 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
             rs = redactor.rules(events)
             assert creds is not None
             dest = f"{creds['JUDGMENT_API_URL']} {creds['JUDGMENT_ORG_ID']} {creds['JUDGMENT_PROJECT_ID']}"
+            if key.startswith("antigravity\t"):
+                prior = _task_lookup(state, index, key, dest)
+                prepared = enrich_antigravity_events(events, rules=rs, prior=prior)
+            else:
+                prepared = _enrich(events)
             if capture != "full":
                 prepared = carry_records(events, prepared, redactor.names)
             # A request keeps its transcript input only when every earlier turn it replays may be replayed here.
