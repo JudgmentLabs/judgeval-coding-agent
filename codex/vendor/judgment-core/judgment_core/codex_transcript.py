@@ -399,7 +399,13 @@ def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_
     agent_path = str(meta.get("agent_path") or spawn.get("agent_path") or "")
     base = meta.get("base_instructions") if isinstance(meta.get("base_instructions"), dict) else {}
     instructions = str(base.get("text") or "")
-    chunk = _turn_rows(rows, turn_id, prompt, root_turn_id)
+    # Nested forks can copy several ancestors' turns with the same root ID.
+    # Keep those rows in model history, but count only this child's work.
+    own_rows = rows
+    first = meta.get("subagent_history_start_ordinal")
+    if root_turn_id and type(first) is int and first > 0:
+        own_rows = [row for row in rows if type(row.get("ordinal")) is int and row["ordinal"] >= first]
+    chunk = _turn_rows(own_rows, turn_id, prompt, root_turn_id)
     mine = {id(row) for row in chunk}
     model = next((str(_payload(row)["model"]) for row in chunk if row.get("type") == "turn_context" and _payload(row).get("model")), "")
     thread = {

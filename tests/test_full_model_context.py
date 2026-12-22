@@ -471,6 +471,30 @@ class CodexTest(Shared):
         self.assertEqual(request["tool_calls"], [])
         self.assertEqual(request["tool_results"], [])
 
+    def test_a_grandchild_inherits_launch_history_without_executing_the_launch(self) -> None:
+        spawn = {"parent_thread_id": "middle", "agent_path": "/root/middle/leaf"}
+        meta = {"id": "leaf", "source": {"subagent": {"thread_spawn": spawn}}, "subagent_history_start_ordinal": 30}
+        rows = [
+            _row("session_meta", meta, 0),
+            _row("event_msg", {"type": "task_started", "turn_id": "middle-turn", "root_turn_id": "root"}, 1),
+            _item({"type": "agent_message", "content": "NEW_TASK delegate"}, 1),
+            _item({"type": "function_call", "name": "spawn_agent", "arguments": "{}", "call_id": "launch"}, 2),
+            _row("event_msg", {"type": "turn_aborted", "turn_id": "middle-turn"}, 2),
+            _row("event_msg", {"type": "task_started", "turn_id": "leaf-turn", "root_turn_id": "root"}, 3),
+            _item({"type": "agent_message", "content": "NEW_TASK calculate"}, 3),
+            _item(_text("assistant", "24"), 4),
+            _row("token_usage_record", {**RECORD, "response_id": "leaf-answer"}, 4),
+        ]
+        for ordinal, row in enumerate(rows, 25):
+            row["ordinal"] = ordinal
+        path = _jsonl(self.tmpdir() / "leaf.jsonl", rows)
+        leaf = read_thread(path, root_turn_id="root")
+        self.assertEqual(leaf["task"], "NEW_TASK calculate")
+        [request] = leaf["steps"]
+        self.assertEqual(request["tool_calls"], [])
+        self.assertEqual([m["parts"][0]["id"] for m in request["input"] if m["role"] == "tool"], ["launch"])
+        self.assertIn("NEW_TASK calculate", json.dumps(request["input"]))
+
     def test_follow_up_keeps_the_childs_mail_without_counting_parent_work(self) -> None:
         spawn = {"parent_thread_id": "middle", "agent_path": "/root/middle/leaf"}
         meta = _row("session_meta", {"id": "leaf", "source": {"subagent": {"thread_spawn": spawn}}}, 0)
