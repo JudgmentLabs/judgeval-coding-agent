@@ -18,6 +18,7 @@ class Pending(Unavailable):
 
 
 STOPPED = {"cancelled", "interrupted", "failed"}
+SEND_TOOLS = ("t3_thread_send", "t3_thread_send_attachments")
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,7 @@ class Link:
 def session_ids(turns: list[Turn]) -> set[str]:
     ids = {turn.session for turn in turns}
     ids.update(agent.session for turn in turns for agent in turn.agents if agent.session)
+    ids.update(agent.ref.rsplit(":", 1)[-1] for turn in turns if turn.driver == "codex" for agent in turn.agents)
     return ids
 
 
@@ -138,11 +140,40 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
     """, (thread,))
 
 
+def _delivery(db: sqlite3.Connection, sender: str, link: Link) -> Link | None:
+    # T3 moves a queued input to the active run if the user promotes it to a steer.
+    targets = db.execute("""
+        SELECT run_id, provider_turn_id, json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.inputIntent')
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ? AND type = 'user_message' AND status = 'completed'
+          AND (run_id = ? OR (? = 'queued' AND json_extract(payload_json, '$.inputIntent') = 'promoted_queued_to_steer'))
+          AND json_extract(payload_json, '$.messageId') = ?
+          AND json_extract(payload_json, '$.senderThreadId') = ?
+    """, (link.child, link.child_run, link.transport, link.message, sender)).fetchall()
+    if link.transport == "queued" and not any(row[3] == "promoted_queued_to_steer" for row in targets):
+        canceled = db.execute("""
+            SELECT 1 FROM orchestration_v2_projection_runs
+            WHERE thread_id = ? AND run_id = ? AND status = 'cancelled'
+        """, (link.child, link.child_run)).fetchone()
+        if canceled:
+            return None
+    if len(targets) != 1:
+        raise Unavailable("T3 could not confirm the message recipient.")
+    run, turn, received, intent = targets[0]
+    delivery = "steered" if intent == "promoted_queued_to_steer" else link.transport
+    if delivery not in ("started", "queued", "steered", "restarted"):
+        raise Unavailable("T3 did not confirm the delivery type.")
+    if delivery == "steered" and not (turn and received):
+        raise Unavailable("T3 could not confirm which turn received the message.")
+    return replace(link, child_run=run, transport=delivery, target_turn=turn, received_at=received)
+
+
 def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link]) -> list[Link]:
     # A peer can start a new task under the original parent. Only the actual send owns this link.
     links = []
+    seen = set()
     tools = {prefix + name: name for prefix in ("t3-code.", "t3-code-direct.", "mcp__t3-code__", "mcp_t3-code_")
-             for name in ("delegate_task", "t3_thread_send", "tool_call")}
+             for name in ("delegate_task", *SEND_TOOLS, "tool_call")}
     for thread in sorted(threads):
         calls = db.execute(f"""
             SELECT provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
@@ -154,11 +185,11 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link]) ->
             FROM orchestration_v2_projection_turn_items
             WHERE thread_id = ? AND type = 'dynamic_tool' AND status = 'completed'
               AND json_extract(payload_json, '$.toolName') IN ({','.join('?' for _ in tools)})
-            ORDER BY json_extract(payload_json, '$.ordinal')
+            ORDER BY json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.ordinal')
         """, (thread, *tools))
         for turn, call, start, end, tool, wrapped, output in calls:
             name = wrapped if tools[tool] == "tool_call" else tools[tool]
-            if name not in ("delegate_task", "t3_thread_send"):
+            if name not in ("delegate_task", *SEND_TOOLS):
                 continue
             if not isinstance(output, str) or not output.startswith("{"):
                 continue
@@ -166,38 +197,32 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link]) ->
             task = result.get("taskId")
             message = result.get("messageId")
             if name == "delegate_task":
-                link = tasks.pop(task, None)
-                if not link or result.get("childThreadId") != link.child or turn != link.provider_turn:
-                    raise Unavailable("The T3 launch does not match the child task.")
-                links.append(replace(link, call_id=call, child_run=result.get("childRunId")))
+                child, run = result.get("childThreadId"), result.get("childRunId")
+            else:
+                child, run = result.get("threadId"), result.get("runId")
+            # T3 can return the original result when a client retries the same request.
+            identity = (thread, task, message, child, run)
+            if identity in seen:
                 continue
-            child, run = result.get("threadId"), result.get("runId")
+            seen.add(identity)
+            if name == "delegate_task":
+                link = tasks.pop(task, None)
+                if not link or child != link.child or turn != link.provider_turn:
+                    raise Unavailable("The T3 launch does not match the child task.")
+                links.append(replace(link, call_id=call, child_run=run))
+                continue
             if child not in threads:
                 continue
-            target = db.execute("""
-                SELECT provider_turn_id, json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.inputIntent')
-                FROM orchestration_v2_projection_turn_items
-                WHERE thread_id = ? AND run_id = ? AND type = 'user_message' AND status = 'completed'
-                  AND json_extract(payload_json, '$.messageId') = ?
-                  AND json_extract(payload_json, '$.senderThreadId') = ?
-            """, (child, run, message, thread)).fetchall()
-            if len(target) != 1:
-                raise Unavailable("T3 could not confirm the message recipient.")
-            link = tasks.pop(task, None)
-            if not task:
-                link = Link(turn, "", child, "completed", None, start, end)
+            link = tasks.pop(task, None) if task else Link(turn, "", child, "completed", None, start, end)
             if not link or link.child != child:
                 raise Unavailable("The T3 message does not match the child task.")
-            target_turn, received_at, intent = target[0]
-            delivery = "steered" if intent == "promoted_queued_to_steer" else result.get("delivery")
-            if delivery not in ("started", "queued", "steered", "restarted"):
-                raise Unavailable("T3 did not confirm the delivery type.")
-            if delivery == "steered" and not (target_turn and received_at):
-                raise Unavailable("T3 could not confirm which turn received the message.")
-            links.append(replace(link, provider_turn=turn, call_id=call, child_run=run, message=message,
-                                 transport=delivery, target_turn=target_turn, received_at=received_at))
-    # A provider can expose a host task without the corresponding tool call ID.
-    return links + list(tasks.values())
+            sent = replace(link, provider_turn=turn, call_id=call, child_run=run, message=message, transport=result.get("delivery"))
+            confirmed = _delivery(db, thread, sent)
+            if confirmed:
+                links.append(confirmed)
+    # A provider can omit the launch tool ID. An outside follow-up cannot claim a second launch.
+    launched = {link.child for link in links if not link.message}
+    return links + [task for task in tasks.values() if task.child not in launched]
 
 
 def _antigravity_inputs(db: sqlite3.Connection, turn: Turn) -> tuple[str | None, tuple[str, ...]]:

@@ -60,9 +60,14 @@ def _lock(folder: Path):
         yield
 
 
-def _check_native_exports(state: Path, turns: list[store.Turn]) -> None:
-    sessions = store.session_ids(turns)
+def _check_sessions(cwd: Path, turns: list[store.Turn], options: dict, sessions: set[str]) -> None:
+    for worktree in {t.worktree for t in turns if t.worktree}:
+        if optin.load_project(worktree / ".judgment/tracing.json") != options:
+            raise store.Unavailable("A T3 worktree needs the same explicit tracing settings as the project.")
+    if any(optin.read_session_mode(cwd, sid, options["sessionDefault"]) != "on" for sid in sessions):
+        raise store.Unavailable("Tracing is off for a provider session in this tree.")
     # Native hooks write events before the flusher adds the session to its index.
+    state = optin.state_dir()
     for path in (state / "inbox").glob("*.json"):
         try:
             event = json.loads(path.read_text())
@@ -108,10 +113,12 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -
             pending[turn] = receipt
         if not pending:
             return 0
-        _check_native_exports(folder.parent, turns)
+        sessions = store.session_ids(turns)
+        _check_sessions(cwd, turns, options, sessions)
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
-        groups = export.build(home, cwd, session, turns, links, options, creds, user)
+        groups, children = export.build(home, cwd, session, turns, links, options, creds, user)
+        sessions.update(children)
         conversations = {
             export.field(s, "gen_ai.conversation.id")
             for body in groups.values() for s in export.trace_spans(body)
@@ -120,11 +127,10 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -
         payload = export.thread_trace(groups, set(pending))
         group = export.trace_spans(payload)
         calls = sum(export.field(s, "judgment.span_kind") == "llm" for s in group)
+        if _settings(cwd, preview) != (options, creds):
+            raise store.Unavailable("The Judgment settings changed during this export.")
+        _check_sessions(cwd, turns, options, sessions)
         if not preview:
-            if _settings(cwd, False) != (options, creds):
-                raise store.Unavailable("The Judgment settings changed during this export.")
-            export.check_sessions(cwd, turns, options)
-            _check_native_exports(folder.parent, turns)
             if not label.exists():
                 flush._private_write(label, export.field(group[-1], "judgment.customer_user_id"))
             _send(folder, payload, creds)

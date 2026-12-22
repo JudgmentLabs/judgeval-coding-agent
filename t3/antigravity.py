@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import re
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from pathlib import Path
 
 from judgment_core import antigravity_transcript as ag
 from judgment_core.rows import records
-from t3.store import Link, NativeAgent, Turn, Unavailable, milliseconds
+from t3.store import SEND_TOOLS, STOPPED, Link, NativeAgent, Turn, Unavailable, milliseconds
 
 
 def _children(output: str, cwd: Path) -> list[str]:
@@ -35,23 +35,26 @@ def _children(output: str, cwd: Path) -> list[str]:
     return children
 
 
-def _call_id(call: dict, output: str, step: int, links: list[Link]) -> str:
+def _take_call_id(call: dict, output: str, step: int, links: list[Link]) -> str:
     # A T3 result identifies the native invocation even when ACP omits the tool ID.
     if not links or not call["name"].startswith("mcp_t3-code_"):
         return f"step-{step}"
     name = call["name"].removeprefix("mcp_t3-code_")
     if name == "tool_call" and isinstance(call.get("args"), dict):
         name = call["args"].get("name")
-    if name in ("delegate_task", "t3_thread_send") and output.startswith("{"):
+    if name in ("delegate_task", *SEND_TOOLS) and output.startswith("{"):
         result = json.loads(output)
         for link in links:
             if not link.call_id:
                 continue
             if link.message:
-                if (name == "t3_thread_send" and result.get("messageId") == link.message and result.get("threadId") == link.child
-                        and result.get("runId") == link.child_run):
-                    return link.call_id
-            elif name == "delegate_task" and result.get("taskId") == link.task and result.get("childThreadId") == link.child:
+                matches = (name in SEND_TOOLS and result.get("messageId") == link.message
+                           and result.get("threadId") == link.child and result.get("runId") == link.child_run)
+            else:
+                matches = name == "delegate_task" and result.get("taskId") == link.task and result.get("childThreadId") == link.child
+            if matches:
+                # A retry can return the same delivery. Only the first tool owns the link.
+                links.remove(link)
                 return link.call_id
     return f"step-{step}"
 
@@ -77,12 +80,17 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Tu
         yield dict(seed, event="model_start", ts=when, message_id=str(first))
         for number, call in enumerate(row.get("tool_calls") or [], i + 1):
             result = steps.get(number, {})
+            if not result and turn and turn.status in STOPPED and number > max(steps):
+                # The model requested the tool before the stop. There is no result to add to the history.
+                yield dict(seed, event="tool_start", message_id=str(number), tool_call_id=f"step-{number}",
+                           tool_name=call["name"], tool_input=call.get("args", {}), ts=milliseconds(turn.end))
+                continue
             if result.get("type") != "GENERIC" or result.get("source") != "MODEL":
                 raise Unavailable("Antigravity has no matching result at the tool step.")
             output = ag._GENERIC_META.sub("", result.get("content") or "")
             body = output.partition("\n")[2] if output.startswith("Duration: ") else output
             failed = result.get("status") in ("FAILED", "ERROR", "CANCELED")
-            call_id = _call_id(call, body, number, [] if failed else links)
+            call_id = _take_call_id(call, body, number, [] if failed else links)
             timing = tools.get(call_id)
             step_start = milliseconds(result["created_at"])
             tool_start = milliseconds(timing.start) if timing and timing.start else step_start
@@ -100,7 +108,7 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Tu
 class Child:
     path: Path
     parent: str
-    requests: deque[dict]
+    requests: deque[tuple[str, str | None, dict]]
     name: str | None = None
 
 
@@ -111,18 +119,26 @@ def _launch(brain: Path, child: str, parent: str) -> Child:
     steps = {row["step_index"]: row for row in records(log)}
     if next(iter(steps), None) != 0 or ag._step0_sender(steps) != parent or any(row.get("type") == "USER_INPUT" for row in steps.values()):
         raise Unavailable("Antigravity could not verify the sender of a child task.")
-    # Each agent message starts a new request. Task notices and system events stay with it.
+    # Verify each delivery separately. The next model request sees all messages since the previous call.
     requests = deque()
+    notices = {}
     for index, row in steps.items():
-        message = ag._trusted_message(row)
-        if message and message[1] != "system" and not ag._is_task_sender(message[1]):
-            requests.append({})
-        requests[-1][index] = row
+        if row.get("type") == "SYSTEM_MESSAGE":
+            notices[index] = row
+            message = ag._trusted_message(row)
+            if message and message[1] != "system" and not ag._is_task_sender(message[1]):
+                requests.append((message[1], message[2].rstrip() if index else None, {}))
+            continue
+        request = requests[-1][2]
+        request.update(notices)
+        notices.clear()
+        request[index] = row
     return Child(log, parent, requests)
 
 
 def _child_calls(group, brain, seed, links, children, tasks):
     active = set()
+    sent = defaultdict(deque)
     for event in group:
         if event["event"] != "tool" or event.get("is_error"):
             continue
@@ -132,26 +148,34 @@ def _child_calls(group, brain, seed, links, children, tasks):
             if child in children or child == seed["session_id"]:
                 raise Unavailable("Antigravity has a duplicate child launch.")
             children[child] = _launch(brain, child, sender)
+            sent[child, sender, None].append(event)
         # A recipient in a tool argument alone can never authorize a transcript read.
         args = event.get("tool_input")
-        if event["tool_name"] == "send_message" and isinstance(args, dict) and args.get("Recipient") in children:
+        if event["tool_name"] == "send_message" and isinstance(args, dict) and isinstance(args.get("Recipient"), str):
+            sent[args["Recipient"], sender, str(args.get("Message", "")).rstrip()].append(event)
             targets = [args["Recipient"]]
         for child in targets:
+            if child not in children:
+                continue
             task = children[child]
-            if not task.requests:
-                raise Unavailable("Antigravity has no matching child delivery.")
-            steps = task.requests.popleft()
-            first = next(iter(steps))
-            message = ag._trusted_message(steps[first])
-            if message[1] != sender or (first and message[2].rstrip() != str(args.get("Message", "")).rstrip()):
-                raise Unavailable("Antigravity could not match a child delivery to the sender.")
-            timing = tasks.get(child)
-            start = milliseconds(timing.start) if timing else event["ts"]
-            agent = dict(seed, agent_id=child, parent_agent_id=task.parent, transcript_path=str(task.path), ts=start)
-            if child not in active:
-                group.append(dict(agent, event="subagent_start"))
-                active.add(child)
-            group.extend(_calls(agent, steps, first, links, timing))
+            # A sibling can send before the parent. The recipient transcript determines the order.
+            while task.requests:
+                author, text, steps = task.requests[0]
+                matches = sent.get((child, author, text))
+                if not matches:
+                    break
+                task.requests.popleft()
+                delivery = matches.popleft()
+                timing = tasks.get(child)
+                start = milliseconds(timing.start) if timing else delivery["ts"]
+                agent = dict(seed, agent_id=child, parent_agent_id=task.parent, transcript_path=str(task.path), ts=start)
+                if child not in active:
+                    group.append(dict(agent, event="subagent_start"))
+                    active.add(child)
+                if steps:
+                    group.extend(_calls(agent, steps, next(iter(steps)), links, timing))
+    if any(queue for (recipient, _, _), queue in sent.items() if recipient in children):
+        raise Unavailable("Antigravity could not match a child delivery to the sender.")
     return active
 
 

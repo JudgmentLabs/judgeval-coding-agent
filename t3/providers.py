@@ -21,6 +21,7 @@ class Session:
     """The native agents and earlier requests of one provider session in this export."""
 
     messages: dict[str, list[dict]] = field(default_factory=dict)
+    conversations: dict[str, str] = field(default_factory=dict)
     claude_stops: dict[str, int | None] = field(default_factory=dict)
     claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
     children: dict[str, antigravity.Child] = field(default_factory=dict)
@@ -164,6 +165,8 @@ def _claude_prompts(path: Path, turn: Turn, stops: dict) -> list[dict]:
     # A steer can start a second prompt before T3 closes the provider turn.
     rows = {row["uuid"]: row for row in records(path) if row.get("uuid")}
     current = turn.native_turn
+    if current not in rows and turn.status in STOPPED and not (turn.tools or turn.agents or any(turn.tokens or ())):
+        return []
     prompts = {}
     while current in rows:
         row = rows.pop(current)
@@ -174,6 +177,8 @@ def _claude_prompts(path: Path, turn: Turn, stops: dict) -> list[dict]:
                 break
             prompts[row["promptId"]] = row
         current = row.get("parentUuid")
+        if not current and claude._is_compaction(row):
+            current = row.get("logicalParentUuid")
     if not prompts:
         raise Unavailable("The Claude turn has no verified prompt.")
     return list(reversed(prompts.values()))
@@ -195,6 +200,12 @@ def _claude_tools(events: list[dict]) -> list[dict]:
     return tools
 
 
+def _check_claude_workspace(folder: Path, cwd: Path) -> None:
+    if (not folder.is_absolute() or not folder.resolve().is_relative_to(cwd)
+            or optin.find_optin(folder) != optin.find_optin(cwd)):
+        raise Unavailable("The Claude prompt belongs to another workspace.")
+
+
 def _native_events(turn: Turn, seed: dict, path: Path, cwd: Path) -> list[dict]:
     events = []
     for agent in turn.agents:
@@ -207,8 +218,11 @@ def _native_events(turn: Turn, seed: dict, path: Path, cwd: Path) -> list[dict]:
             log = _codex_child(agent, turn, cwd)
         else:
             log = _one_path(path.parent / turn.session, f"subagents/agent-{child}.jsonl")
-            if not any(row.get("agentId") == child and row.get("sessionId") == turn.session for row in records(log)):
+            prompts = [row for row in records(log) if claude._is_prompt(row)]
+            if not prompts or any(row.get("agentId") != child or row.get("sessionId") != turn.session for row in prompts):
                 raise Unavailable("Claude could not verify a native task.")
+            for folder in {row["cwd"] for row in prompts if row.get("cwd")}:
+                _check_claude_workspace(Path(folder), cwd)
         event = dict(seed, agent_id=child, parent_agent_id=parent, agent_transcript_path=str(log))
         events.append(dict(event, event="subagent_start", ts=milliseconds(agent.start)))
         events.append(dict(event, event="subagent_end", ts=milliseconds(agent.end), is_error=agent.status not in ("completed", "idle")))
@@ -221,12 +235,10 @@ def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Sessi
     candidates = replace(turn, agents=tuple(session.claude_agents.values()))
     current = {agent.ref for agent in turn.agents}
     prepared = []
+    seed.update(harness="claude-code", transcript_path=str(path))
     for prompt in _claude_prompts(path, turn, stops):
-        folder = Path(prompt.get("cwd") or "")
-        if (not folder.is_absolute() or not folder.resolve().is_relative_to(cwd)
-                or optin.find_optin(folder) != optin.find_optin(cwd)):
-            raise Unavailable("The Claude prompt belongs to another workspace.")
-        seed.update(harness="claude-code", turn_id=prompt["promptId"], transcript_path=str(path))
+        _check_claude_workspace(Path(prompt.get("cwd") or ""), cwd)
+        seed["turn_id"] = prompt["promptId"]
         stop = dict(seed, event="turn_end", ts=milliseconds(turn.end), interrupted=turn.status != "completed")
         source = [dict(seed, event="turn_start", prompt=claude._user_text(prompt)), *_native_events(candidates, seed, path, cwd), stop]
         # Only the transcript reader can bind a queued peer notice to the prompt that resumed a child.
@@ -249,7 +261,7 @@ def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Sessi
             prepared.append(event)
         stops[prompt["promptId"]] = None if stop["interrupted"] else stop["ts"]
     prepared.extend(_claude_tools(prepared))
-    return prepared
+    return prepared or [dict(seed, event="turn_start")]
 
 
 def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session: Session) -> list[dict]:

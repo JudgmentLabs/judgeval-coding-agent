@@ -7,10 +7,10 @@ from collections import defaultdict, deque
 from dataclasses import replace
 from pathlib import Path
 
-from judgment_core import flush, optin, redact, spans
+from judgment_core import flush, redact, spans
 from judgment_core.assemble import turn_key
 from t3 import providers
-from t3.store import STOPPED, Link, Turn, Unavailable, milliseconds, session_ids
+from t3.store import STOPPED, Link, Turn, Unavailable, milliseconds
 
 
 def field(span: dict, name: str) -> str:
@@ -104,6 +104,24 @@ def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
         _link(link, parent, [by_turn[turn.provider_turn] for turn in children])
 
 
+def _native_parents(group: list[dict], events: list[dict], conversations: dict[str, str]) -> None:
+    # An idle parent has no span in this turn. Its earlier conversation still owns the child.
+    parents = {e["agent_id"]: e["parent_agent_id"] for e in events
+               if e["event"] == "subagent_start" and e.get("parent_agent_id")}
+    agents = {field(s, "judgment.agent_id"): s for s in group if field(s, "judgment.span_kind") == "agent"}
+    conversations.update((agent, field(span, "gen_ai.conversation.id")) for agent, span in agents.items())
+    for agent, span in agents.items():
+        if span is group[-1]:
+            continue
+        parent = parents.get(agent) or field(span, "judgment.parent_agent_id")
+        if parent not in conversations or parent == agent:
+            raise Unavailable("A native child has no verified parent conversation.")
+        span["attributes"] = [a for a in span["attributes"] if a["key"] != "judgment.parent_agent_id"]
+        span["attributes"].extend(spans._attrs([
+            ("judgment.parent_agent_id", parent), ("agent.t3.parent_conversation_id", conversations[parent]),
+        ]))
+
+
 def _attribute_calls(group: list[dict]) -> None:
     # Trajectory Store takes attributes from the model call, without its ancestors.
     turn_keys = {"agent.harness", "agent.t3.thread_id", "agent.t3.run_id", "agent.t3.attempt", "agent.t3.task_id"}
@@ -116,9 +134,6 @@ def _attribute_calls(group: list[dict]) -> None:
             owner = agents[span["parentSpanId"]]
             span["attributes"].extend(turn)
             span["attributes"].extend(a for a in owner["attributes"] if a["key"] in agent_keys)
-            parent = agents.get(owner["parentSpanId"])
-            if parent and field(parent, "judgment.agent_id") == field(owner, "judgment.parent_agent_id"):
-                span["attributes"].append(spans._attr("agent.t3.parent_conversation_id", field(parent, "gen_ai.conversation.id")))
 
 
 def thread_trace(turns: dict[Turn, dict], pending: set[Turn]) -> dict:
@@ -156,14 +171,6 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn]) -> dict:
     return payload
 
 
-def check_sessions(cwd: Path, turns: list[Turn], config: dict) -> None:
-    for worktree in {t.worktree for t in turns if t.worktree}:
-        if optin.load_project(worktree / ".judgment/tracing.json") != config:
-            raise Unavailable("A T3 worktree needs the same explicit tracing settings as the project.")
-    if any(optin.read_session_mode(cwd, sid, config["sessionDefault"]) != "on" for sid in session_ids(turns)):
-        raise Unavailable("Tracing is off for a provider session in this tree.")
-
-
 def _failed_calls(events: list[dict], group: list[dict]) -> None:
     # The shared renderer can fill the last output from a previous answer. A failed request has no such reply.
     errors = defaultdict(deque)
@@ -188,14 +195,13 @@ def _failed_calls(events: list[dict], group: list[dict]) -> None:
 
 
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
-          config: dict, creds: dict, user: str) -> dict[Turn, dict]:
+          config: dict, creds: dict, user: str) -> tuple[dict[Turn, dict], set[str]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
     trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
     rules = redact.ruleset(config)
     if rules.error:
         raise Unavailable("The project has invalid redaction rules.")
-    check_sessions(cwd, turns, config)
     if not user.isprintable():
         user = ""
     secrets = redact.env_secrets(api_key=creds.get("JUDGMENT_API_KEY", ""))
@@ -242,6 +248,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             for agent, messages in additions.items():
                 past.setdefault(agent, []).extend(messages)
         group = trace_spans(built.payload)
+        _native_parents(group, events, session_state.conversations)
         _failed_calls(events, group)
         for span in group:
             span["traceId"] = trace_id
@@ -258,4 +265,5 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     if any(child.requests for state in sessions.values() for child in state.children.values()):
         raise Unavailable("Antigravity has an unmatched child request.")
     _connect(result, links)
-    return result
+    # ACP can identify a native child before T3 records its provider thread.
+    return result, {child for state in sessions.values() for child in state.children}
