@@ -47,6 +47,8 @@ def spawn_response:
     base + {event: "turn_start", prompt: (.prompt // "")}
     # The Codex app runs its own background requests, such as next-message suggestions, as threads in the project.
     + (if $prompt | jp_test("^This is an app-generated request|^# Overview\\s+Generate \\d+ to \\d+ hyperpersonalized suggestions") then {hidden: true} else {} end)
+  elif ($event == "PreModelRequest" or $event == "PostModelRequest") and .kind == "compaction" then
+    empty
   elif $event == "PreModelRequest" then
     base + {event: "model_start"} | tagged($agent)
   elif $event == "PostModelRequest" then

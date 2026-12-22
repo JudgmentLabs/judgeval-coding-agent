@@ -53,7 +53,9 @@ The hook blocks that prompt, so Codex does not run the skill as a task. The repl
 
 The sender uses `token_usage_record` for each model response. It uses `token_count` if the rollout lacks that record. A second usage event for the same response does not add a span. The sender keeps the response ID, model, and token counts for each request. It subtracts cached input tokens from the input total. A failed attempt can have a separate error span.
 
-If a project rule hides a shell call, the sender also hides the enclosing `exec` script and its result. It keeps the call ID and rule name in the local index. Later requests and child histories keep the placeholders. The rule does not remove the rest of the turn. A project rule must also cover sensitive text that appears in prompts or answers.
+If a project rule hides a shell call, the sender also hides the enclosing `exec` script and its result. The same rule covers later `wait` calls for that cell and a script that collects the result with `write_stdin`. If several scripts overlap, the sender hides each possible match. It keeps the call ID and rule name in the local index. Later requests and child histories keep the placeholders. The rule does not remove the rest of the turn. A project rule must also cover sensitive text that appears in prompts or answers.
+
+A failed attempt can have a hook record without a rollout response. The sender uses the last eligible input before that attempt. An identified compaction does not count as a model reply.
 
 Each model input includes the available history since compaction. The rollout can omit tool definitions or instructions that Codex sent to the provider. If the turn ID does not match, the sender uses only the available hook data and eligible history.
 

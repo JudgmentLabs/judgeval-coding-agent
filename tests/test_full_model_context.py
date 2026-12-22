@@ -385,6 +385,8 @@ class CodexTest(Shared):
         self.assertEqual([event.get("response_id") for event in models], ["resp_1", None, "resp_2"])
         spans = llm_spans(build_request(events).payload)
         self.assertIn("retry later", spans[1]["judgment.output"])
+        self.assertIn("here", spans[1]["judgment.input"])
+        self.assertIn("here", spans[2]["judgment.input"])
         self.assertNotIn("retry later", spans[2]["judgment.input"])
         self.assertIn("done", spans[2]["judgment.output"])
 
@@ -429,6 +431,65 @@ class CodexTest(Shared):
         ], attempts=1)
         self.assertEqual({e.get("agent_id", ""): e["tool_output"] for e in events if e["event"] == "tool"},
                          {"": "here", "worker": "there"})
+
+    def test_resumed_child_uses_the_root_turn_for_replay(self) -> None:
+        rows = [META]
+        for task, root, second in (("first", "p1", 1), ("again", "p2", 5)):
+            rows.extend([
+                _row("event_msg", {"type": "task_started", "turn_id": task, "root_turn_id": root}, second),
+                _row("turn_context", {"turn_id": task, "model": "gpt-5"}, second),
+                _item({"type": "agent_message", "content": "NEW_TASK " + task}, second),
+                _item(_text("assistant", task + " reply"), second + 1),
+                _row("token_usage_record", RECORD, second + 1), _closes(task, second + 2),
+            ])
+        thread = read_thread(_jsonl(self.tmpdir() / "child.jsonl", rows), root_turn_id="p2")
+        self.assertEqual(thread["replay_turns"], ["p1"])
+        self.assertIn("first reply", json.dumps(thread["steps"][0]["input"]))
+
+    def test_a_failed_turn_without_a_rollout_reply_keeps_its_input_and_hook_times(self) -> None:
+        rows = [META, *_opens("t1", 1), _item(_text("user", "prior"), 1),
+                _item(_text("assistant", "prior reply"), 2), _row("token_usage_record", RECORD, 2), _closes("t1", 2),
+                *_opens("t2", 3), _item(_text("user", "next"), 3), _closes("t2", 6)]
+        path = _jsonl(self.tmpdir() / "rollout.jsonl", rows)
+        base = {"harness": "codex", "session_id": "s", "turn_id": "t2", "transcript_path": str(path)}
+        events = enrich_codex_events([
+            {**base, "event": "turn_start", "prompt": "next", "ts": T0 + 3000},
+            {**base, "event": "model_start", "ts": T0 + 4000},
+            {**base, "event": "model", "is_error": True, "output": "failure", "ts": T0 + 5000},
+        ], attempts=1)
+        self.assertEqual([e["event"] for e in events], ["turn_start", "model_start", "model"])
+        self.assertEqual(events[1]["ts"], T0 + 4000)
+        failed = events[2]
+        self.assertEqual(failed["ts"], T0 + 5000)
+        self.assertEqual(failed["replay_turns"], ["t1"])
+        self.assertEqual(failed["system_instructions"], "You are Codex.")
+        self.assertIn("prior reply", json.dumps(failed["input_messages"]))
+        blocked = flush._replayable({}, "codex\ts\tt2", "project", [failed])
+        self.assertNotIn("prior reply", json.dumps(blocked))
+
+    def test_a_retry_keeps_prior_history_and_skips_a_compaction_hook(self) -> None:
+        rows = [META, *_opens("t1", 1), _item(_text("user", "prior"), 1),
+                _item(_text("assistant", "earlier reply"), 2), _row("token_usage_record", RECORD, 2), _closes("t1", 2),
+                *_opens("t2", 3), _item(_text("user", "next"), 3), _call("c", "pwd", 4),
+                _row("token_usage_record", {**RECORD, "response_id": "tool"}, 4), _call_output("c", "here", 5),
+                _row("token_usage_record", {**RECORD, "response_id": "compact"}, 6),
+                _row("compacted", {"replacement_history": [_text("user", "prior"), _text("assistant", "earlier reply"),
+                                                            _text("user", "next")]}, 6),
+                _item(_text("assistant", "done"), 8), _row("token_usage_record", {**RECORD, "response_id": "ok"}, 8)]
+        path = _jsonl(self.tmpdir() / "rollout.jsonl", rows)
+        base = {"harness": "codex", "session_id": "s", "turn_id": "t2", "transcript_path": str(path)}
+        events = enrich_codex_events([
+            {**base, "event": "turn_start", "prompt": "next", "ts": T0 + 3000},
+            {**base, "event": "model", "response_id": "compact", "ts": T0 + 6000},
+            {**base, "event": "model", "is_error": True, "output": "retry", "ts": T0 + 7000},
+        ], attempts=1)
+        calls = [e for e in events if e["event"] == "model"]
+        self.assertEqual([e.get("response_id") for e in calls], ["tool", None, "ok"])
+        self.assertEqual(calls[1]["input_messages"], calls[2]["input_messages"])
+        self.assertEqual(calls[1]["replay_turns"], ["t1"])
+        self.assertIn("earlier reply", json.dumps(calls[1]["input_messages"]))
+        blocked = flush._replayable({}, "codex\ts\tt2", "project", calls)
+        self.assertNotIn("earlier reply", json.dumps(blocked))
 
     def test_an_unrelated_child_turn_never_falls_back_to_another_root(self) -> None:
         rows = [META, _row("event_msg", {"type": "task_started", "turn_id": "child", "root_turn_id": "other"}, 1),
@@ -1012,6 +1073,75 @@ class ReplayTest(HookCase):
             parts = [part for msg in inputs for part in msg["parts"] if part.get("id") == "outer"]
             self.assertEqual([part.get("arguments", part.get("response")) for part in parts], ["[REDACTED:custom_command]"] * 2)
 
+    def test_codex_yielded_exec_keeps_its_results_hidden(self) -> None:
+        running = "Script running with cell ID 12\nWall time 0.1 seconds\nOutput:\n"
+        wait = {"type": "function_call", "name": "wait", "arguments": json.dumps({"cell_id": "12"})}
+        rows = [META, *_opens("t1", 1), _item(_text("user", "run"), 1),
+                _item({"type": "custom_tool_call", "name": "exec", "call_id": "script", "input": "dynamic()"}, 2),
+                _row("token_usage_record", RECORD, 2), _call_output("script", running, 3),
+                _item({**wait, "call_id": "part"}, 5), _row("token_usage_record", RECORD, 5),
+                _call_output("part", running + "private part", 7),
+                _item({**wait, "call_id": "end"}, 8), _row("token_usage_record", RECORD, 8),
+                _call_output("end", "private end", 9), _item(_text("assistant", "done"), 10),
+                _row("token_usage_record", RECORD, 10), _closes("t1", 10)]
+        path = _jsonl(self.tmp / "rollout.jsonl", rows)
+        base = {"harness": "codex", "session_id": "s", "turn_id": "t1", "transcript_path": str(path)}
+        for second in (2, 4, 6):
+            with self.subTest(command_start=second):
+                events = enrich_codex_events([
+                    {**base, "event": "turn_start", "prompt": "run"},
+                    {**base, "event": "tool", "tool_name": "Bash", "tool_call_id": "inner",
+                     "tool_input": "[REDACTED:custom_command]", "ts": T0 + 1000 * second},
+                ], attempts=1)
+                clean = redact.redact_events(events, redact.ruleset(), [])
+                self.assertNotIn("private part", json.dumps(clean))
+                self.assertNotIn("private end", json.dumps(clean))
+                self.assertNotIn("dynamic()", json.dumps(clean))
+                self.assertEqual(set(redact.hidden_calls(clean)[""]), {"script", "part", "end"})
+
+    def test_codex_hides_each_script_that_can_receive_a_command_result(self) -> None:
+        script = {"type": "custom_tool_call", "name": "exec"}
+        rows = [META, *_opens("t1", 1), _item(_text("user", "run"), 1),
+                _item({**script, "call_id": "first", "input": "dynamic()"}, 2), _row("token_usage_record", RECORD, 2),
+                _call_output("first", "session 42", 3),
+                _item({**script, "call_id": "second", "input": "tools.write_stdin({session_id:42})"}, 5),
+                _row("token_usage_record", RECORD, 5), _call_output("second", "protected output", 7),
+                _item({**script, "call_id": "other", "input": "text(2)"}, 8), _row("token_usage_record", RECORD, 8),
+                _call_output("other", "public result", 9)]
+        base = {"harness": "codex", "session_id": "s", "turn_id": "t1", "transcript_path": str(self.tmp / "run.jsonl")}
+        shell = {**base, "tool_name": "Bash", "tool_call_id": "inner", "tool_input": "[REDACTED:custom_path]"}
+        for overlap in (False, True):
+            with self.subTest(overlap=overlap):
+                if overlap:
+                    rows[6] = _call_output("first", "Script running with cell ID 5", 3)
+                _jsonl(self.tmp / "run.jsonl", rows)
+                events = enrich_codex_events([
+                    {**base, "event": "turn_start", "prompt": "run"},
+                    {**shell, "event": "tool_start", "ts": T0 + (5500 if overlap else 2200)},
+                    {**shell, "event": "tool", "ts": T0 + 6000, "tool_output": "[REDACTED:custom_path]"},
+                ], attempts=1)
+                clean = redact.redact_events(events, redact.ruleset(), [])
+                self.assertNotIn("protected output", json.dumps(clean))
+                self.assertNotIn("dynamic()", json.dumps(clean))
+                self.assertIn("public result", json.dumps(clean))
+                self.assertTrue({"first", "second"}.issubset(redact.hidden_calls(clean)[""]))
+
+    def test_codex_wait_in_a_later_turn_obeys_the_original_command_rule(self) -> None:
+        rows = [META, *_opens("first", 1), _item(_text("user", "run"), 1),
+                _item({"type": "custom_tool_call", "name": "exec", "call_id": "script", "input": "dynamic()"}, 2),
+                _row("token_usage_record", RECORD, 2), _call_output("script", "Script running with cell ID 7\n", 3),
+                _closes("first", 3), *_opens("next", 4), _item(_text("user", "check"), 4),
+                _item({"type": "function_call", "name": "wait", "arguments": '{"cell_id":"7"}', "call_id": "finish"}, 5),
+                _row("token_usage_record", RECORD, 5), _call_output("finish", "private end", 6),
+                _item(_text("assistant", "done"), 7), _row("token_usage_record", RECORD, 7)]
+        path = _jsonl(self.tmp / "rollout.jsonl", rows)
+        events = enrich_codex_events([{"event": "turn_start", "harness": "codex", "session_id": "s", "turn_id": "next",
+                                       "transcript_path": str(path), "prompt": "check"}], attempts=1)
+        earlier = {"dest": "p", "replay": "transcript", "hidden_calls": {"": {"script": "custom_command"}}}
+        clean = flush._replayable({"codex\ts\tfirst": earlier}, "codex\ts\tnext", "p", events)
+        self.assertNotIn("private end", json.dumps(clean))
+        self.assertIn("[REDACTED:custom_command]", json.dumps(clean))
+
     def test_codex_exec_with_a_literal_path_needs_no_shell_hook(self) -> None:
         rs = redact.ruleset({"redactPaths": ["private.txt"]})
         args = {"input": 'text(await tools.exec_command({cmd:"cat private.txt"}))'}
@@ -1028,7 +1158,8 @@ class ReplayTest(HookCase):
         own = {**child, "agent_id": "sibling", "input_messages": [{"role": "tool", "parts": [
             {"type": "tool_call_response", "id": "outer", "response": "own result"}]}]}
         tool = {**base, "event": "tool", "agent_id": "sibling", "tool_name": "Read", "tool_call_id": "outer", "tool_input": {"path": "safe"}}
-        events = redact.redact_events([hook, child, own, tool], redact.ruleset(), [])
+        leaf = {**child, "agent_id": "leaf", "parent_agent_id": "child"}
+        events = redact.redact_events([hook, leaf, child, own, tool], redact.ruleset(), [])
         self.assertNotIn("private answer", json.dumps(events))
         self.assertNotIn("dynamic()", json.dumps(events))
         self.assertIn("own result", json.dumps(events))
@@ -1036,6 +1167,10 @@ class ReplayTest(HookCase):
         replay = flush._replayable({"codex\ts1\tt1": earlier}, "codex\ts1\tt2", "project", [{**child, "replay_turns": ["t1"]}])
         self.assertNotIn("private answer", json.dumps(replay))
         self.assertIn("[REDACTED:custom_command]", json.dumps(replay))
+        # The leaf can resume in a turn without its parent.
+        earlier["hidden_calls"] = redact.hidden_calls(events)
+        resumed = flush._replayable({"codex\ts1\tt1": earlier}, "codex\ts1\tt2", "project", [{**leaf, "replay_turns": ["t1"]}])
+        self.assertNotIn("private answer", json.dumps(resumed))
 
 
 class TailReadTest(Shared):
