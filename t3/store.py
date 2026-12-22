@@ -146,6 +146,13 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
     """, (thread,))
 
 
+def _run_stopped(db: sqlite3.Connection, link: Link) -> bool:
+    state = db.execute("""
+        SELECT status FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?
+    """, (link.child, link.child_run)).fetchone()
+    return bool(state and state[0] in STOPPED)
+
+
 def _delivery(db: sqlite3.Connection, sender: str, link: Link,
               provider_runs: dict[tuple[str, str], list[Turn]]) -> Link | None:
     # T3 can move a message between runs. Its ID, sender, and recipient stay the same.
@@ -159,12 +166,8 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link,
           AND json_extract(i.payload_json, '$.senderThreadId') = ?
     """, (link.child, link.message, sender)).fetchall()
     # A canceled queue entry can have no message item.
-    if not targets and (link.child, link.child_run) not in provider_runs:
-        state = db.execute("""
-            SELECT status FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?
-        """, (link.child, link.child_run)).fetchone()
-        if state and state[0] in STOPPED:
-            return None
+    if not targets and (link.child, link.child_run) not in provider_runs and _run_stopped(db, link):
+        return None
     if len(targets) != 1:
         raise Unavailable("T3 could not confirm the message recipient.")
     run, turn, received, intent, status, run_status = targets[0]
@@ -305,6 +308,12 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
         launch = _launch_without_run(db, link)
         if launch:
             links.append(launch)
+    # A later queued turn can complete a task after the launch run stopped before provider start.
+    for link in links:
+        if link.message or (link.child, link.child_run) in provider_runs:
+            continue
+        if link.status not in STOPPED and not _run_stopped(db, link):
+            raise Unavailable("T3 could not verify the child launch run.")
     return links
 
 

@@ -607,6 +607,22 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(child)["judgment.parent_agent_id"], "main")
         self.assertNotIn("agent.t3.task_id", attrs(child))
 
+    def test_queued_turn_can_complete_a_task_after_its_launch_stops_before_provider_start(self):
+        self.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE provider_turn_id='review1'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='interrupted' WHERE run_id='review1'")
+        self.db.execute(f"UPDATE {PREFIX}run_attempts SET status='interrupted' WHERE run_id='review1'")
+        self.turn("review", "claudeAgent", "final", ordinal=2)
+        self.trace()
+        spans = self.sink.spans()
+        launch, = [attrs(s) for s in spans if s["name"] == "delegate_task"]
+        self.assertEqual(launch["agent.t3.task_status"], "completed")
+        self.assertNotIn("judgment.link.target_span_id", launch)
+        _, child = agents(spans)
+        self.assertEqual(attrs(child)["judgment.parent_agent_id"], "main")
+        self.assertNotIn("agent.t3.task_id", attrs(child))
+        self.db.execute(f"DELETE FROM {PREFIX}runs WHERE run_id='review1'")
+        self.assertIn("verify", self.trace("--dry-run", success=False))
+
     def test_missing_launch_run_id_cannot_mask_a_task_conflict(self):
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('delegatedTaskId','another') "
                         "WHERE run_id='review1'")

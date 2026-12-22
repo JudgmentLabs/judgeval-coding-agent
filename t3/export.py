@@ -114,7 +114,7 @@ def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
                 children = [t for t in children if not t.opening_message or t.opening_message == link.message]
         arrival = next((t for t in children if t.run == run
                         and (not link.target_turn or t.provider_turn == link.target_turn)), None)
-        if not parent or (not arrival and link.status not in STOPPED):
+        if not parent or (link.message and not arrival and link.status not in STOPPED):
             raise Unavailable("T3 could not verify both ends of a link.")
         if not link.message and arrival and (arrival != children[0] or arrival.sender_thread not in (None, parent.thread)):
             raise Unavailable("T3 could not verify the child run.")
