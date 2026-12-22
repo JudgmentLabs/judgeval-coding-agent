@@ -178,7 +178,8 @@ def _codex_attempts(path: Path, seed: dict, status: str):
 
 
 def _codex_events(seed: dict, path: Path, turn: Turn, cwd: Path) -> list[dict]:
-    source = [dict(seed, event="turn_start"), *_codex_attempts(path, seed, turn.status), *_native_events(turn, seed, path, cwd)]
+    logs = {agent: _codex_child(agent, turn, cwd) for agent in turn.agents}
+    source = [dict(seed, event="turn_start"), *_codex_attempts(path, seed, turn.status), *_native_events(seed, logs)]
     prepared = codex.enrich_codex_events(source, attempts=1)
     interrupted = {}
     for event in prepared:
@@ -264,32 +265,45 @@ def _check_claude_workspace(folder: Path, cwd: Path) -> None:
         raise Unavailable("The Claude prompt belongs to another workspace.")
 
 
-def _native_events(turn: Turn, seed: dict, path: Path, cwd: Path) -> list[dict]:
-    events = []
-    for agent in turn.agents:
-        # The Codex reference is the spawn call and the child ID. Claude stores the child ID alone.
-        child = agent.ref.rsplit(":", 1)[-1]
+def _claude_children(path: Path, turn: Turn, cwd: Path, session: Session) -> tuple[dict, dict]:
+    logs = {}
+    deliveries = {}
+    for child, agent in session.claude_agents.items():
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", child):
             raise Unavailable("Invalid native agent ID.")
+        log = _one_path(path.parent / turn.session, f"subagents/agent-{child}.jsonl")
+        rows = records(log)
+        prompts = [row for row in rows if claude._is_prompt(row)]
+        if not prompts or any(row.get("agentId") != child or row.get("sessionId") != turn.session for row in prompts):
+            raise Unavailable("Claude could not verify a native task.")
+        for folder in {row["cwd"] for row in prompts if row.get("cwd")}:
+            _check_claude_workspace(Path(folder), cwd)
+        # A second delivery can share the first prompt ID. The next call cannot precede that delivery.
+        pending = None
+        for row in rows:
+            if claude._is_prompt(row) and not row.get("queueTranscriptOnly"):
+                pending = row
+            elif pending and claude._role(row) == "assistant":
+                message = claude._message_id(row) or claude._request_id(row)
+                if message:
+                    deliveries[child, message] = claude._timestamp_ms(pending)
+                pending = None
+        if pending and agent.status not in STOPPED:
+            raise Unavailable("A Claude native task has no reply to its last message yet.")
+        logs[agent] = log
+    return logs, deliveries
+
+
+def _native_events(seed: dict, logs: dict[NativeAgent, Path]) -> list[dict]:
+    events = []
+    for agent, log in logs.items():
+        # The Codex reference is the spawn call and the child ID. Claude stores the child ID alone.
+        child = agent.ref.rsplit(":", 1)[-1]
         parent = agent.parent.rsplit(":", 1)[-1] if agent.parent else ""
-        if turn.driver == "codex":
-            log = _codex_child(agent, turn, cwd)
-        else:
-            log = _one_path(path.parent / turn.session, f"subagents/agent-{child}.jsonl")
-            rows = records(log)
-            prompts = [row for row in rows if claude._is_prompt(row)]
-            if not prompts or any(row.get("agentId") != child or row.get("sessionId") != turn.session for row in prompts):
-                raise Unavailable("Claude could not verify a native task.")
-            for folder in {row["cwd"] for row in prompts if row.get("cwd")}:
-                _check_claude_workspace(Path(folder), cwd)
-            last = next((r for r in reversed(rows) if not r.get("queueTranscriptOnly")
-                         and (claude._is_prompt(r) or claude._role(r) == "assistant")), {})
-            if agent.status not in STOPPED and claude._is_prompt(last):
-                raise Unavailable("A Claude native task has no reply to its last message yet.")
         event = dict(seed, agent_id=child, parent_agent_id=parent, agent_transcript_path=str(log))
         start = dict(event, event="subagent_start", ts=milliseconds(agent.start))
         events.append(start)
-        if turn.driver == "codex":
+        if seed["harness"] == "codex":
             events.extend(_codex_attempts(log, start, agent.status))
         events.append(dict(event, event="subagent_end", ts=milliseconds(agent.end), is_error=agent.status not in ("completed", "idle")))
     return events
@@ -298,7 +312,7 @@ def _native_events(turn: Turn, seed: dict, path: Path, cwd: Path) -> list[dict]:
 def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Session) -> list[dict]:
     # A SendMessage moves the T3 task to the latest run. The native prompt ID still owns each reply.
     stops = session.claude_stops
-    candidates = replace(turn, agents=tuple(session.claude_agents.values()))
+    logs, deliveries = _claude_children(path, turn, cwd, session)
     current = {agent.ref for agent in turn.agents}
     prepared = []
     seed.update(harness="claude-code", transcript_path=str(path))
@@ -306,12 +320,15 @@ def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Sessi
         _check_claude_workspace(Path(prompt.get("cwd") or ""), cwd)
         seed["turn_id"] = prompt["promptId"]
         stop = dict(seed, event="turn_end", ts=milliseconds(turn.end), interrupted=turn.status != "completed")
-        source = [dict(seed, event="turn_start", prompt=claude._user_text(prompt)), *_native_events(candidates, seed, path, cwd), stop]
+        source = [dict(seed, event="turn_start", prompt=claude._user_text(prompt)), *_native_events(seed, logs), stop]
         # Only the transcript reader can bind a queued peer notice to the prompt that resumed a child.
         events = claude.enrich_claude_events(source, attempts=1, prior_stop=stops.get)
         calls = defaultdict(list)
         for event in events:
             if event["event"] == "model":
+                received = deliveries.get((event.get("agent_id"), event.get("message_id")))
+                if received is not None and event.get("ts", 0) < received <= event.get("end_ts", 0):
+                    event["ts"] = received
                 calls[event.get("agent_id")].append(event)
         for event in events:
             child = event.get("agent_id")

@@ -190,7 +190,8 @@ def _child_calls(group, brain, seed, links, children, tasks):
                     group.append(dict(agent, event="subagent_start"))
                     active.add(child)
                 if steps:
-                    group.extend(_calls(agent, steps, next(iter(steps)), links, timing))
+                    # Only the last reply can use the task completion time.
+                    group.extend(_calls(agent, steps, next(iter(steps)), links, timing if not task.requests else None))
     if any(queue for (recipient, _, _), queue in sent.items() if recipient in children):
         raise Unavailable("Antigravity could not match a child delivery to the sender.")
     return active

@@ -652,10 +652,11 @@ class T3Test(unittest.TestCase):
                      message=dict(answer["message"], id="sum", content=[{"type": "text", "text": "21"}]))
         write_log(child, [prompt, answer, follow_up, reply])
         self.trace()
-        _, last = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+        _, last = [s for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
                    and attrs(s)["judgment.agent_id"] == "inspector"]
-        self.assertIn("Add four", last["judgment.input"])
-        self.assertIn("21", last["judgment.output"])
+        self.assertEqual(last["startTimeUnixNano"], str((START + 4000) * 1_000_000))
+        self.assertIn("Add four", attrs(last)["judgment.input"])
+        self.assertIn("21", attrs(last)["judgment.output"])
 
     def test_native_agent_has_its_own_history_in_the_provider_trace(self):
         self.claude_child(self.box.project)
@@ -805,6 +806,14 @@ class T3Test(unittest.TestCase):
         self.assertIn("21", answer["judgment.output"])
         self.assertIn("No new turns", self.trace())
 
+    def bind_antigravity_child(self, child, run, status, start=START):
+        self.thread(child, "antigravity", "boss")
+        task = "job-" + child
+        ref = {"nativeTaskRef": {"nativeId": "call_" + child, "strength": "strong"},
+               "driver": "antigravity", "providerThreadId": child}
+        self.add("subagents", "boss", run, task, child, None, "provider_native", status, None, iso(start), END, json.dumps(ref))
+        self.add("turn_items", "boss", run, run, "subagent", task, status, "{}")
+
     def antigravity_follow_up(self, *, incremental):
         self.thread("boss", "antigravity")
         self.turn("boss", "antigravity", "boss:turn:1")
@@ -821,12 +830,7 @@ class T3Test(unittest.TestCase):
             self.antigravity_log(child, first)
             self.trace(thread="boss")
         self.turn("boss", "antigravity", "boss:turn:2", ordinal=2)
-        self.thread(child, "antigravity", "boss")
-        ref = {"nativeTaskRef": {"nativeId": "call_1", "strength": "strong"},
-               "driver": "antigravity", "providerThreadId": child}
-        self.add("subagents", "boss", "boss2", "job", child, None, "provider_native", "idle",
-                 None, iso(START + 3100), END, json.dumps(ref))
-        self.add("turn_items", "boss", "boss2", "boss2", "subagent", "job", "idle", "{}")
+        self.bind_antigravity_child(child, "boss2", "idle", START + 3100)
         self.antigravity_log("boss", main + [
             request("Continue"),
             response("", {"name": "send_message", "args": {"Recipient": child, "Message": "Add four"}}),
@@ -962,12 +966,7 @@ class T3Test(unittest.TestCase):
         sender, receiver, messages = self.antigravity_sibling_messages()
         self.antigravity_log(receiver, messages)
         self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='boss1'")
-        self.thread(sender, "antigravity", "boss")
-        ref = {"nativeTaskRef": {"nativeId": "call_1", "strength": "strong"},
-               "driver": "antigravity", "providerThreadId": sender}
-        self.add("subagents", "boss", "boss1", "sent", sender, None, "provider_native", "completed",
-                 None, iso(START), END, json.dumps(ref))
-        self.add("turn_items", "boss", "boss1", "boss1", "subagent", "sent", "completed", "{}")
+        self.bind_antigravity_child(sender, "boss1", "completed")
         self.trace(thread="boss")
         replies = [attrs(s)["judgment.output"] for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
                    and attrs(s)["judgment.agent_id"] == receiver]
@@ -976,13 +975,17 @@ class T3Test(unittest.TestCase):
 
     def test_antigravity_preserves_sibling_and_queued_parent_messages_in_recipient_order(self):
         _, receiver, messages = self.antigravity_sibling_messages()
+        self.bind_antigravity_child(receiver, "boss1", "idle")
         self.antigravity_log(receiver, messages)
         self.assertIn("reply", self.trace(thread="boss", success=False))
         self.assertFalse(self.sink.requests)
         self.antigravity_log(receiver, messages + [response("Both")])
         self.trace(thread="boss")
-        calls = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+        spans = [s for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
                  and attrs(s)["judgment.agent_id"] == receiver]
+        for previous, current in zip(spans, spans[1:]):
+            self.assertLessEqual(int(previous["endTimeUnixNano"]), int(current["startTimeUnixNano"]))
+        calls = [attrs(s) for s in spans]
         self.assertEqual(len(calls), 3)
         self.assertIn("Sibling", calls[1]["judgment.input"])
         self.assertNotIn("First", calls[1]["judgment.input"])
