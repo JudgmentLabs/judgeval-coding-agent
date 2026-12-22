@@ -505,6 +505,28 @@ class T3Test(unittest.TestCase):
         self.assertEqual([m["parts"][0]["content"].removesuffix("x" * 360_000).strip() for m in retained],
                          ["Question 2", "Answer 2", "Question 3", "Answer 3", "Question 4"])
 
+    def test_oversized_turn_keeps_the_last_reply_and_complete_tool_pairs(self):
+        self.box.set_tracing({"capture": "full"})
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.turn("planner", "antigravity", "planner:turn:2", ordinal=2)
+        first = {"name": "count", "args": {"data": "a" * 550_000}}
+        second = {"name": "run_command", "args": {"CommandLine": "count"}}
+        result = {"type": "GENERIC", "source": "MODEL", "content": "x" * 550_000}
+        self.antigravity_log("planner", [
+            request("Count both files"), response("", first), dict(result, content="5"),
+            response("", second), result, response("17"),
+            request("Add four"), response("21"),
+        ])
+        self.trace(thread="planner")
+        _, _, last, resumed = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        previous = json.loads(last["judgment.input"]) + json.loads(last["judgment.output"])
+        retained = json.loads(resumed["judgment.input"])
+        self.assertEqual([m["role"] for m in retained], ["assistant", "tool", "assistant", "user"])
+        self.assertEqual(retained[:-1], previous[3:])
+        self.assertEqual(resumed["agent.t3.earlier_messages_omitted"], "3")
+        self.assertNotIn("agent.t3.earlier_turns_omitted", resumed)
+
     def test_rejection_does_not_create_a_receipt(self):
         self.sink.status = 413
         self.assertIn("413", self.trace("--follow", success=False))

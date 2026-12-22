@@ -133,8 +133,10 @@ def _annotate_agents(group: list[dict], events: list[dict], session: providers.S
     conversations.update((agent, field(span, "gen_ai.conversation.id")) for agent, span in agents.items())
     for agent, span in agents.items():
         history = session.history.get("" if span is group[-1] else agent)
-        if history and history.omitted:
-            span["attributes"].append(spans._attr("agent.t3.earlier_turns_omitted", history.omitted))
+        if history and history.omitted_turns:
+            span["attributes"].append(spans._attr("agent.t3.earlier_turns_omitted", history.omitted_turns))
+        if history and history.omitted_messages:
+            span["attributes"].append(spans._attr("agent.t3.earlier_messages_omitted", history.omitted_messages))
         if span is group[-1]:
             continue
         parent = parents.get(agent) or field(span, "judgment.parent_agent_id")
@@ -150,7 +152,8 @@ def _attribute_calls(group: list[dict]) -> None:
     # Trajectory Store takes attributes from the model call, without its ancestors.
     turn_keys = {"agent.harness", "agent.t3.thread_id", "agent.t3.run_id", "agent.t3.attempt", "agent.t3.task_id"}
     agent_keys = {"judgment.agent_id", "judgment.parent_agent_id", "agent.t3.message_id",
-                  "agent.t3.sender_agent_id", "agent.t3.parent_conversation_id", "agent.t3.earlier_turns_omitted"}
+                  "agent.t3.sender_agent_id", "agent.t3.parent_conversation_id",
+                  "agent.t3.earlier_turns_omitted", "agent.t3.earlier_messages_omitted"}
     turn = [a for a in group[-1]["attributes"] if a["key"] in turn_keys]
     agents = {s["spanId"]: s for s in group if field(s, "judgment.span_kind") == "agent"}
     for span in group:

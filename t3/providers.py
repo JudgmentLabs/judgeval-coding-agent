@@ -19,20 +19,35 @@ from t3.store import STOPPED, Link, NativeAgent, Turn, Unavailable, milliseconds
 
 @dataclass
 class AgentHistory:
-    """Keep the latest complete turns for requests that need reconstructed input."""
+    """Keep recent turns for requests that need reconstructed input."""
 
     turns: deque[tuple[int, list[dict]]] = field(default_factory=deque)
     size: int = 0
-    omitted: int = 0
+    omitted_turns: int = 0
+    omitted_messages: int = 0
 
     def append(self, messages: list[dict]) -> None:
-        size = len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
-        self.turns.append((size, messages))
-        self.size += size
-        while self.size > flush.HISTORY_BYTES:
+        # Each message accounts for a JSON separator or the two list brackets.
+        sizes = [len(json.dumps(m, ensure_ascii=False).encode("utf-8")) + 2 for m in messages]
+        size = sum(sizes)
+        while self.turns and self.size + size > flush.HISTORY_BYTES:
             length, _ = self.turns.popleft()
             self.size -= length
-            self.omitted += 1
+            self.omitted_turns += 1
+            self.omitted_messages = 0
+        if size > flush.HISTORY_BYTES:
+            # Keep the end of an oversized turn. A tool result must stay with its request.
+            for start, length in enumerate(sizes):
+                if size <= flush.HISTORY_BYTES and messages[start]["role"] != "tool":
+                    messages = messages[start:]
+                    self.omitted_messages = start
+                    break
+                size -= length
+            else:
+                self.omitted_turns += 1
+                return
+        self.turns.append((size, messages))
+        self.size += size
 
     def messages(self) -> list[dict]:
         return [message for _, turn in self.turns for message in turn]
