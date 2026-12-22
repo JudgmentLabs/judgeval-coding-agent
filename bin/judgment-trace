@@ -2,4 +2,9 @@
 BIN=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$BIN/.." && pwd)
 export PYTHONPATH="$ROOT/core${PYTHONPATH:+:$PYTHONPATH}"
+if [ "${1:-}" = t3 ]; then
+  shift
+  export PYTHONPATH="$ROOT:$PYTHONPATH"
+  exec python3 "$ROOT/t3/cli.py" "$@"
+fi
 exec python3 -m judgment_core.cli "$@"

@@ -1,0 +1,354 @@
+"""Build one trace with separate model histories for a verified T3 thread tree."""
+
+from __future__ import annotations
+
+import subprocess
+from collections import defaultdict, deque
+from dataclasses import replace
+from pathlib import Path
+
+from judgment_core import flush, redact, spans
+from judgment_core.assemble import turn_key
+from judgment_core.messages import text_message
+from t3 import providers
+from t3.store import STOPPED, Link, Turn, Unavailable, milliseconds
+
+
+def field(span: dict, name: str) -> str:
+    return next((attr["value"].get("stringValue", "") for attr in span["attributes"] if attr["key"] == name), "")
+
+
+def customer_user(creds: dict) -> str:
+    if creds.get("JUDGMENT_CUSTOMER_USER_ID"):
+        return creds["JUDGMENT_CUSTOMER_USER_ID"]
+    try:
+        result = subprocess.run(["git", "config", "--global", "user.email"], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def trace_spans(payload: dict) -> list[dict]:
+    return payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+
+
+def _host_span(group: list[dict], name: str, identity: str, start: str, end: str, status: str) -> dict:
+    # T3 can report an event without a native tool ID. Do not count a second tool or model.
+    root = group[-1]
+    span = spans._span(
+        trace_id=root["traceId"], span_id=spans._ident(16, root["traceId"], name, identity),
+        parent=root["spanId"], name=name, start_ms=milliseconds(start), end_ms=milliseconds(end),
+        attributes=spans._attrs([
+            ("judgment.span_kind", "span"), ("judgment.session_id", field(root, "judgment.session_id")),
+            ("gen_ai.conversation.id", field(root, "gen_ai.conversation.id")),
+            ("judgment.customer_user_id", field(root, "judgment.customer_user_id")),
+            ("judgment.input", identity), ("judgment.output", status),
+        ]),
+    )
+    group.insert(-1, span)
+    spans._contain(group)
+    return span
+
+
+def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None) -> None:
+    task = spans._ident(32, "t3-task", link.task) if link.task else None
+    message = spans._ident(32, "t3-message", link.message) if link.message else None
+    matches = [s for s in parent if link.call_id and field(s, "gen_ai.tool.call.id") == link.call_id]
+    if len(matches) > 1:
+        raise Unavailable("Two tools refer to the same T3 launch.")
+    if matches:
+        invocation = matches[0]
+    else:
+        name = "T3 send" if message else "T3 delegation"
+        outcome = link.transport if arrival and link.transport else link.status
+        invocation = _host_span(parent, name, message or task, link.start, link.end, outcome)
+    source = next(s for s in parent if s["spanId"] == invocation["parentSpanId"])
+    if not message:
+        # A later run in the same child thread keeps the parent even if the launch was canceled.
+        for group in children:
+            group[-1]["attributes"].extend(spans._attrs([
+                ("judgment.parent_agent_id", field(source, "judgment.agent_id")),
+                ("agent.t3.parent_conversation_id", field(source, "gen_ai.conversation.id")),
+            ]))
+    if not arrival:
+        invocation["attributes"].extend(spans._attrs([("agent.t3.task_id", task), ("agent.t3.task_status", link.status)]))
+        return
+    target = arrival[-1]
+    if link.transport == "steered":
+        # A steer arrives inside an existing turn. Its root still belongs to the original launch.
+        target = _host_span(arrival, "T3 message", message, link.received_at, link.received_at, link.transport)
+        if task and link.received_run == link.child_run:
+            target["attributes"].append(spans._attr("agent.t3.task_id", task))
+    if field(invocation, "judgment.link.target_span_id") or field(target, "judgment.link.source_span_id"):
+        raise Unavailable("A T3 span has conflicting links.")
+    invocation["attributes"].extend(spans._attrs([
+        ("judgment.link.target_trace_id", target["traceId"]), ("judgment.link.target_span_id", target["spanId"]),
+        ("agent.t3.task_id", task), ("agent.t3.task_status", link.status if task else None),
+        ("agent.t3.completion_delivery", link.delivery), ("agent.t3.message_id", message),
+        ("agent.t3.delivery", link.transport),
+    ]))
+    target["attributes"].extend(spans._attrs([
+        ("judgment.link.source_trace_id", invocation["traceId"]), ("judgment.link.source_span_id", invocation["spanId"]),
+    ]))
+    if message:
+        # Retries keep the opening message. Only one span records delivery.
+        recipients = [target] if link.transport == "steered" else [group[-1] for group in children]
+        for recipient in recipients:
+            recipient["attributes"].extend(spans._attrs([
+                ("agent.t3.message_id", message), ("agent.t3.sender_agent_id", field(source, "judgment.agent_id")),
+            ]))
+
+
+def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
+    by_turn = {turn.provider_turn: turn for turn in turns}
+    groups = {turn: trace_spans(payload) for turn, payload in turns.items()}
+    tasks = {}
+    openings = set()
+    for link in links:
+        parent = by_turn.get(link.provider_turn)
+        children = [t for t in turns if t.thread == link.child]
+        run = link.received_run or link.child_run
+        if link.message:
+            children = [t for t in children if t.run == run]
+            if link.transport != "steered":
+                children = [t for t in children if not t.opening_message or t.opening_message == link.message]
+        arrival = next((t for t in children if t.run == run
+                        and (not link.target_turn or t.provider_turn == link.target_turn)), None)
+        if not parent or (link.message and not arrival and link.status not in STOPPED):
+            raise Unavailable("T3 could not verify both ends of a link.")
+        if not link.message and arrival and (arrival != children[0] or arrival.sender_thread not in (None, parent.thread)):
+            raise Unavailable("T3 could not verify the child run.")
+        # A moved message keeps its source task. The destination run has its own task.
+        if link.task and link.child_run:
+            key = (link.child, link.child_run)
+            if tasks.setdefault(key, link.task) != link.task:
+                raise Unavailable("Two T3 tasks claim the same run.")
+        if arrival and link.transport != "steered":
+            openings.add((arrival.thread, arrival.run, arrival.opening_message))
+        _link(link, groups[parent], [groups[t] for t in children], groups.get(arrival))
+    for turn, group in groups.items():
+        root = group[-1]
+        # The parent belongs to the thread. The task belongs to one run, including its retries.
+        task = tasks.get((turn.thread, turn.run), turn.delegated_task)
+        if turn.delegated_task and task != turn.delegated_task:
+            raise Unavailable("The T3 run and its delivery refer to different tasks.")
+        if task:
+            root["attributes"].append(spans._attr("agent.t3.task_id", spans._ident(32, "t3-task", task)))
+        # A terminal send can leave only the recipient's opening message. Never invent a source tool.
+        if not turn.sender_thread or (turn.thread, turn.run, turn.opening_message) in openings:
+            continue
+        senders = {t.session for t in turns if t.thread == turn.sender_thread}
+        if len(senders) == 1:
+            root["attributes"].extend(spans._attrs([
+                ("agent.t3.message_id", spans._ident(32, "t3-message", turn.opening_message)),
+                ("agent.t3.sender_agent_id", senders.pop()),
+            ]))
+
+
+def _annotate_agents(group: list[dict], events: list[dict], session: providers.Session) -> None:
+    # An explicit compaction can replace the entire context. Link the next real request to that turn.
+    if session.compaction_span_id:
+        for span in group:
+            if span.get("parentSpanId") == group[-1]["spanId"] and field(span, "judgment.span_kind") == "llm":
+                span["attributes"].append(spans._attr("agent.t3.compaction_span_id", session.compaction_span_id))
+                session.compaction_span_id = None
+                break
+    # An idle parent has no span in this turn. Its earlier conversation still owns the child.
+    parents = {e["agent_id"]: e["parent_agent_id"] for e in events
+               if e["event"] == "subagent_start" and e.get("parent_agent_id")}
+    agents = {field(s, "judgment.agent_id"): s for s in group if field(s, "judgment.span_kind") == "agent"}
+    conversations = session.conversations
+    conversations.update((agent, field(span, "gen_ai.conversation.id")) for agent, span in agents.items())
+    for agent, span in agents.items():
+        history = session.history.get("" if span is group[-1] else agent)
+        if history and history.omitted_turns:
+            span["attributes"].append(spans._attr("agent.t3.earlier_turns_omitted", history.omitted_turns))
+        if history and history.omitted_messages:
+            span["attributes"].append(spans._attr("agent.t3.earlier_messages_omitted", history.omitted_messages))
+        if span is group[-1]:
+            continue
+        parent = parents.get(agent) or field(span, "judgment.parent_agent_id")
+        if parent not in conversations or parent == agent:
+            raise Unavailable("A native child has no verified parent conversation.")
+        span["attributes"] = [a for a in span["attributes"] if a["key"] != "judgment.parent_agent_id"]
+        span["attributes"].extend(spans._attrs([
+            ("judgment.parent_agent_id", parent), ("agent.t3.parent_conversation_id", conversations[parent]),
+        ]))
+
+
+def _attribute_calls(group: list[dict]) -> None:
+    # Trajectory Store takes attributes from the model call, without its ancestors.
+    turn_keys = {"agent.harness", "agent.t3.thread_id", "agent.t3.run_id", "agent.t3.attempt", "agent.t3.task_id"}
+    agent_keys = {"judgment.agent_id", "judgment.parent_agent_id", "agent.t3.message_id",
+                  "agent.t3.sender_agent_id", "agent.t3.parent_conversation_id",
+                  "agent.t3.earlier_turns_omitted", "agent.t3.earlier_messages_omitted"}
+    turn = [a for a in group[-1]["attributes"] if a["key"] in turn_keys]
+    agents = {s["spanId"]: s for s in group if field(s, "judgment.span_kind") == "agent"}
+    for span in group:
+        if field(span, "judgment.span_kind") == "llm":
+            owner = agents[span["parentSpanId"]]
+            span["attributes"].extend(turn)
+            span["attributes"].extend(a for a in owner["attributes"] if a["key"] in agent_keys)
+
+
+def thread_trace(turns: dict[Turn, dict], pending: set[Turn], sent: set[str] | None = None) -> dict:
+    """Send new calls and refresh the spans that contain them."""
+    first = next(iter(turns))
+    payload = turns[first]
+    groups = {turn: trace_spans(body) for turn, body in turns.items()}
+    if len({s["spanId"] for group in groups.values() for s in group}) != sum(map(len, groups.values())):
+        raise Unavailable("More than one event produced the same T3 span.")
+    coordinator = [group[-1] for turn, group in groups.items() if turn.thread == first.thread]
+    root = coordinator[0]
+    trace_id = root["traceId"]
+    revision = sum(len(group) for group in groups.values())
+    host = spans._span(
+        trace_id=trace_id, span_id=spans._ident(16, trace_id, "host"), parent=None, name="T3 Code",
+        start_ms=min(milliseconds(turn.start) for turn in turns),
+        end_ms=max(milliseconds(turn.end) for turn in turns),
+        attributes=spans._attrs([
+            ("judgment.span_kind", "span"), ("judgment.session_id", field(root, "judgment.session_id")),
+            ("judgment.customer_user_id", field(root, "judgment.customer_user_id")),
+            ("judgment.input", field(root, "judgment.input")),
+            ("judgment.output", field(coordinator[-1], "judgment.output")),
+            ("judgment.update_id", revision),
+        ]),
+    )
+    # T3 can finish a launch before the child returns. Keep the actual tool and agent intervals.
+    additions = []
+    for turn, group in groups.items():
+        group[-1]["parentSpanId"] = host["spanId"]
+        if turn in pending:
+            _attribute_calls(group)
+            for span in group:
+                if sent and span["spanId"] in sent:
+                    if field(span, "judgment.span_kind") != "agent":
+                        continue
+                    span["attributes"].append(spans._attr("judgment.update_id", revision))
+                additions.append(span)
+    spans._contain([group[-1] for group in groups.values()] + [host])
+    for attr in payload["resourceSpans"][0]["resource"]["attributes"]:
+        if attr["key"] in ("service.name", "agent.harness"):
+            attr["value"]["stringValue"] = "t3-code"
+    trace_spans(payload)[:] = additions + [host]
+    return payload
+
+
+def _failed_calls(events: list[dict], group: list[dict]) -> None:
+    # The shared renderer can fill the last output from a previous answer. A failed request has no such reply.
+    errors = defaultdict(deque)
+    for event in events:
+        if event["event"] == "model" and event.get("is_error"):
+            errors[event.get("agent_id") or event["session_id"]].append(event)
+    if not errors:
+        return
+    owners = {s["spanId"]: field(s, "judgment.agent_id") for s in group if field(s, "judgment.span_kind") == "agent"}
+    for span in group:
+        if field(span, "judgment.span_kind") != "llm" or span.get("status", {}).get("code") != 2:
+            continue
+        attempt = errors[owners[span["parentSpanId"]]].popleft()
+        if attempt.get("output") or attempt.get("tool_calls"):
+            continue
+        span["attributes"] = [a for a in span["attributes"] if a["key"] != "judgment.output"]
+        if attempt["harness"] == "codex" and attempt.get("response_id"):
+            span["status"]["message"] = "Codex recorded token usage without a reply for this attempt."
+            span["attributes"].append(spans._attr("error.type", "IncompleteResponse"))
+        elif attempt["harness"] == "antigravity":
+            span["status"]["message"] = "Antigravity recorded an error without a reply for this attempt."
+
+
+def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
+          config: dict, creds: dict, user: str) -> tuple[dict[Turn, dict], dict[str, Path]]:
+    """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
+    trace_id = spans._ident(32, "t3-trace", session)
+    capture = config["capture"]
+    rules = redact.ruleset(config)
+    if rules.error:
+        raise Unavailable("The project has invalid redaction rules.")
+    if not user.isprintable():
+        user = ""
+    secrets = redact.env_secrets(api_key=creds.get("JUDGMENT_API_KEY", ""))
+    index = {}
+    result = {}
+    logs = {}
+    children = providers.codex_children(turns, cwd)
+    sessions = defaultdict(providers.Session)
+    for turn in turns:
+        if turn.driver == "claudeAgent":
+            sessions[turn.driver, turn.session].claude_agents.update((agent.ref, agent) for agent in turn.agents)
+    for turn in turns:
+        native = replace(turn, agents=tuple(children[turn])) if turn in children else turn
+        session_state = sessions[turn.driver, turn.session]
+        events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
+                                  links, session_state)
+        compaction_usage = events[0].pop("compaction_usage", [])
+        compacted = events[0].get("turn_origin") == "compaction"
+        if turn.driver == "antigravity":
+            logs[turn.session] = Path(events[0]["transcript_path"])
+        keys = {turn_key(e) for e in events if e["event"] == "turn_start"}
+        if not keys.isdisjoint(index):
+            raise Unavailable("More than one T3 turn refers to the same native turn.")
+        # Each prompt in this turn uses the same destination and capture policy.
+        replay = {"dest": session, "replay": "none" if capture == "metadata" else "transcript"}
+        index.update(dict.fromkeys(keys, replay))
+        events[0].update(customer_user_id=user, environment=config["environment"], capture=capture)
+        events = flush._replayable(index, turn_key(events[0]), session, events)
+        if capture == "metadata":
+            events = [redact.metadata_event(event, rules, secrets) for event in events]
+        elif capture == "sanitized":
+            events = redact.redact_events(events, rules, secrets)
+        elif user:
+            events[0]["customer_user_id"] = redact.redact_event({"customer_user_id": user}, rules, secrets).get("customer_user_id", "")
+        if turn.driver == "antigravity" and capture == "sanitized":
+            for event in events:
+                if event["event"] == "tool" and event.get("message_id"):
+                    tool = {key: value for key, value in event.items() if key != "tool_output"}
+                    session_state.task_tools[event.get("agent_id", ""), int(event["message_id"])] = [tool]
+        audit = redact.turn_redaction(events) if capture != "full" else None
+        if audit and audit.get("error"):
+            replay["replay"] = "none"
+        past = {agent: history.messages() for agent, history in session_state.history.items()}
+        # A notice before the prompt is part of this turn. Keep the user prompt as the agent input.
+        notices = [text_message("user", text) for text in events[0].get("received", [])]
+        if notices:
+            past.setdefault("", []).extend(notices)
+        built = spans.build_request(events, history=past.get(""), agent_history=past, redaction=audit)
+        if not built:
+            raise Unavailable("The native turn has no usable spans.")
+        replay["hidden_calls"] = redact.hidden_calls(events)
+        group = trace_spans(built.payload)
+        _annotate_agents(group, events, session_state)
+        if compacted:
+            session_state.compaction_span_id = group[-1]["spanId"]
+        if capture != "metadata" and built.messages:
+            additions = built.messages if isinstance(built.messages, dict) else {"": built.messages}
+            for agent, messages in additions.items():
+                if not agent and notices:
+                    messages = notices + messages
+                session_state.history.setdefault(agent, providers.AgentHistory()).append(messages)
+        _failed_calls(events, group)
+        for span in group:
+            span["traceId"] = trace_id
+            for attr in span["attributes"]:
+                if attr["key"] == "judgment.session_id":
+                    attr["value"]["stringValue"] = session
+        group[-1]["attributes"].extend(spans._attrs([
+            ("agent.harness", events[0]["harness"]),
+            ("agent.t3.thread_id", spans._ident(32, "t3-thread", turn.thread)),
+            ("agent.t3.run_id", spans._ident(32, "t3-run", turn.run)),
+            ("agent.t3.attempt", turn.attempt),
+        ]))
+        if compaction_usage:
+            for key in ("input_tokens", "output_tokens"):
+                total = sum(int(usage.get(key, 0)) for usage in compaction_usage)
+                group[-1]["attributes"].append(spans._attr("agent.t3.compaction." + key, total))
+        result[turn] = built.payload
+    if any(state.pending_tools for state in sessions.values()):
+        raise Unavailable("The native log has no final response after a tool request yet.")
+    if any(child.requests for state in sessions.values() for child in state.children.values()):
+        raise Unavailable("Antigravity has an unmatched child request.")
+    _connect(result, links)
+    # ACP can identify a native child before T3 records its provider thread.
+    for state in sessions.values():
+        logs.update((child, task.path) for child, task in state.children.items())
+    return result, logs

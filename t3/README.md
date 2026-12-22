@@ -1,0 +1,111 @@
+# Trace T3 Code in Judgment
+
+One trace contains a T3 thread, its delegated children, and their native subagents. Each independent model history has a conversation. A follow-up adds calls to the same trace.
+
+The command supports local Codex, Claude Code, and Antigravity sessions. It reads T3 Code and native transcripts on the same machine. The standalone provider plugins do not start the T3 watcher.
+
+## Start the watcher
+
+1. Clone this repository. Add its `bin` directory to your `PATH`.
+2. Set the [Judgment credentials](../README.md#credentials). Set `JUDGMENT_CUSTOMER_USER_ID` to a stable user ID.
+3. Open a terminal in the project root that you registered with T3 Code.
+4. Run `judgment-trace status`. If the project has no settings, run `judgment-trace enable`.
+5. Review the [capture and redaction rules](../README.md#turn-tracing-on-for-a-project). Use `sanitized` for Conversation View.
+6. Run `judgment-trace t3 --follow`. Leave this terminal open.
+7. Start a new T3 thread. Ask one agent to delegate a task to another provider.
+8. Open **Traces** in Judgment. Select the trace ID that the command prints.
+9. Open **Conversations**. Use the selector above the outline to switch between agents.
+
+The watcher checks for new top-level threads in this project every three seconds. It waits for all active runs and tasks in a tree. Press Ctrl+C to stop it.
+
+Use one exporter per provider session. If a native plugin also exports from T3, set `JUDGMENT_TRACING=0` in that provider process. Keep the variable unset in the terminal that runs the watcher. The watcher checks the local plugin queue and index. It cannot prevent a separate exporter from starting later.
+
+## Select an existing thread
+
+Use a local T3 thread ID or a `t3-thread://` link. In a T3 shell, `T3CODE_THREAD_ID` can supply the ID.
+
+| Command | Scope |
+| --- | --- |
+| `judgment-trace t3 --thread "$id" --dry-run` | Check the entire selected tree without uploads or receipts. |
+| `judgment-trace t3 --thread "$id"` | Send eligible turns in that tree once. |
+| `judgment-trace t3 --thread "$id" --follow` | Include the existing tree and watch it for new turns. |
+
+An explicit selection includes recorded history under the current project rules. Use a preview before you import an older thread. The preview prints IDs and counts. It omits message text. Each upload reports the new model calls and the total conversation count for the trace.
+
+## Read the links
+
+Suppose Codex delegates to Claude and Antigravity. Claude then sends Antigravity a follow-up.
+
+- Open **Conversations (3)**. Select each history. A separate Claude native subagent with model calls increases the count to four.
+- Open **Tree**. Each Codex launch links to the first turn of its child.
+- Open the Claude send. Its link points to the new Antigravity turn. A message during an active turn links to a delivery span inside that turn.
+- Open the Antigravity conversation. Both turns use the same history. Codex remains the parent. Claude is the sender.
+- A failed send has no delivery link. A host acknowledgment alone cannot show that the recipient used a message.
+
+The adapter checks the sender, message, recipient, and run before it links a delivery. It uses a separate T3 span when it cannot match a native tool ID.
+
+T3 can shorten a tool result to a set of IDs. The adapter checks those IDs against the task and the message on the recipient thread. A rejected tool request has no delivery link, even if the MCP call completed.
+
+If T3 records only the incoming message, the adapter keeps the sender when the source thread has one verified session. It adds no tool link.
+
+The conversation selector lists histories by ID. The first history can belong to a child. A tree link selects a span. Use the selector again to change the visible conversation. In **Conversation attributes**, `agent.t3.parent_conversation_id` identifies the parent history when the adapter can verify it.
+
+## Check Trajectory Store
+
+Use the Judgment MCP tool `sql_query`. Replace `TRACE_ID` with the ID from the command.
+
+```sql
+SELECT
+  conversation_id,
+  attributes['agent.harness'] AS harness,
+  attributes['judgment.agent_id'] AS agent,
+  attributes['judgment.parent_agent_id'] AS parent,
+  attributes['agent.t3.parent_conversation_id'] AS parent_history,
+  attributes['agent.t3.sender_agent_id'] AS sender,
+  count(*) AS calls
+FROM conversations.observations
+WHERE trace_id = 'TRACE_ID'
+GROUP BY conversation_id, harness, agent, parent, parent_history, sender
+ORDER BY conversation_id, sender
+```
+
+Count distinct conversation IDs. The same conversation can have rows with different senders. Retries keep the sender of the original message. If T3 restarts an attempt with a new message, that attempt gets the new sender. Only the turn that received the message has a delivery link.
+
+Use `agent.t3.task_id` to match a task to its run. A follow-up can start a new task in the same conversation. Several messages can share a task. The conversation summary shows the latest call. Query individual calls to see earlier senders and tasks.
+
+Use `agent.t3.message_id` to match a send to its delivery. T3 can move a queued message into an active run or queue an unread message for a later run. The sending tool keeps its original task. The receiving run keeps its own task. A canceled message has no delivery link.
+
+A message that arrives during a turn has a separate delivery span. Check the recipient's later model input for the message or the result of a thread read. The original parent can be idle when a native child resumes. The child keeps its parent conversation ID.
+
+For a conversation judge, select a stored conversation for each test case. A trace with several conversations cannot identify a single target. Use a trace judge to check the whole team.
+
+Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` for each conversation ID. Compare the agents and the call counts with the T3 task tree and native logs. A healthy history alone cannot identify a missing agent or a missing first call. For a single call, check its input and output directly. Use `list_conversation_health_findings` to identify other affected conversations in the project.
+
+## Data and limits
+
+- We tested the local SQLite projections in T3 Code Beta 0.1.17. The adapter opens `$T3CODE_HOME/userdata/statev2.sqlite` in read-only mode. The default home is `~/.t3`.
+- The adapter reads Codex rollouts, Claude project logs, and T3 Antigravity ACP logs. A provider can omit context, output, or precise times. A call with no end time can show the minimum duration of 1 ms.
+- Some collectors round a timestamp down by 1 ms when they convert nanoseconds to a floating-point number. For those timestamps, the exporter sends the next representable value within the same millisecond. This keeps adjacent calls in order.
+- Antigravity tool results have step numbers. The adapter uses those numbers to restore the order. A missing step or an unmatched result defers the export.
+- The command uses Python 3.9 or later and SQLite with JSON support. T3 can change its local schema.
+- Sanitized capture can include prompts, instructions, definitions, and tool results. Environment rules can only see variables available to the exporter.
+- Metadata mode omits the text that Conversation View needs. The exporter can omit a text-only call if the provider supplies no token counts.
+- Every provider session must permit capture. Each separate worktree needs its own matching `.judgment/tracing.json`. A missing transcript, uncertain link, or conflicting token total blocks the tree.
+- The adapter checks token totals when T3 reports complete usage for the main agent. Codex can include compaction in its totals. A compaction does not add a conversation message.
+- A manual compaction has an agent span. The first model request after it has `agent.t3.compaction_span_id`. Codex reports compaction usage in `agent.t3.compaction.input_tokens` and `agent.t3.compaction.output_tokens` when available.
+- Compaction can replace earlier messages with a summary. This can cause a context, system, or reply warning. Check the linked compaction and the next model input. The adapter keeps the actual input and the original conversation ID.
+- A Claude local command can finish without a model call. The adapter checks the command against the native result or the summary before it accepts the turn.
+- Claude can stop before the first reply. The adapter checks the prompt in the stopped turn. A cancellation acknowledgment adds no model call. An earlier prompt without a matching T3 turn defers export.
+- A stopped child without model calls adds no conversation. The watcher checks for a completion record in each completed Codex turn. For Claude and Antigravity, it checks the last request of each agent across turns. A later turn can resume a child after a tool request.
+- The watcher also waits for a reply to a delivered child message or an Antigravity input within an active turn. Several messages can share one reply. A stopped agent can leave a message unanswered.
+- Antigravity can deliver a notice between turns. The next model input includes the notice before the new prompt. Task results use the project rules for the original command.
+- Antigravity can report only whole seconds. A reply to a notice can start in the closing second or later. The watcher checks for these replies after the first export. It keeps their native usage even when T3 excludes it from the turn totals.
+- Antigravity can deliver a message before it records the send result. The adapter uses the receipt in the recipient log to order calls across turns. Two events can share a timestamp.
+- If the receipt arrives after the first export, the send keeps its original time. It can appear after the reply. Do not use these estimates to measure delivery latency.
+- For reconstructed input, the adapter keeps up to 1 MiB of earlier messages per agent. It removes the oldest whole turns first. If the latest turn alone exceeds this limit, it keeps the last complete messages that fit. Each retained tool result stays with its request. The original calls stay in the trace.
+- `agent.t3.earlier_turns_omitted` counts the whole turns outside that window. `agent.t3.earlier_messages_omitted` counts the messages removed from a partially retained turn. If the last reply alone exceeds the limit, the next input can start without earlier context.
+- A billed Codex attempt without a reply keeps its usage and has error status with `error.type=IncompleteResponse`. The adapter adds no assistant message. Encrypted task text appears as `[encrypted]`.
+- The watcher retries deferred exports. After a restart, select an older thread explicitly to resume it. The default receipt directory is `~/.local/state/judgment/t3/`.
+- The exporter splits a batch if Judgment returns HTTP 413. If one span still exceeds the limit, the watcher stops exports for that thread. Other threads continue. Check the request size before you retry with `--thread`.
+- A receipt prevents a second upload of the same call. An Antigravity receipt also stores span IDs. A late reply updates the agent and T3 root spans. The first sanitized user label stays with the session.
+- A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.
