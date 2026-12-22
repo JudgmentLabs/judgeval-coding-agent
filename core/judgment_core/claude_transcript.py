@@ -431,8 +431,9 @@ def _converted(message: dict) -> list[dict]:
     content = message.get("content")
     if message.get("role") == "assistant":
         return [_assistant_of(content)]
+    role = "system" if message.get("role") == "system" else "user"
     if isinstance(content, str):
-        return [{"role": "user", "parts": [{"type": "text", "content": content}]}]
+        return [{"role": role, "parts": [{"type": "text", "content": content}]}]
     out: list[dict] = []
     parts: list[dict] = []
     for block in content if isinstance(content, list) else []:
@@ -443,7 +444,7 @@ def _converted(message: dict) -> list[dict]:
             continue
         if block.get("type") == "tool_result":
             if parts:
-                out.append({"role": "user", "parts": parts})
+                out.append({"role": role, "parts": parts})
                 parts = []
             out.append(tool_message(str(block.get("tool_use_id") or ""), _result_value(block.get("content"))))
         elif block.get("type") == "text":
@@ -453,7 +454,7 @@ def _converted(message: dict) -> list[dict]:
             if media:
                 parts.append(media)
     if parts:
-        out.append({"role": "user", "parts": parts})
+        out.append({"role": role, "parts": parts})
     return out
 
 

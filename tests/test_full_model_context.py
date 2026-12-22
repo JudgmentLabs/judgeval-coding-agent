@@ -670,6 +670,23 @@ class ClaudeTest(Shared):
         self.assertEqual([e["agent_id"] for e in models if "station 17" in json.dumps(e["input_messages"])], ["sender", "receiver"])
         self.assertEqual(len(llm_spans(build_request(models).payload)), 4)
 
+    def test_logged_system_messages_keep_their_role_after_the_user(self) -> None:
+        user = {"role": "user", "content": "<system-reminder>user text</system-reminder>"}
+        system = {"role": "system", "content": [{"type": "text", "text": "Environment"}]}
+        budget = {"role": "system", "content": "Budget"}
+        messages = [user, system, budget]
+        path = _jsonl(self.tmpdir() / "session.jsonl", [
+            _prompt("u", "p1", "add a test", 1),
+            {"type": "api-request-shape", "shapeHash": "h", "shape": {}},
+            *({"type": "api-request-blob", "hash": _sha(m), "message": m} for m in messages),
+            {"type": "api-request", "id": "r", "shapeHash": "h", "keep": 0, "tail": [_sha(m) for m in messages]},
+            _assistant("a", "r", {"type": "text", "text": "added"}, "end_turn", 4),
+        ])
+        [span] = llm_spans(build_request(self.events(path)).payload)
+        inputs, _ = io(span)
+        self.assertEqual([m["role"] for m in inputs], ["user", "system", "system"])
+        self.assertEqual([m["parts"][0]["content"] for m in inputs], [user["content"], "Environment", "Budget"])
+
     def test_a_logged_request_missing_a_message_keeps_its_system_prompt_and_tools(self) -> None:
         spans = self.spans(self.transcript(logged=True, lost=True))
         # Its messages are rebuilt from the transcript rows, which hold the prompt as typed, not as sent.
