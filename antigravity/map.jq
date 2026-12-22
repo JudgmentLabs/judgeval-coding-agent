@@ -3,13 +3,11 @@ include "prepare";
 def is_uuid:
   type == "string" and test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
 
-# CLI 1.6.1 puts the launch record between a header and a note. Parse only the record under that header.
+# CLI 1.6.1 puts a note on the next line. Nested records end before a comma or another closing delimiter.
 def launch_record:
   if type != "string" then .
   else
-    (if startswith("Created the following subagent:") or startswith("Created the following subagents:") then
-       (capture("\\ACreated the following subagents?:\\s*(?<record>\\{.*\\}|\\[.*\\])"; "m").record // "")
-     else . end)
+    (capture("\\ACreated the following subagents?:\\s*(?<record>\\{.*?\\}|\\[.*?\\])\\s*(?:\\z|\\n\\s*[^\\s,}\\]])"; "m").record // .)
     | try fromjson catch null
   end;
 

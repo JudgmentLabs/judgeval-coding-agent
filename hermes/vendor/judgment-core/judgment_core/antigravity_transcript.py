@@ -67,6 +67,12 @@ def _task_starts(rows: dict[int, dict]) -> dict[str, int | None]:
     return steps
 
 
+def _trusted_message(row: dict) -> re.Match[str] | None:
+    if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM":
+        return None
+    return _MESSAGE.search(str(row.get("content") or ""))
+
+
 def wake_kind(event: dict, previous: str = "") -> tuple[str, str]:
     """Identify a trusted wake message at this exact step for background turn resumption."""
     step = _step_index(event)
@@ -76,13 +82,10 @@ def wake_kind(event: dict, previous: str = "") -> tuple[str, str]:
     rows = _steps([event])
     if _has_user_input_between(rows, prev_step, step):
         return "", ""
-    row = rows.get(step, {})
-    if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM":
-        return "", ""
-    match = _MESSAGE.search(str(row.get("content") or ""))
+    match = _trusted_message(rows.get(step, {}))
     if not match:
         return "", ""
-    sender, body = match.group(1), match.group(2)
+    sender, body = match.groups()
     if sender == "system":
         # The host names the idle child in the notice. The caller also checks the child's turn.
         idle = _IDLE.match(body)
@@ -103,10 +106,7 @@ def wake_sender(event: dict) -> str:
     step = _step_index(event)
     if step is None:
         return ""
-    row = _steps([event]).get(step, {})
-    if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM":
-        return ""
-    match = _MESSAGE.search(str(row.get("content") or ""))
+    match = _trusted_message(_steps([event]).get(step, {}))
     if not match:
         return ""
     sender = match.group(1)
@@ -117,10 +117,7 @@ def wake_sender(event: dict) -> str:
 
 
 def _step0_sender(rows: dict[int, dict]) -> str:
-    row = rows.get(0, {})
-    if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM":
-        return ""
-    match = _MESSAGE.search(str(row.get("content") or ""))
+    match = _trusted_message(rows.get(0, {}))
     if not match:
         return ""
     sender = match.group(1)

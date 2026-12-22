@@ -704,7 +704,8 @@ class Antigravity(unittest.TestCase):
             {"TypeName": "research", "Role": "Alpha", "Prompt": "check alpha"},
             {"TypeName": "research", "Role": "Beta", "Prompt": "check beta"},
         ]}}
-        result = json.dumps({"subagents": [{"conversationId": child1}, {"conversationId": child2}]})
+        records = [{"conversationId": child1}, {"conversationId": child2}]
+        result = "Created the following subagents:\n" + json.dumps(records, indent=2) + "\nThe agents will reply [later]."
         self.hook("PostToolUse", "middle", toolCall=task, result=result)
         self.hook("PostInvocation", "middle", initialNumSteps=0, invocationNum=0)
         self.request(0, agent=child1)
@@ -719,14 +720,15 @@ class Antigravity(unittest.TestCase):
             self.assertEqual(agents[cid]["parentSpanId"], agents["middle"]["spanId"])
             self.assertEqual(attrs(agents[cid])["judgment.parent_agent_id"], "middle")
             self.assertEqual(attrs(agents[cid])["judgment.input"], prompt)
-        # Also verify top-level array and conversationIds shapes bind every returned child.
+        # The array and object formats must bind the same children.
         child3 = "917cc8b5-032b-4ee5-b082-a2b8b3117d31"
         child4 = "a17cc8b5-032b-4ee5-b082-a2b8b3117d32"
         self.hook("PostToolUse", "middle", toolCall={"name": "invoke_subagent", "id": "arr", "args": {"Subagents": []}},
                   result=json.dumps([{"conversationId": child3}, {"conversationId": child4}]))
         self.hook("PostToolUse", "middle", toolCall={"name": "invoke_subagent", "id": "ids", "args": {"Subagents": []}},
                   result=json.dumps({"conversationIds": [child3, child4]}))
-        self.assertEqual([e["bind_agent"] for e in self.sb.inbox()], [[child3, child4], [child3, child4]])
+        self.hook("PostToolUse", "middle", toolCall=task, result=json.dumps({"subagents": records}))
+        self.assertEqual([e["bind_agent"] for e in self.sb.inbox()], [[child3, child4], [child3, child4], [child1, child2]])
 
     def test_native_launch_envelope_preserves_the_child_id(self):
         child = "717cc8b5-032b-4ee5-b082-a2b8b3117d3f"
@@ -739,6 +741,13 @@ class Antigravity(unittest.TestCase):
         [event] = self.sb.inbox()
         self.assertEqual(event["bind_agent"], child)
         self.assertEqual(event["tool_output"], result)
+
+    def test_an_idle_notice_cannot_identify_the_launcher(self):
+        from judgment_core.antigravity_transcript import _step0_sender
+
+        agent = "717cc8b5-032b-4ee5-b082-a2b8b3117d3f"
+        idle = message(0, "system", f"Subagent {agent} has gone idle.")
+        self.assertEqual(_step0_sender({0: idle}), "")
 
     def test_arbitrary_text_with_conversation_id_does_not_bind_ownership(self):
         fake = "517cc8b5-032b-4ee5-b082-a2b8b3117d3d"
