@@ -315,7 +315,7 @@ class Fold:
                 parent_turn = old_turn
             elif kind != "subagent_start":
                 rebind = (
-                    harness != "cursor"
+                    harness in ("claude-code", "codex")
                     and bool(open_turn)
                     and open_turn != old_turn
                     and (
@@ -330,6 +330,9 @@ class Fold:
                 else:
                     parent_turn = old_turn
 
+        # A self-binding launch already names its root turn, even after the user opens another turn.
+        if kind == "subagent_start" and agent and bind_agent == agent and turn:
+            parent_turn = turn
         if not parent_turn and kind == "subagent_start" and agent:
             path = _agent_path(event)
             if path:
