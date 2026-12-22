@@ -10,7 +10,7 @@ The command supports local Codex, Claude Code, and Antigravity sessions. It read
 2. Set the [Judgment credentials](../README.md#credentials). Set `JUDGMENT_CUSTOMER_USER_ID` to a stable user ID.
 3. Open a terminal in the project root that you registered with T3 Code.
 4. Run `judgment-trace status`. If the project has no settings, run `judgment-trace enable`.
-5. Review the [capture and redaction rules](../README.md#turn-tracing-on-for-a-project).
+5. Review the [capture and redaction rules](../README.md#turn-tracing-on-for-a-project). Use `sanitized` for Conversation View.
 6. Run `judgment-trace t3 --follow`. Leave this terminal open.
 7. Start a new T3 thread. Ask one agent to delegate a task to another provider.
 8. Open **Traces** in Judgment. Select the trace ID that the command prints.
@@ -79,11 +79,13 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - The adapter reads Codex rollouts, Claude project logs, and T3 Antigravity ACP logs. A provider can omit context, output, or precise times. A call with no end time can show the minimum duration of 1 ms.
 - Antigravity tool results have step numbers. The adapter uses those numbers to restore the order. A missing step or an unmatched result defers the export.
 - The command uses Python 3.9 or later and SQLite with JSON support. T3 can change its local schema.
-- The adapter uses the existing capture modes. Sanitized capture can include prompts, instructions, definitions, and tool results. Environment rules can only see variables available to the exporter. Use metadata mode to omit text.
+- Sanitized capture can include prompts, instructions, definitions, and tool results. Environment rules can only see variables available to the exporter.
+- Metadata mode omits the text that Conversation View needs. The exporter can omit a text-only call if the provider supplies no token counts.
 - Every provider session must permit capture. Each separate worktree needs its own matching `.judgment/tracing.json`. A missing transcript, uncertain link, or conflicting token total blocks the tree.
 - The adapter checks token totals when T3 reports complete usage for the main agent. Codex can include compaction in its totals. A compaction does not add a conversation message.
 - A stopped child without model calls adds no conversation. The watcher checks for a completion record in each completed Codex turn. For Claude and Antigravity, it checks the last request of each agent across turns. A later turn can resume a child after a tool request.
 - The watcher also waits for a reply to a delivered child message or an Antigravity input within an active turn. Several messages can share one reply. A stopped agent can leave a message unanswered.
+- Antigravity can deliver a notice between turns. The next model input includes the notice before the new prompt. Task results use the project rules for the original command.
 - For reconstructed input, the adapter keeps up to 1 MiB of earlier messages per agent. It removes the oldest whole turns first. If the latest turn alone exceeds this limit, it keeps the last complete messages that fit. Each retained tool result stays with its request. The original calls stay in the trace.
 - `agent.t3.earlier_turns_omitted` counts the whole turns outside that window. `agent.t3.earlier_messages_omitted` counts the messages removed from a partially retained turn. If the last reply alone exceeds the limit, the next input can start without earlier context.
 - A billed Codex attempt without a reply keeps its usage and has error status with `error.type=IncompleteResponse`. The adapter adds no assistant message. Encrypted task text appears as `[encrypted]`.

@@ -9,6 +9,7 @@ from pathlib import Path
 
 from judgment_core import flush, redact, spans
 from judgment_core.assemble import turn_key
+from judgment_core.messages import text_message
 from t3 import providers
 from t3.store import STOPPED, Link, Turn, Unavailable, milliseconds
 
@@ -267,6 +268,10 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         if audit and audit.get("error"):
             replay["replay"] = "none"
         past = {agent: history.messages() for agent, history in session_state.history.items()}
+        # A notice before the prompt is part of this turn. Keep the user prompt as the agent input.
+        notices = [text_message("user", text) for text in events[0].get("received", [])]
+        if notices:
+            past.setdefault("", []).extend(notices)
         built = spans.build_request(events, history=past.get(""), agent_history=past, redaction=audit)
         if not built:
             raise Unavailable("The native turn has no usable spans.")
@@ -276,6 +281,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         if capture != "metadata" and built.messages:
             additions = built.messages if isinstance(built.messages, dict) else {"": built.messages}
             for agent, messages in additions.items():
+                if not agent and notices:
+                    messages = notices + messages
                 session_state.history.setdefault(agent, providers.AgentHistory()).append(messages)
         _failed_calls(events, group)
         for span in group:

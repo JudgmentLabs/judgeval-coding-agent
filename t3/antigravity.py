@@ -196,7 +196,17 @@ def _child_calls(group, brain, seed, links, children, tasks):
     return active
 
 
-def _inline_messages(steps, inline, events, policy):
+def _notices_before(rows, index, policy):
+    notices = []
+    while index and rows[index - 1].get("type") == "SYSTEM_MESSAGE":
+        index -= 1
+        if ag._trusted_message(rows[index]):
+            text = rows[index]["content"]
+            notices.append(ag._task_message(text, policy)[0] if policy else text)
+    return notices[::-1]
+
+
+def _inline_messages(rows, inline, events, policy):
     # The native reader collects system messages after the last input. Keep the ones before it, too.
     for event in events:
         if not inline:
@@ -206,14 +216,7 @@ def _inline_messages(steps, inline, events, policy):
         received = []
         while inline and inline[0]["step_index"] < int(event["message_id"]):
             notice = inline.pop(0)
-            before = []
-            index = notice["step_index"] - 1
-            while steps.get(index, {}).get("type") == "SYSTEM_MESSAGE":
-                if ag._trusted_message(steps[index]):
-                    text = steps[index]["content"]
-                    before.append(ag._task_message(text, policy)[0] if policy else text)
-                index -= 1
-            received.extend(reversed(before))
+            received.extend(_notices_before(rows, notice["step_index"], policy))
             received.append(notice["content"])
         if received:
             event["received"] = received + event.get("received", [])
@@ -257,7 +260,10 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], childre
             child.name = event.get("agent_name") or child.name
             if child.name:
                 event["agent_name"] = child.name
-    _inline_messages(steps, inline, prepared, policies.get(""))
-    if turn.status not in STOPPED and (inline or ag._trusted_message(rows[end - 1])):
+    # A notice between turns belongs to the request after the next prompt.
+    policy = policies.get("")
+    prepared[0]["received"] = _notices_before(rows, start, policy)
+    _inline_messages(rows, inline, prepared, policy)
+    if turn.status not in STOPPED and (inline or (end == len(rows) and _notices_before(rows, end, None))):
         raise Unavailable("Antigravity has no reply to an in-turn message yet.")
     return prepared

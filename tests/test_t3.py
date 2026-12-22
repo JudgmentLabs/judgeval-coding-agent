@@ -496,6 +496,40 @@ class T3Test(unittest.TestCase):
         self.assertIn("model calls 2", self.trace(thread="planner"))
         self.assertIn("No new turns", self.trace(thread="planner"))
 
+    def test_antigravity_notices_before_a_new_prompt_follow_the_previous_answer(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        rows = [request("Start"), response("Waiting")]
+        self.antigravity_log("planner", rows)
+        self.trace(thread="planner")
+        self.turn("planner", "antigravity", "planner:turn:2", ordinal=2)
+        self.turn("planner", "antigravity", "planner:turn:3", ordinal=3)
+        notices = [notice("helper", "Ready"), notice("system", "Timer fired")]
+        self.antigravity_log("planner", rows + notices + [
+            request("Status"), response("Done"), request("Confirm"), response("Confirmed"),
+        ])
+        self.assertIn("model calls 2", self.trace(thread="planner"))
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(attrs(agents(self.sink.spans())[1])["judgment.input"], "Status")
+        self.assertNotIn("Timer fired", calls[0]["judgment.input"])
+        expected = ["Start", "Waiting", notices[0]["content"], notices[1]["content"], "Status"]
+        for call, inputs in zip(calls[1:], [expected, expected + ["Done", "Confirm"]]):
+            messages = json.loads(call["judgment.input"])
+            self.assertEqual([m["parts"][0]["content"] for m in messages], inputs)
+
+    def test_antigravity_waits_for_a_reply_after_system_metadata(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        rows = [request("Start"), response("Waiting"), notice("helper", "Ready"),
+                {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "Internal metadata"}]
+        self.antigravity_log("planner", rows)
+        self.assertIn("no reply", self.trace(thread="planner", success=False))
+        self.assertFalse(self.sink.requests)
+        self.antigravity_log("planner", rows + [response("Done")])
+        self.assertIn("model calls 2", self.trace(thread="planner"))
+        self.assertIn("Ready", self.sink.text())
+        self.assertNotIn("Internal metadata", self.sink.text())
+
     def background_task(self):
         self.thread("job", "antigravity")
         self.turn("job", "antigravity", "job:turn:1")
@@ -504,7 +538,8 @@ class T3Test(unittest.TestCase):
             request("Start"), response("", {"name": "run_command", "args": {"CommandLine": "station report"}}),
             {"type": "GENERIC", "source": "MODEL", "status": "RUNNING",
              "content": "Tool is running as a background task with task id: job/task-2"},
-            response("Running"), request("Status"), notice("job/task-2", "SAMPLE_RESULT"), response("Done"),
+            response("Running"), notice("job/task-2", "SAMPLE_UPDATE"),
+            request("Status"), notice("job/task-2", "SAMPLE_RESULT"), response("Done"),
         ])
         self.trace(thread="job")
         return [attrs(s)["judgment.input"] for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
@@ -512,11 +547,13 @@ class T3Test(unittest.TestCase):
     def test_antigravity_task_result_uses_its_verified_launch_from_an_earlier_turn(self):
         first, waiting, done = self.background_task()
         self.assertNotIn("SAMPLE_RESULT", first + waiting)
+        self.assertLess(done.index("SAMPLE_UPDATE"), done.index("Status"))
         self.assertIn("SAMPLE_RESULT", done)
 
     def test_antigravity_blocked_command_cannot_replay_task_output_in_a_later_turn(self):
         self.box.set_tracing({"redactCommands": ["station +report"]})
         self.background_task()
+        self.assertNotIn("SAMPLE_UPDATE", self.sink.text())
         self.assertNotIn("SAMPLE_RESULT", self.sink.text())
         self.assertIn("[REDACTED:custom_command]", self.sink.text())
 
