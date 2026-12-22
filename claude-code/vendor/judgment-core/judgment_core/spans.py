@@ -164,10 +164,13 @@ def _grok_cost(non_cached: int, cached: int, output: int) -> float:
     return (non_cached * input_rate + cached * cache_rate + output * output_rate) / 1_000_000
 
 
-def _usage_pairs(usage: Any, model: str = "") -> list[tuple[str, Any]]:
+def _usage_pairs(usage: Any, model: str = "", harness: str = "") -> list[tuple[str, Any]]:
     if not isinstance(usage, dict):
         return []
     data = dict(usage)
+    details = data.get("output_tokens_details")
+    if harness == "claude-code" and isinstance(details, dict):
+        data.setdefault("reasoning_tokens", details.get("thinking_tokens"))
     includes_cache = bool(data.pop("input_includes_cache", False))
     cost = data.get("cost")
     if "total_cost_usd" not in data and isinstance(cost, dict) and cost.get("total") is not None:
@@ -212,10 +215,10 @@ def _usage_pairs(usage: Any, model: str = "") -> list[tuple[str, Any]]:
         ("reasoning_output_tokens", "reasoning_tokens", ""),
         ("total_cost_usd", "total_cost_usd", ""),
     )
-    seen: set[str] = set()
-    pairs: list[tuple[str, Any]] = []
+    counts: dict[str, int | float] = {}
+    gen_keys = {}
     for source, dest, gen_key in sources:
-        if dest in seen or source not in data or data[source] is None:
+        if dest in counts or source not in data or data[source] is None:
             continue
         raw = data[source]
         try:
@@ -225,11 +228,20 @@ def _usage_pairs(usage: Any, model: str = "") -> list[tuple[str, Any]]:
                 value = int(raw)
         except (TypeError, ValueError):
             continue
-        seen.add(dest)
-        pairs.append((f"judgment.usage.{dest}", value))
+        counts[dest] = value
         if gen_key:
-            pairs.append((gen_key, value))
-    return pairs
+            gen_keys[gen_key] = value
+    if harness in ("claude-code", "codex", "antigravity"):
+        # OpenTelemetry uses inclusive totals. Judgment prices each token bucket separately.
+        if "non_cached_input_tokens" in counts:
+            gen_keys["gen_ai.usage.input_tokens"] += counts.get("cache_read_input_tokens", 0) + counts.get("cache_creation_input_tokens", 0)
+        if "output_tokens" in counts and "reasoning_tokens" in counts:
+            reasoning = counts["reasoning_tokens"]
+            if 0 <= reasoning <= counts["output_tokens"]:
+                counts["output_tokens"] -= reasoning
+            else:
+                del counts["reasoning_tokens"]
+    return [(f"judgment.usage.{key}", value) for key, value in counts.items()] + list(gen_keys.items())
 
 
 def _span(
@@ -514,12 +526,12 @@ def _prompt_and_final(usable: list[dict]) -> tuple[str, str]:
     prompt = ""
     final = ""
     for event in usable:
-        if event.get("event") == "turn_start" and event.get("prompt"):
+        if event.get("event") == "turn_start" and not event.get("agent_id") and event.get("prompt"):
             prompt = _text(event.get("prompt"))
             break
     if not prompt:
         for event in usable:
-            if event.get("prompt"):
+            if not event.get("agent_id") and event.get("prompt"):
                 prompt = _text(event.get("prompt"))
                 break
     prompt = _typed(prompt)
@@ -581,6 +593,21 @@ def _apply_redaction(spans: list[dict], root: dict, redaction: dict) -> None:
     if redaction.get("error"):
         pairs.append(("judgment.redaction_error", True))
     root["attributes"].extend(_attrs(pairs))
+
+
+def _agent_parents(agents: dict[str, list[dict]]) -> dict[str, str]:
+    """Keep explicit parent links only when they form a tree inside this turn."""
+    parents: dict[str, str] = {}
+    for agent, events in agents.items():
+        parent = next((str(e["parent_agent_id"]) for e in events if e.get("parent_agent_id")), "")
+        if parent not in agents:
+            continue
+        ancestor = parent
+        while ancestor in parents:
+            ancestor = parents[ancestor]
+        if ancestor != agent:
+            parents[agent] = parent
+    return parents
 
 
 def build_request(
@@ -675,6 +702,11 @@ def build_request(
 
     trace_id = _ident(32, "trace", harness, session_id, turn_id)
     turn_span_id = _ident(16, trace_id, "turn")
+    # The session groups traces. Each independent model history needs its own stable conversation ID.
+    conversations = {agent: _ident(32, "conversation", harness, session_id, agent) for agent in by_agent}
+    conversations[""] = session_id
+    parents = _agent_parents(by_agent)
+    agent_spans = {agent: _ident(16, trace_id, "sub", agent) for agent in by_agent}
     starts = [_stamp_start(event, 0) for event in usable]
     ends = [_stamp_end(event, 0) for event in usable]
     start_ms = min(starts) if starts else 0
@@ -683,7 +715,7 @@ def build_request(
 
     spans: list[dict] = []
     tool_starts = {
-        str(event.get("tool_call_id")): _ms(event, start_ms)
+        (str(event.get("agent_id") or ""), str(event["tool_call_id"])): _ms(event, start_ms)
         for event in usable
         if event.get("event") == "tool_start" and event.get("tool_call_id")
     }
@@ -699,7 +731,7 @@ def build_request(
         if item.get("start_ts") is not None:
             return item
         if kind == "tool":
-            started = tool_starts.get(str(item.get("tool_call_id") or ""))
+            started = tool_starts.get((str(item.get("agent_id") or ""), str(item.get("tool_call_id") or "")))
             if started is not None:
                 item["start_ts"] = started
                 item["end_ts"] = _ms(item, started)
@@ -734,15 +766,16 @@ def build_request(
         pairs = [
             ("judgment.span_kind", "llm"),
             ("judgment.session_id", session_id),
-            ("gen_ai.conversation.id", session_id),
+            ("gen_ai.conversation.id", conversations[agent_id]),
             ("judgment.llm.model", model),
             ("judgment.llm.provider", provider),
             ("gen_ai.operation.name", "chat"),
             ("gen_ai.request.model", model),
             ("gen_ai.response.model", model),
+            ("gen_ai.response.id", event.get("response_id")),
             ("gen_ai.system", provider),
         ]
-        usage_pairs = _usage_pairs(event.get("usage"), model)
+        usage_pairs = _usage_pairs(event.get("usage"), model, harness)
         has_tokens = any(key.startswith("judgment.usage.") and key.endswith(("non_cached_input_tokens", "output_tokens")) for key, _value in usage_pairs)
         if harness == "cursor" and not has_tokens:
             return
@@ -787,7 +820,8 @@ def build_request(
         pairs = [
             ("judgment.span_kind", "tool"),
             ("judgment.session_id", session_id),
-            ("gen_ai.conversation.id", session_id),
+            ("gen_ai.conversation.id", conversations[agent_id]),
+            ("gen_ai.tool.call.id", event.get("parent_call_id") or event.get("tool_call_id")),
             ("gen_ai.tool.name", name),
             ("judgment.input", in_text or ""),
             ("judgment.output", out_text or ""),
@@ -807,6 +841,7 @@ def build_request(
         )
 
     def add_thought(event: dict, index: int, parent: str) -> None:
+        agent = str(event.get("agent_id") or "")
         text = _text(event.get("output"))
         # The hook fires when the thought finishes. duration_ms reaches backward from that time.
         if event.get("start_ts") is None and event.get("end_ts") is None and event.get("duration_ms") not in (None, ""):
@@ -826,7 +861,7 @@ def build_request(
         spans.append(
             _span(
                 trace_id=trace_id,
-                span_id=_ident(16, trace_id, "thought", str(index), str(when)),
+                span_id=_ident(16, parent if agent else trace_id, "thought", str(index), str(when)),
                 parent=parent,
                 name="thought",
                 start_ms=when,
@@ -836,7 +871,7 @@ def build_request(
                         # A thought is the model's reasoning: it has an output and no input of its own.
                         ("judgment.span_kind", "span"),
                         ("judgment.session_id", session_id),
-                        ("gen_ai.conversation.id", session_id),
+                        ("gen_ai.conversation.id", conversations[agent]),
                         ("judgment.output", text or ""),
                     ]
                 ),
@@ -845,10 +880,11 @@ def build_request(
 
     for agent_id, agent_events in by_agent.items():
         info = meta[agent_id]
-        child_parent = _ident(16, trace_id, "sub", agent_id)
+        child_parent = agent_spans[agent_id]
+        parent_agent = parents.get(agent_id, "")
         agent_models = [timed(event, "model") for event in agent_events if event.get("event") == "model"]
         agent_tools = [event for event in agent_events if event.get("event") == "tool"]
-        agent_io, _ = _thread_io(agent_models, agent_tools, info["prompt"] or prompt)
+        agent_io, _ = _thread_io(agent_models, agent_tools, info["prompt"])
         model_queue = list(agent_models)
         io_at = 0
         for index, event in enumerate(agent_events):
@@ -881,7 +917,7 @@ def build_request(
             _span(
                 trace_id=trace_id,
                 span_id=child_parent,
-                parent=turn_span_id,
+                parent=agent_spans.get(parent_agent, turn_span_id),
                 name=label,
                 start_ms=agent_start,
                 end_ms=agent_end,
@@ -889,11 +925,11 @@ def build_request(
                     [
                         ("judgment.span_kind", "agent"),
                         ("judgment.session_id", session_id),
-                        ("gen_ai.conversation.id", session_id),
+                        ("gen_ai.conversation.id", conversations[agent_id]),
                         ("judgment.agent_id", agent_id),
-                        ("judgment.parent_agent_id", session_id),
+                        ("judgment.parent_agent_id", parent_agent or session_id),
                         ("judgment.agent_class_name", info["agent_type"]),
-                        # The Conversation View draws a subagent from its own span only when it has no llm spans.
+                        # Keep the task and answer on the trace even if the host exposes no child model calls.
                         ("judgment.input", info["prompt"] if agent_models else _conversation("user", info["prompt"])),
                         ("judgment.output", info["output"] if agent_models else _conversation("assistant", info["output"])),
                     ]

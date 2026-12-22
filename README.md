@@ -23,7 +23,7 @@ Claude Code, Codex, Cursor, Pi and Hermes Agent sessions, one trace per turn.
 
 ## Overview
 
-These plugins send coding-agent sessions to [Judgment](https://judgmentlabs.ai/). A session is the set of traces from one conversation. Each user turn becomes one trace, with the prompt, the model calls, and the tool calls inside it.
+These plugins send coding agent sessions to [Judgment](https://judgmentlabs.ai/). Each turn has a trace with the prompt, model calls, and tool calls. A session can include several conversations when subagents have separate model histories.
 
 Tracing stays off until a project opts in. A hook writes each event to a local queue and returns, so the agent never waits on the network. A background process sends the turn after it ends. If a send fails, the agent keeps running and the send is retried later.
 
@@ -58,7 +58,8 @@ The Pi plugin requires Pi >= 0.80.5, installed with `npm install -g @earendil-wo
 
    Before the first traced session, add the project's secret files and commands to that file. [List what to hide](#list-what-to-hide) has the steps, for you or for the coding agent that sets tracing up. [Turn tracing on for a project](#turn-tracing-on-for-a-project) lists the other settings.
 
-4. Start a new agent session in that project and send a prompt. The trace appears in the project's **Traces** view a few seconds after the turn ends.
+4. Start a new agent session in that project. Send a prompt that requires a tool. Send a follow-up question.
+5. Check **Traces** for two traces with the same session ID. Check **Conversations** for the model calls and the tool result. Each subagent with its own model history has a separate conversation. See the [trace format](docs/trace-format.md#traces-and-sessions).
 
 ## Turn tracing on for a project
 

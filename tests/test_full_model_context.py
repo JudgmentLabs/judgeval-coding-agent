@@ -7,6 +7,7 @@ import json
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -504,6 +505,26 @@ class ClaudeTest(Shared):
         for broken in ("negative", "x", "y"):  # a negative keep, a cycle
             self.assertIsNone(found[broken]["messages"])
 
+    def test_reused_call_ids_do_not_copy_child_results_to_the_parent(self) -> None:
+        directory = self.tmpdir()
+        paths = {}
+        for agent in ("main", "child"):
+            side = {"isSidechain": True, "agentId": agent} if agent == "child" else {}
+            rows = [
+                _prompt("u", "p", "read", 1),
+                _assistant("a", "r", {"type": "tool_use", "id": "same", "name": "Read", "input": {"path": agent}}, "tool_use", 2),
+                _result("v", "p", "same", agent + " result", 3),
+                _assistant("b", "s", {"type": "text", "text": "done"}, "end_turn", 4),
+            ]
+            paths[agent] = str(_jsonl(directory / f"{agent}.jsonl", [{**row, **side} for row in rows]))
+        base = {"harness": "claude-code", "session_id": "session", "turn_id": "p", "transcript_path": paths["main"]}
+        tool = {**base, "event": "tool", "tool_call_id": "same", "tool_name": "Read"}
+        events = enrich_claude_events([
+            {**base, "event": "turn_start", "prompt": "read", "ts": T0 + 1000},
+            tool, {**tool, "agent_id": "child", "agent_transcript_path": paths["child"]},
+        ], attempts=1)
+        self.assertEqual([e["tool_output"] for e in events if e["event"] == "tool"], ["main result", "child result"])
+
     def test_a_subagent_replays_no_earlier_turn_of_the_main_thread(self) -> None:
         """Requests name the earlier turns they replay. A subagent's file holds only the task this turn gave it."""
         directory = self.tmpdir()
@@ -603,6 +624,26 @@ class ReplayTest(HookCase):
         spans = [span for body in Collector.bodies for span in llm_spans(body)]
         self.assertEqual(len(spans), 1)
         return spans[0]
+
+    def test_late_child_cannot_make_the_next_turn_lose_its_history(self) -> None:
+        path = self.claude(reads_env=False)
+        start = int(time.time() * 1000) - 10_000
+        base = {"v": 1, "harness": "claude-code", "session_id": "s1", "turn_id": "p1",
+                "cwd": str(self.project), "transcript_path": str(path)}
+        child = {**base, "agent_id": "worker", "agent_type": "review"}
+        self.hook({**base, "event": "turn_start", "prompt": "turn one plan", "ts": start})
+        self.hook({**child, "event": "subagent_start", "ts": start + 1_000})
+        self.hook({**base, "event": "turn_end", "output": "done first", "ts": start + 3_000})
+        self.turn("claude-code", path, "p2", "turn two ask", "done second", start + 4_000)
+        self.hook({"v": 1, "harness": "claude-code", "session_id": "s2", "turn_id": "other",
+                   "cwd": str(self.project), "event": "turn_end", "output": "independent", "ts": start + 5_000})
+        self.assertEqual(self.export(), 1)
+        self.assertEqual(set(self.spans()), {"s2"})
+        self.hook({**child, "event": "subagent_end", "ts": start + 8_000})
+        self.assertEqual(self.export(), 2)
+        first, second = [span for body in Collector.bodies for span in llm_spans(body)]
+        self.assertIn("turn one plan", first["judgment.input"])
+        self.assertIn("done first", second["judgment.input"])
 
     def test_a_turn_not_sent_with_its_text_is_not_replayed(self) -> None:
         for harness in ("claude-code", "codex"):
