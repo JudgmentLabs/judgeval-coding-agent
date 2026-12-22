@@ -46,7 +46,7 @@ The adapter checks the sender, message, recipient, and run before it links a del
 
 If T3 records only the incoming message, the adapter keeps the sender when the source thread has one verified session. It adds no tool link.
 
-The conversation selector shows histories from the selected trace. A tree link selects a span. Use the selector again to change the visible conversation. In **Conversation attributes**, `agent.t3.parent_conversation_id` identifies the parent history when the adapter can verify it.
+The conversation selector lists histories by ID. The first history can belong to a child. A tree link selects a span. Use the selector again to change the visible conversation. In **Conversation attributes**, `agent.t3.parent_conversation_id` identifies the parent history when the adapter can verify it.
 
 ## Check Trajectory Store
 
@@ -69,7 +69,11 @@ ORDER BY conversation_id, sender
 
 Count distinct conversation IDs. The same conversation can have rows with different senders. The sender identifies the agent whose message started a run. All attempts in the run keep the sender. Only the turn that received the message has a delivery link.
 
+Use `agent.t3.task_id` to match a task to its run. A follow-up can start a new task in the same conversation. Retries keep the task ID. A run without a task has no task ID. Use `agent.t3.message_id` to match a send to its delivery.
+
 A message that arrives during a turn has a separate delivery span. Check the recipient's later model input for the message or the result of a thread read. The original parent can be idle when a native child resumes. The child keeps its parent conversation ID.
+
+For a conversation judge, select a stored conversation for each test case. A trace with several conversations cannot identify a single target. Use a trace judge to check the whole team.
 
 Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` for each conversation ID. Compare the agents and the call counts with the T3 task tree and native logs. A healthy history alone cannot identify a missing agent or a missing first call. For a single call, check its input and output directly. Use `list_conversation_health_findings` to identify other affected conversations in the project.
 

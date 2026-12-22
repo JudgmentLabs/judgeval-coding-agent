@@ -295,6 +295,9 @@ class T3Test(unittest.TestCase):
         self.assertEqual(resumed["agent.t3.parent_conversation_id"], "main")
         self.assertEqual(resumed["agent.t3.sender_agent_id"], "review")
         self.assertEqual(resumed["agent.t3.message_id"], attrs(tool)["agent.t3.message_id"])
+        self.assertEqual(earlier["agent.t3.task_id"], attrs(first)["agent.t3.task_id"])
+        self.assertNotEqual(resumed["agent.t3.task_id"], earlier["agent.t3.task_id"])
+        self.assertEqual(resumed["agent.t3.task_id"], attrs(tool)["agent.t3.task_id"])
         self.assertEqual(resumed["agent.t3.thread_id"], earlier["agent.t3.thread_id"])
         self.assertNotEqual(resumed["agent.t3.run_id"], earlier["agent.t3.run_id"])
         self.assertEqual([part["content"] for m in json.loads(resumed["judgment.input"]) for part in m["parts"]],
@@ -304,6 +307,13 @@ class T3Test(unittest.TestCase):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json='{{}}' WHERE type='user_message'")
         self.assertIn("recipient", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_run_and_send_must_agree_on_the_task(self):
+        self.peer()
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('delegatedTaskId','other-launch') "
+                        "WHERE run_id='counter2'")
+        self.assertIn("different tasks", self.trace(success=False))
         self.assertFalse(self.sink.requests)
 
     def test_peer_run_without_tool_records_keeps_the_sender_without_a_false_link(self):
@@ -316,6 +326,7 @@ class T3Test(unittest.TestCase):
         launch, resumed = [attrs(s) for s in self.sink.spans() if s["name"] == "antigravity turn"]
         self.assertIn("judgment.link.source_span_id", launch)
         self.assertNotIn("judgment.link.source_span_id", resumed)
+        self.assertNotEqual(resumed["agent.t3.task_id"], launch["agent.t3.task_id"])
         self.assertEqual(resumed["judgment.parent_agent_id"], "main")
         self.assertEqual(resumed["agent.t3.sender_agent_id"], "review")
 
@@ -327,9 +338,12 @@ class T3Test(unittest.TestCase):
         self.trace()
         _, resumed = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
         self.assertEqual(resumed["agent.t3.sender_agent_id"], "review")
+        self.assertNotIn("agent.t3.task_id", resumed)
 
     def test_retry_in_the_same_run_keeps_the_peer_sender_and_one_delivery(self):
         self.peer()
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('delegatedTaskId','resume') "
+                        "WHERE run_id='counter2'")
         self.db.execute(f"UPDATE {PREFIX}turn_items SET provider_turn_id='counter2', "
                         "payload_json=json_set(payload_json,'$.inputIntent','turn_start') WHERE type='user_message'")
         self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='counter2'")
@@ -349,6 +363,9 @@ class T3Test(unittest.TestCase):
         last = next(attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high" and attrs(s)["agent.t3.attempt"] == "2")
         self.assertEqual(last["agent.t3.sender_agent_id"], "review")
         self.assertEqual(last["agent.t3.message_id"], first["agent.t3.message_id"])
+        send, = [attrs(s) for s in spans if attrs(s).get("gen_ai.tool.call.id") == "send"]
+        self.assertEqual(last["agent.t3.task_id"], send["agent.t3.task_id"])
+        self.assertEqual(first["agent.t3.task_id"], send["agent.t3.task_id"])
 
     def test_canceled_launch_and_later_peer_run_do_not_share_a_delivery(self):
         self.peer()
@@ -362,6 +379,7 @@ class T3Test(unittest.TestCase):
         self.assertEqual(sender["judgment.link.target_span_id"], child["spanId"])
         self.assertEqual(attrs(child)["judgment.parent_agent_id"], "main")
         self.assertEqual(attrs(child)["agent.t3.sender_agent_id"], "review")
+        self.assertEqual(attrs(child)["agent.t3.task_id"], sender["agent.t3.task_id"])
         canceled, = [attrs(s) for s in spans if attrs(s).get("agent.t3.task_status") == "cancelled"]
         self.assertNotIn("judgment.link.target_span_id", canceled)
         # The task alone must not claim the peer run if T3 omitted the launch tool.
@@ -1678,6 +1696,8 @@ class T3Test(unittest.TestCase):
         review = agents(spans)[1]
         delivery, = [s for s in spans if s["name"] == "T3 message"]
         self.assertEqual(attrs(review)["judgment.link.source_span_id"], launch["spanId"])
+        self.assertEqual(attrs(review)["agent.t3.task_id"], attrs(launch)["agent.t3.task_id"])
+        self.assertNotIn("agent.t3.message_id", attrs(review))
         self.assertEqual(delivery["parentSpanId"], review["spanId"])
         sender, = [s for s in spans if attrs(s).get("agent.t3.delivery") == "steered"]
         self.assertEqual(attrs(sender)["judgment.link.target_span_id"], delivery["spanId"])
