@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "judgment-tracing",
   "displayName": "Judgment Tracing",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "logo": "assets/logo.svg",
   "description": "Send Antigravity traces and conversations to Judgment for projects that opt in.",
   "author": {
@@ -12,5 +12,9 @@
   "homepage": "https://judgmentlabs.ai",
   "repository": "https://github.com/JudgmentLabs/judgeval-coding-agent",
   "license": "Apache-2.0",
-  "keywords": ["judgment", "tracing", "opentelemetry"]
+  "keywords": [
+    "judgment",
+    "tracing",
+    "opentelemetry"
+  ]
 }
