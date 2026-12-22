@@ -859,9 +859,8 @@ class Antigravity(unittest.TestCase):
         self.hook("Stop", "middle")
         self.hook("Stop")
         [turn1_root] = roots(self.flush())
-        # Turn 2: peer messages leaf while middle is also active. Leaf must remain nested under middle.
+        # The peer can wake the leaf before its parent resumes.
         self.request(3, prompt="turn2")
-        self.request(2, agent="middle")
         self.hook("PreInvocation", "peer", initialNumSteps=2, invocationNum=0)
         self.hook("PostToolUse", "peer", toolCall={"name": "send_message", "id": "msg_leaf",
                   "args": {"Recipient": leaf, "Message": "recheck"}}, result="Message sent.")
@@ -869,10 +868,16 @@ class Antigravity(unittest.TestCase):
         self.request(2, agent=leaf)
         self.hook("Stop", leaf)
         self.hook("Stop", "peer")
+        self.hook("Stop", fullyIdle=False)
+        partial = [s for s in self.flush() if s["traceId"] != turn1_root["traceId"]]
+        [resumed] = [s for s in partial if attrs(s).get("judgment.agent_id") == leaf]
+        self.assertEqual(attrs(resumed)["judgment.parent_agent_id"], "middle")
+        self.assertEqual(resumed["parentSpanId"], roots(partial)[0]["spanId"])
+        self.request(2, agent="middle")
         self.hook("Stop", "middle")
-        self.hook("Stop")
         turn2_spans = [s for s in self.flush() if s["traceId"] != turn1_root["traceId"]]
         agents = {attrs(s)["judgment.agent_id"]: s for s in turn2_spans if attrs(s)["judgment.span_kind"] == "agent"}
+        self.assertEqual(agents[leaf]["spanId"], resumed["spanId"])
         self.assertEqual(agents[leaf]["parentSpanId"], agents["middle"]["spanId"])
         self.assertEqual(attrs(agents[leaf])["judgment.parent_agent_id"], "middle")
         self.assertEqual(agents[leaf]["name"], "Verifier")
@@ -904,6 +909,7 @@ class Antigravity(unittest.TestCase):
         self.assertEqual(agents[leaf]["parentSpanId"], agents["middle"]["spanId"])
         self.assertEqual(attrs(agents[leaf])["judgment.parent_agent_id"], "middle")
         self.assertEqual(agents[untrusted]["parentSpanId"], root["spanId"])
+        self.assertEqual(attrs(agents[untrusted])["judgment.parent_agent_id"], "parent")
 
     def test_system_error_message_without_planner_response_adds_no_phantom_assistant(self):
         self.write(

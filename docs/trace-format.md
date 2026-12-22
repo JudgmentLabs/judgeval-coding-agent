@@ -12,7 +12,7 @@ Every span in a trace has the same `judgment.session_id`. Judgment uses this ID 
 
 Conversation View uses `gen_ai.conversation.id` to group model calls that share one history. The main agent uses the session ID. Each subagent has a separate ID derived from the harness, session ID, and agent ID. The ID stays the same when the agent resumes or the sender retries a turn.
 
-The subagent span and its model, tool, and thought spans share that conversation ID. The trace tree shows the immediate parent when the agent reports it. The root is the parent if a link is absent or invalid. A subagent task and summary alone do not create a model call.
+The subagent span and its model, tool, and thought spans share that conversation ID. The trace tree links the subagent to its immediate parent when both have spans in the turn. A missing or invalid link puts the span under the root. Antigravity keeps the original `judgment.parent_agent_id` even when the parent is idle. A subagent task and summary alone do not create a model call.
 
 A tool span uses `gen_ai.tool.call.id` to identify the call that requested the work. Several commands in a single model call can share that ID. Use the conversation ID and the call ID together. A model span can also carry `gen_ai.response.id` when the provider reports it.
 

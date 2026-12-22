@@ -601,12 +601,12 @@ def _apply_redaction(spans: list[dict], root: dict, redaction: dict) -> None:
     root["attributes"].extend(_attrs(pairs))
 
 
-def _agent_parents(agents: dict[str, list[dict]]) -> dict[str, str]:
-    """Keep explicit parent links only when they form a tree inside this turn."""
+def _agent_parents(agents: dict[str, list[dict]], harness: str) -> dict[str, str]:
+    """Keep parent IDs without cycles. Antigravity can resume a child before its parent has a span."""
     parents: dict[str, str] = {}
     for agent, events in agents.items():
         parent = next((str(e["parent_agent_id"]) for e in events if e.get("parent_agent_id")), "")
-        if parent not in agents:
+        if not parent or (harness != "antigravity" and parent not in agents):
             continue
         ancestor = parent
         while ancestor in parents:
@@ -712,7 +712,7 @@ def build_request(
     # The session groups traces. Each independent model history needs its own stable conversation ID.
     conversations = {agent: _ident(32, "conversation", harness, session_id, agent) for agent in by_agent}
     conversations[""] = session_id
-    parents = _agent_parents(by_agent)
+    parents = _agent_parents(by_agent, harness)
     agent_spans = {agent: _ident(16, trace_id, "sub", agent) for agent in by_agent}
     starts = [_stamp_start(event, 0) for event in usable]
     ends = [_stamp_end(event, 0) for event in usable]

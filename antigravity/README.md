@@ -68,7 +68,11 @@ Antigravity does not expose the complete provider request, system prompt, tool c
 
 The original model ID stays on the model span. For Gemini effort variants, Judgment uses the base model for its cost estimate.
 
-Each child has its own conversation in the root session. A peer message stays on the sender's tool call and in the recipient's input. A multi-child `invoke_subagent` call (`Subagents` array) binds each returned `conversationId` under the launching agent, and a resumed nested child stays under its original parent even when a peer messages it. A background reply, genuine system timer wake, or background task completion without an intervening user prompt updates the original trace, and late tool results stay on the turn that started them. A new user prompt starts a new trace, even when it resumes an existing child.
+Each child has its own conversation in the root session. A peer message stays on the sender's tool call and in the recipient's input. For a launch with a `Subagents` array, the plugin links each returned `conversationId` to the agent that launched it.
+
+A peer can wake a child while its parent is idle. The child keeps the original `judgment.parent_agent_id`. Its span attaches to the trace root until the parent has a span in that turn.
+
+A background reply, system timer, or task completion updates the original trace until the next user prompt. Late tool results stay on the turn that started them. A new user prompt starts a new trace, even when it resumes a child.
 
 An idle notice can resume a background turn. The sender checks the child ID in the notice against that turn. If the model waits for a child without a visible reply, the history keeps the successful response with an empty `parts` list.
 
