@@ -594,6 +594,23 @@ class Antigravity(unittest.TestCase):
             self.assertIn("[REDACTED:custom_command]", value)
         self.assertNotIn("SAMPLE_RESULT", self.sink.text() + self.sb.state_text())
 
+    def test_a_new_rule_also_hides_the_log_in_saved_history(self):
+        self._launch_task()
+        self._read_task()
+        self.assertIn("SAMPLE_RESULT", self.sink.bodies()[-1])
+        self.sb.set_tracing({"enabled": True, "redactCommands": ["station +report"]})
+        with self.transcript("parent").open("a") as stream:
+            for row in ({"step_index": 8, "type": "USER_INPUT", "content": "again"}, planner(9, "ok")):
+                stream.write(json.dumps(row) + "\n")
+        self.request(9, prompt="again")
+        self.hook("Stop")
+        spans = self.flush()
+        last = next(attrs(s)["judgment.input"] for s in reversed(spans) if attrs(s)["judgment.span_kind"] == "llm")
+        self.assertIn("manage_task", last)
+        self.assertIn("sender=parent/task-2", last)
+        self.assertIn("[REDACTED:custom_command]", last)
+        self.assertNotIn("SAMPLE_RESULT", self.sink.bodies()[-1])
+
     def test_a_task_cannot_replay_to_another_project(self):
         self._launch_task()
         self.sb.env["JUDGMENT_PROJECT_ID"] = "different"

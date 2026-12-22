@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from functools import cache
 from pathlib import Path
 from typing import Callable
@@ -14,7 +15,8 @@ _MESSAGE = re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\] timestamp=\S+ sender=([A-
 _IDLE = re.compile(r"Subagent ([0-9a-fA-F-]{36}) has gone idle\.(?:\s|$)")
 _TASK_START = re.compile(r"Tool is running as a background task with task id:\s*([A-Za-z0-9_/-]+)(?:\s|$)")
 _GENERIC_META = re.compile(r"^(?:(?:Created|Completed) At:[^\n]*\n)+")
-_PriorTools = Callable[[str, int], list[dict]]
+PriorTools = Callable[[str, set[int]], dict[int, list[dict]]]
+_TaskRule = Callable[[str], str]
 
 
 def _steps(events: list[dict]) -> dict[int, dict]:
@@ -167,7 +169,7 @@ def _model_fields(row: dict) -> dict:
     return out
 
 
-def _task_policy(events: list[dict], rows: dict[int, dict], rules: redact.Ruleset, prior: _PriorTools | None) -> Callable[[str], str]:
+def _task_policy(events: list[dict], rows: dict[int, dict], rules: redact.Ruleset, prior: PriorTools) -> _TaskRule:
     """A result can replay only if its recorded launch and the current project rules both allow it."""
     agent = str(events[0].get("agent_id") or "")
     owner = agent or events[0]["session_id"]
@@ -179,11 +181,16 @@ def _task_policy(events: list[dict], rows: dict[int, dict], rules: redact.Rulese
             current.setdefault(step, []).append(event)
 
     @cache
+    def earlier() -> dict[int, list[dict]]:
+        steps = {step for step in starts.values() if step is not None and step not in current}
+        return prior(agent, steps)
+
+    @cache
     def rule(task: str) -> str:
         step = starts.get(task)
         if step is None or task.partition("/")[0] != owner:
             return "task_output"
-        tools = current.get(step) or (prior(agent, step) if prior else [])
+        tools = current.get(step) or earlier().get(step, [])
         if not tools or not tools[0].get("tool_call_id") or len({event.get("tool_call_id") for event in tools}) != 1:
             return "task_output"
         for event in tools:
@@ -215,15 +222,43 @@ def _task_generic_output(rows: dict[int, dict], step: int | None, task_id: str) 
     return body if body.split("\n", 1)[0] == f"Task: {task_id}" else None
 
 
-def _task_message(text: str, rule: Callable[[str], str]) -> str:
+def _task_message(text: str, rule: _TaskRule) -> tuple[str, str]:
     message = _MESSAGE.search(text)
     if not message or not _is_task_sender(message[1]):
-        return text
+        return text, ""
     reason = rule(message[1])
     if not reason:
-        return text
+        return text, ""
     # A log can contain tags. Keep the host header and replace the complete body.
-    return text[:message.start(2)] + redact.placeholder(reason) + "\n</SYSTEM_MESSAGE>"
+    return text[:message.start(2)] + redact.placeholder(reason) + "\n</SYSTEM_MESSAGE>", reason
+
+
+def redact_task_history(history: list[list[dict]], rule: _TaskRule) -> list[dict]:
+    """Apply a later project rule to cached task logs and completion notices before they enter another request."""
+    counts: Counter = Counter()
+    for turn in history:
+        calls = {}
+        for message in turn:
+            for part in message.get("parts", []):
+                kind = part.get("type")
+                if kind == "tool_call" and part.get("name") == "manage_task" and part.get("id"):
+                    calls[part["id"]] = rule(_task_id(part.get("arguments")))
+                elif kind == "tool_call_response" and (reason := calls.get(part.get("id"))):
+                    marker = redact.placeholder(reason)
+                    if part.get("response") and part["response"] != marker:
+                        part["response"] = marker
+                        counts[reason] += 1
+                elif kind == "text" and message.get("role") == "user" and isinstance(part.get("content"), str):
+                    text, reason = _task_message(part["content"], rule)
+                    if reason and text != part["content"]:
+                        part["content"] = text
+                        counts[reason] += 1
+    return [{"field": "history", "rule": reason, "count": count} for reason, count in counts.items()]
+
+
+def _task_id(args: object) -> str:
+    task_id = args.get("TaskId") if isinstance(args, dict) else None
+    return task_id if isinstance(task_id, str) else ""
 
 
 def bound_agents(event: dict) -> list[str]:
@@ -251,9 +286,7 @@ def launch_specs(event: dict, targets: list[str]) -> dict[str, dict]:
     return specs
 
 
-def _enrich_agent(events: list[dict], launch: dict, rules: redact.Ruleset | None, prior: _PriorTools | None) -> None:
-    rows = _steps(events)
-    task_rule = _task_policy(events, rows, rules, prior) if rules is not None else None
+def _enrich_agent(events: list[dict], launch: dict, rows: dict[int, dict], task_rule: _TaskRule | None) -> None:
     step0_parent = _step0_sender(rows)
     child = None
     calls = {}
@@ -288,8 +321,7 @@ def _enrich_agent(events: list[dict], launch: dict, rules: redact.Ruleset | None
                 and event.get("capture") != "metadata"
                 and not event.get("redaction_error")
             ):
-                args = event.get("tool_input")
-                task_id = args.get("TaskId") if isinstance(args, dict) and isinstance(args.get("TaskId"), str) else ""
+                task_id = _task_id(event.get("tool_input"))
                 reason = task_rule(task_id)
                 if reason and event.get("tool_output"):
                     event["tool_output"] = redact.placeholder(reason)
@@ -318,7 +350,7 @@ def _enrich_agent(events: list[dict], launch: dict, rules: redact.Ruleset | None
                 continue
             row, messages = _response(rows, step)
             if task_rule is not None:
-                messages = [_task_message(item, task_rule) for item in messages]
+                messages = [_task_message(item, task_rule)[0] for item in messages]
             event.update(_model_fields(row))
             if row and row.get("type") == "PLANNER_RESPONSE" and not event.get("output") and not event.get("tool_calls"):
                 # The CLI can report DONE for an empty response and reject it in the next step.
@@ -343,16 +375,16 @@ def _enrich_agent(events: list[dict], launch: dict, rules: redact.Ruleset | None
             events[0]["parent_agent_id"] = parent
 
 
-def enrich_antigravity_events(events: list[dict], *, rules: redact.Ruleset | None = None, prior: _PriorTools | None = None) -> list[dict]:
-    """Keep callback order across agents. Each conversation has independent step numbers."""
-    rules = None if all(e.get("capture") == "full" for e in events) else rules or redact.Ruleset(())
+def enrich_antigravity_events(events: list[dict], *, rules: redact.Ruleset | None, prior: PriorTools) -> tuple[list[dict], dict[str, _TaskRule]]:
+    """Return the events in callback order and the same task rules for each agent's saved history."""
+    policies = {}
     out = []
     seen = set()
     launches = {}
     agents = {}
     for original in events:
         event = dict(original)
-        agent = event.get("agent_id")
+        agent = event.get("agent_id") or ""
         native_id = event.get("tool_call_id") or event.get("message_id")
         if native_id:
             key = (agent, event["event"], native_id)
@@ -364,5 +396,8 @@ def enrich_antigravity_events(events: list[dict], *, rules: redact.Ruleset | Non
         out.append(event)
         agents.setdefault(agent, []).append(event)
     for agent, group in agents.items():
-        _enrich_agent(group, launches.get(agent, {}), rules, prior)
-    return out
+        rows = _steps(group)
+        if rules is not None:
+            policies[agent] = _task_policy(group, rows, rules, prior)
+        _enrich_agent(group, launches.get(agent, {}), rows, policies.get(agent))
+    return out, policies

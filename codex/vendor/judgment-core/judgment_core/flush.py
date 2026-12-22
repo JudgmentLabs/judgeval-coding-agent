@@ -45,11 +45,11 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from typing import Callable, Iterable
+from typing import Iterable
 from pathlib import Path
 
 from judgment_core import redact
-from judgment_core.antigravity_transcript import enrich_antigravity_events
+from judgment_core.antigravity_transcript import PriorTools, enrich_antigravity_events, redact_task_history
 from judgment_core.assemble import Fold, turn_key
 from judgment_core.claude_transcript import enrich_claude_events
 from judgment_core.codex_transcript import enrich_codex_events
@@ -657,16 +657,22 @@ def _earlier_kept(index: dict, key: str, dest: str) -> list[tuple[int, str]]:
     )
 
 
-def _task_lookup(state: Path, index: dict, key: str, dest: str) -> Callable[[str, int], list[dict]]:
-    """Read earlier tool hooks only for a task whose creation step is absent from this turn."""
-    def lookup(agent: str, step: int) -> list[dict]:
+def _task_lookup(state: Path, index: dict, key: str, dest: str) -> PriorTools:
+    """Read earlier tool hooks at most once per agent. Keep only the inputs needed to check task launches."""
+    def lookup(agent: str, steps: set[int]) -> dict[int, list[dict]]:
+        wanted = {str(step): step for step in steps}
+        found: dict[int, list[dict]] = {}
         for _start, other in reversed(_earlier_kept(index, key, dest)):
-            tools = [e for e in _read_jsonl(_turn_file(state, other))
-                     if e.get("event") in ("tool_start", "tool") and (e.get("agent_id") or "") == agent
-                     and e.get("message_id") == str(step)]
-            if tools:
-                return tools
-        return []
+            for event in _read_jsonl(_turn_file(state, other)):
+                if event.get("event") not in ("tool_start", "tool") or (event.get("agent_id") or "") != agent:
+                    continue
+                step = wanted.get(event.get("message_id"))
+                if step is not None:
+                    event.pop("tool_output", None)
+                    found.setdefault(step, []).append(event)
+            if len(found) == len(wanted):
+                break
+        return found
 
     return lookup
 
@@ -785,9 +791,10 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
             rs = redactor.rules(events)
             assert creds is not None
             dest = f"{creds['JUDGMENT_API_URL']} {creds['JUDGMENT_ORG_ID']} {creds['JUDGMENT_PROJECT_ID']}"
+            task_rules = {}
             if key.startswith("antigravity\t"):
                 prior = _task_lookup(state, index, key, dest)
-                prepared = enrich_antigravity_events(events, rules=rs, prior=prior)
+                prepared, task_rules = enrich_antigravity_events(events, rules=None if capture == "full" else rs, prior=prior)
             else:
                 prepared = _enrich(events, index, key)
             if capture != "full":
@@ -821,6 +828,8 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
             for agent, history in histories.items():
                 # Apply today's rules to earlier messages, including turns sent in full.
                 if capture != "full":
+                    if agent in task_rules:
+                        extra.extend(redact_task_history(history, task_rules[agent]))
                     history, found = _redact_history(history, rs, redactor)
                     extra.extend(found)
                 context[agent] = [message for messages in history for message in messages]
