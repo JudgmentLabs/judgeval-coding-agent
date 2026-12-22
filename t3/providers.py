@@ -231,10 +231,11 @@ def _main_prompt(row: dict) -> bool:
 
 
 def _command_text(row: dict) -> str:
-    # Claude stores the name and arguments in separate tags, including for an interrupted command.
-    match = re.fullmatch(r"<command-name>(/[^<]+)</command-name>.*?<command-args>(.*?)</command-args>",
-                         claude._user_text(row).strip(), re.DOTALL)
-    return f"{match[1]} {match[2]}".strip() if match else ""
+    # Skills put the message before the command name. Built-in commands put it after the name.
+    message = r"(?:<command-message>[^<]*</command-message>\s*)?"
+    pattern = message + r"<command-name>(/[^<]+)</command-name>\s*" + message + r"(?:<command-args>(.*)</command-args>)?"
+    match = re.fullmatch(pattern, claude._user_text(row).strip(), re.DOTALL)
+    return f"{match[1]} {match[2] or ''}".strip() if match else ""
 
 
 def _claude_command(turn: Turn, target: dict) -> str:
@@ -255,15 +256,22 @@ def _claude_unbound(rows: dict, turn: Turn, stops: dict, origin: str) -> list[di
     for row in rows.values():
         if row.get("sessionId") != turn.session or not _main_prompt(row) or row["promptId"] in stops:
             continue
-        if start <= (claude._timestamp_ms(row) or 0) <= end:
+        stamp = claude._timestamp_ms(row)
+        if stamp is None or stamp < start:
+            raise Unavailable("Claude has an unmatched prompt before this T3 turn.")
+        if stamp <= end:
             prompts.setdefault(row["promptId"], row)
     found = list(prompts.values())
     if not origin:
         expected = (turn.opening_prompt, *turn.inline_inputs)
-        if len(found) > len(expected) or any(
-                text and text not in claude._user_text(row) and _command_text(row) != text
-                for text, row in zip(expected, found)):
+        if len(found) > len(expected):
             raise Unavailable("Claude has an unmatched prompt in a stopped turn.")
+        for text, row in zip(expected, found):
+            if text:
+                command = _command_text(row)
+                matches = command == text.strip() if command else text in claude._user_text(row)
+                if not matches:
+                    raise Unavailable("Claude has an unmatched prompt in a stopped turn.")
         return found
     if len(found) != 1 or _command_text(found[0]) != turn.opening_prompt.strip():
         raise Unavailable("Claude could not verify the command prompt.")

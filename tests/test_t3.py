@@ -544,7 +544,7 @@ class T3Test(unittest.TestCase):
         self.assertEqual(last["endTimeUnixNano"], str((START + 6000) * 1_000_000))
         self.assertNotIn("Check the count", self.sink.text())
 
-    def check_late_antigravity_reply(self, notice_at, reply_at):
+    def check_late_antigravity_reply(self, foreground_at, notice_at, reply_at):
         self.thread("planner", "antigravity")
         self.turn("planner", "antigravity", "planner:turn:1")
         usage = {"usageStatus": "complete", "usageScope": "main_agent", "inputTokens": 20, "outputTokens": 2}
@@ -554,9 +554,11 @@ class T3Test(unittest.TestCase):
         rows = [request("Count"), dict(response("17"), input_tokens=20, output_tokens=2),
                 {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "Internal metadata"}]
         log = self.antigravity_log("planner", rows)
+        saved = [json.loads(line) for line in log.read_text().splitlines()]
+        saved[1]["created_at"] = saved[2]["created_at"] = foreground_at
+        write_log(log, saved)
         self.trace(thread="planner")
         first = self.sink.spans()
-        saved = [json.loads(line) for line in log.read_text().splitlines()]
         saved.append(dict(notice("system", "Add four"), step_index=3, created_at=notice_at))
         write_log(log, saved)
         self.assertIn("No new turns", self.trace(thread="planner"))
@@ -576,10 +578,11 @@ class T3Test(unittest.TestCase):
         self.assertNotIn("Add four", self.box.state_text())
 
     def test_antigravity_late_reply_after_a_receipt_adds_only_the_new_call(self):
-        self.check_late_antigravity_reply(iso(START + 7000), iso(START + 8000))
+        self.check_late_antigravity_reply(iso(START + 1000), iso(START + 7000), iso(START + 8000))
 
     def test_antigravity_notice_in_the_closing_second_can_resume_after_a_receipt(self):
-        self.check_late_antigravity_reply("2026-01-01T00:00:06Z", "2026-01-01T00:00:06Z")
+        second = "2026-01-01T00:00:06Z"
+        self.check_late_antigravity_reply(second, second, second)
 
     def test_antigravity_reply_to_an_active_notice_can_start_after_the_turn_ends(self):
         self.thread("planner", "antigravity")
@@ -842,6 +845,19 @@ class T3Test(unittest.TestCase):
         self.assertIn("unmatched prompt", self.trace(success=False))
         self.assertFalse(self.sink.requests)
 
+    def test_claude_placeholder_cannot_hide_an_earlier_unmatched_prompt(self):
+        self.turn("review", "claudeAgent", "unrecorded", ordinal=2)
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET started_at=?, completed_at=?, status='interrupted' "
+                        "WHERE provider_turn_id='review2'", (iso(START + 11000), iso(START + 13000)))
+        claude_transcript(self.claude, "review", "gap", "Double it", START + 7000, "mul", "times", "ok", "34")
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        rows[4].update(cwd=str(self.box.project), parentUuid="final")
+        rows[-1].update(uuid="gap-end", parentUuid=rows[4]["uuid"])
+        rows.append(dict(rows[0], promptId="stop", uuid="stopped", parentUuid="gap-end", timestamp=iso(START + 11500)))
+        write_log(self.claude, rows)
+        self.assertIn("unmatched prompt", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+
     def test_claude_task_notice_belongs_to_the_original_prompt(self):
         rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
         rows[1]["message"]["content"][1]["name"] = "Agent"
@@ -954,8 +970,9 @@ class T3Test(unittest.TestCase):
         self.local_command("review", "claudeAgent", 2, "unrecorded", "/review parser")
         self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='review2'")
         rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        skill = "<command-message>review</command-message>\n<command-name>/review</command-name>\n"
         command = dict(rows[0], promptId="stopped", parentUuid="final", uuid="review", timestamp=iso(START + 4000),
-                       message={"role": "user", "content": "<command-name>/review</command-name><command-args>parser</command-args>"})
+                       message={"role": "user", "content": skill + "<command-args>parser</command-args>"})
         steer = dict(command, promptId="adjust", parentUuid="review", uuid="index", timestamp=iso(START + 4500),
                      message={"role": "user", "content": "Include the index"})
         write_log(self.claude, rows + [command, steer])
@@ -963,6 +980,12 @@ class T3Test(unittest.TestCase):
         self.assertFalse(self.sink.requests)
         self.add("turn_items", "review", "review2", "review2", "user_message", None, "completed",
                  json.dumps({"inputIntent": "steer", "text": "Include the index"}))
+        command["message"]["content"] = skill + "<command-args>other /review parser</command-args>"
+        write_log(self.claude, rows + [command, steer])
+        self.assertIn("unmatched prompt", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+        command["message"]["content"] = skill + "<command-args>parser</command-args>"
+        write_log(self.claude, rows + [command, steer])
         self.assertIn("model calls 3", self.trace())
         self.assertEqual(agents(self.sink.spans())[-1]["status"]["code"], 2)
 

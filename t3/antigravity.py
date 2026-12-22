@@ -87,8 +87,14 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link],
                 and previous.get("type") == "PLANNER_RESPONSE" and not previous.get("content") and not previous.get("tool_calls")):
             # The shared reader marks the preceding empty response as failed. This record describes that same call.
             continue
-        # ACP timestamps mark step starts and can round down to the previous second.
-        when = max(ready, milliseconds(row["created_at"]))
+        first = i
+        while first > first_step and steps.get(first - 1, {}).get("type") == "SYSTEM_MESSAGE":
+            first -= 1
+        # Compare the raw ACP time before we separate calls that share a whole-second timestamp.
+        stamp = milliseconds(row["created_at"])
+        wake = (isinstance(turn, Turn) and _at_close(stamp, closed)
+                and any(ag._trusted_message(steps[n]) for n in range(first, i)))
+        when = max(ready, stamp, closed if wake else 0)
         following = steps.get(i + 1, {})
         end = milliseconds(following["created_at"]) if following else closed or when
         # A notice can arrive long after the last request. An idle child can have no T3 end time.
@@ -96,9 +102,6 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link],
             end = closed if ag._trusted_message(following) and _at_close(end, closed) else min(end, closed)
         elif following.get("type") == "SYSTEM_MESSAGE":
             end = when
-        first = i
-        while first > first_step and steps.get(first - 1, {}).get("type") == "SYSTEM_MESSAGE":
-            first -= 1
         yield dict(seed, event="model_start", ts=when, message_id=str(first))
         for number, call in enumerate(row.get("tool_calls") or [], i + 1):
             result = steps.get(number, {})
@@ -124,7 +127,7 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link],
             if not failed and call["name"] == "invoke_subagent":
                 tool["bind_agent"] = _children(body, Path(seed["cwd"]))
             yield dict(tool, event="tool", ts=step_start, tool_output=output, is_error=failed)
-        yield dict(seed, event="model", ts=max(when, end), message_id=str(first))
+        yield dict(seed, event="model", ts=max(when, end), message_id=str(first), post_turn_wake=wake)
         ready = max(ready, when + 1, end)
     if child:
         # A later delivery to this agent can have the same whole-second timestamp.
@@ -279,9 +282,6 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], childre
 
     prepared, policies = ag.enrich_antigravity_events(group, rules=rules, prior=prior)
     for event in prepared:
-        # The first notice or internal metadata can precede the close. The request time determines its usage.
-        if event.get("received") and not event.get("agent_id") and _at_close(event["start_ts"], milliseconds(turn.end)):
-            event["post_turn_wake"] = True
         if event["event"] == "subagent_start":
             child = children[event["agent_id"]]
             child.name = event.get("agent_name") or child.name
