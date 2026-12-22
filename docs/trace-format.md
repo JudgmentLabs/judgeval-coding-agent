@@ -18,6 +18,8 @@ The [T3 Code adapter](../t3/README.md) puts the selected thread and its children
 
 The `T3 Code` root spans the thread. It has no model call or conversation of its own. Each provider turn has an agent span under that root. A launch can finish before its child. Links connect the actual launch and child spans in both directions. Each model call identifies its agent, parent, T3 thread, and run. A peer can start another turn without a change to the parent.
 
+The T3 adapter keeps the redaction audit on each provider turn. The host span copies the first prompt and the last answer from the coordinator after the capture rules apply.
+
 A tool span uses `gen_ai.tool.call.id` to identify the call that requested the work. Several commands in a single model call can share that ID. Use the conversation ID and the call ID together. A model span can also carry `gen_ai.response.id` when the provider reports it.
 
 The sender adds `judgment.customer_user_id` to each span when it can identify the person who ran the session. It checks these sources in order.

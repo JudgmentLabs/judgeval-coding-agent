@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import subprocess
-from collections import defaultdict
+from collections import defaultdict, deque
+from dataclasses import replace
 from pathlib import Path
 
 from judgment_core import flush, optin, redact, spans
 from judgment_core.assemble import turn_key
 from t3 import providers
-from t3.store import Link, Turn, Unavailable, milliseconds
+from t3.store import STOPPED, Link, Turn, Unavailable, milliseconds, session_ids
 
 
 def field(span: dict, name: str) -> str:
@@ -59,9 +60,13 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]]) -> None:
     else:
         name = "T3 send" if message else "T3 delegation"
         invocation = _host_span(parent, name, message or task, link.start, link.end, link.status)
+    if not children:
+        # T3 canceled the task before the provider started. There is no destination conversation.
+        invocation["attributes"].extend(spans._attrs([("agent.t3.task_id", task), ("agent.t3.task_status", link.status)]))
+        return
     source = next(s for s in parent if s["spanId"] == invocation["parentSpanId"])
     target = children[0][-1]
-    if link.target_turn:
+    if link.transport == "steered":
         # A steer arrives inside an existing turn. Its root still belongs to the original launch.
         target = _host_span(children[0], "T3 message", message, link.received_at, link.received_at, link.transport)
     if field(invocation, "judgment.link.target_span_id") or field(target, "judgment.link.source_span_id"):
@@ -80,6 +85,7 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]]) -> None:
         for group in children:
             group[-1]["attributes"].extend(spans._attrs([
                 ("judgment.parent_agent_id", field(source, "judgment.agent_id")), ("agent.t3.task_id", task),
+                ("agent.t3.parent_conversation_id", field(source, "gen_ai.conversation.id")),
             ]))
 
 
@@ -91,15 +97,18 @@ def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
         if link.message:
             children = [t for t in children if t.run == link.child_run and
                         (not link.target_turn or t.provider_turn == link.target_turn)]
-        if not parent or not children or (link.child_run and children[0].run != link.child_run):
+        if not parent or (not children and link.status not in STOPPED):
             raise Unavailable("T3 could not verify both ends of a link.")
+        if children and link.child_run and children[0].run != link.child_run:
+            raise Unavailable("T3 could not verify the child run.")
         _link(link, parent, [by_turn[turn.provider_turn] for turn in children])
 
 
 def _attribute_calls(group: list[dict]) -> None:
     # Trajectory Store takes attributes from the model call, without its ancestors.
     turn_keys = {"agent.harness", "agent.t3.thread_id", "agent.t3.run_id", "agent.t3.attempt", "agent.t3.task_id"}
-    agent_keys = {"judgment.agent_id", "judgment.parent_agent_id", "agent.t3.message_id", "agent.t3.sender_agent_id"}
+    agent_keys = {"judgment.agent_id", "judgment.parent_agent_id", "agent.t3.message_id",
+                  "agent.t3.sender_agent_id", "agent.t3.parent_conversation_id"}
     turn = [a for a in group[-1]["attributes"] if a["key"] in turn_keys]
     agents = {s["spanId"]: s for s in group if field(s, "judgment.span_kind") == "agent"}
     for span in group:
@@ -107,6 +116,9 @@ def _attribute_calls(group: list[dict]) -> None:
             owner = agents[span["parentSpanId"]]
             span["attributes"].extend(turn)
             span["attributes"].extend(a for a in owner["attributes"] if a["key"] in agent_keys)
+            parent = agents.get(owner["parentSpanId"])
+            if parent and field(parent, "judgment.agent_id") == field(owner, "judgment.parent_agent_id"):
+                span["attributes"].append(spans._attr("agent.t3.parent_conversation_id", field(parent, "gen_ai.conversation.id")))
 
 
 def thread_trace(turns: dict[Turn, dict], pending: set[Turn]) -> dict:
@@ -114,6 +126,8 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn]) -> dict:
     first = next(iter(turns))
     payload = turns[first]
     groups = {turn: trace_spans(body) for turn, body in turns.items()}
+    if len({s["spanId"] for group in groups.values() for s in group}) != sum(map(len, groups.values())):
+        raise Unavailable("More than one event produced the same T3 span.")
     coordinator = [group[-1] for turn, group in groups.items() if turn.thread == first.thread]
     root = coordinator[0]
     trace_id = root["traceId"]
@@ -146,8 +160,31 @@ def check_sessions(cwd: Path, turns: list[Turn], config: dict) -> None:
     for worktree in {t.worktree for t in turns if t.worktree}:
         if optin.load_project(worktree / ".judgment/tracing.json") != config:
             raise Unavailable("A T3 worktree needs the same explicit tracing settings as the project.")
-    if any(optin.read_session_mode(cwd, sid, config["sessionDefault"]) != "on" for sid in {t.session for t in turns}):
+    if any(optin.read_session_mode(cwd, sid, config["sessionDefault"]) != "on" for sid in session_ids(turns)):
         raise Unavailable("Tracing is off for a provider session in this tree.")
+
+
+def _failed_calls(events: list[dict], group: list[dict]) -> None:
+    # The shared renderer can fill the last output from a previous answer. A failed request has no such reply.
+    errors = defaultdict(deque)
+    for event in events:
+        if event["event"] == "model" and event.get("is_error"):
+            errors[event.get("agent_id") or event["session_id"]].append(event)
+    if not errors:
+        return
+    owners = {s["spanId"]: field(s, "judgment.agent_id") for s in group if field(s, "judgment.span_kind") == "agent"}
+    for span in group:
+        if field(span, "judgment.span_kind") != "llm" or span.get("status", {}).get("code") != 2:
+            continue
+        attempt = errors[owners[span["parentSpanId"]]].popleft()
+        if attempt.get("output") or attempt.get("tool_calls"):
+            continue
+        span["attributes"] = [a for a in span["attributes"] if a["key"] != "judgment.output"]
+        if attempt["harness"] == "codex" and attempt.get("response_id"):
+            span["status"]["message"] = "Codex recorded token usage without a reply for this attempt."
+            span["attributes"].append(spans._attr("error.type", "IncompleteResponse"))
+        elif attempt["harness"] == "antigravity":
+            span["status"]["message"] = "Antigravity recorded an error without a reply for this attempt."
 
 
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
@@ -163,41 +200,51 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         user = ""
     secrets = redact.env_secrets(api_key=creds.get("JUDGMENT_API_KEY", ""))
     index = {}
-    history = defaultdict(dict)
     result = {}
+    children = providers.codex_children(turns, cwd)
+    sessions = defaultdict(providers.Session)
     for turn in turns:
-        events = providers.events(home, turn, turn.worktree or cwd, None if capture == "full" else rules, links)
-        missing = {e["response_id"] for e in events if e.get("is_error") and e.get("response_id") and "output" not in e}
-        key = turn_key(events[0])
-        if key in index:
+        if turn.driver == "claudeAgent":
+            sessions[turn.driver, turn.session].claude_agents.update((agent.ref, agent) for agent in turn.agents)
+    for turn in turns:
+        native = replace(turn, agents=tuple(children[turn])) if turn in children else turn
+        session_state = sessions[turn.driver, turn.session]
+        events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
+                                  links, session_state)
+        keys = {turn_key(e) for e in events if e["event"] == "turn_start"}
+        if not keys.isdisjoint(index):
             raise Unavailable("More than one T3 turn refers to the same native turn.")
+        # Each prompt in this turn uses the same destination and capture policy.
+        replay = {"dest": session, "replay": "none" if capture == "metadata" else "transcript"}
+        index.update(dict.fromkeys(keys, replay))
         events[0].update(customer_user_id=user, environment=config["environment"])
-        events = flush._replayable(index, key, session, events)
+        events = flush._replayable(index, turn_key(events[0]), session, events)
         if capture == "metadata":
             events = [redact.metadata_event(event, rules, secrets) for event in events]
         elif capture == "sanitized":
             events = redact.redact_events(events, rules, secrets)
         elif user:
             events[0]["customer_user_id"] = redact.redact_event({"customer_user_id": user}, rules, secrets).get("customer_user_id", "")
+        if turn.driver == "antigravity" and capture == "sanitized":
+            for event in events:
+                if event["event"] == "tool" and event.get("message_id"):
+                    session_state.task_tools[event.get("agent_id", ""), int(event["message_id"])] = [event]
         audit = redact.turn_redaction(events) if capture != "full" else None
-        past = history[turn.driver, turn.session]
+        if audit and audit.get("error"):
+            replay["replay"] = "none"
+        past = session_state.messages
         built = spans.build_request(events, history=past.get(""), agent_history=past, redaction=audit)
         if not built:
             raise Unavailable("The native turn has no usable spans.")
-        index[key] = {"dest": session, "replay": "none" if capture == "metadata" else "transcript",
-                      "hidden_calls": redact.hidden_calls(events)}
+        replay["hidden_calls"] = redact.hidden_calls(events)
         if capture != "metadata" and built.messages:
             additions = built.messages if isinstance(built.messages, dict) else {"": built.messages}
             for agent, messages in additions.items():
                 past.setdefault(agent, []).extend(messages)
         group = trace_spans(built.payload)
+        _failed_calls(events, group)
         for span in group:
             span["traceId"] = trace_id
-            if field(span, "gen_ai.response.id") in missing:
-                # A missing response has no output item. An empty assistant message changes the next call's history.
-                span["attributes"] = [a for a in span["attributes"] if a["key"] != "judgment.output"]
-                span["status"]["message"] = "Codex recorded token usage without a reply for this attempt."
-                span["attributes"].append(spans._attr("error.type", "IncompleteResponse"))
             for attr in span["attributes"]:
                 if attr["key"] == "judgment.session_id":
                     attr["value"]["stringValue"] = session
@@ -208,5 +255,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             ("agent.t3.attempt", turn.attempt),
         ]))
         result[turn] = built.payload
+    if any(child.requests for state in sessions.values() for child in state.children.values()):
+        raise Unavailable("Antigravity has an unmatched child request.")
     _connect(result, links)
     return result

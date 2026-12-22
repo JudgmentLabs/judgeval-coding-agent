@@ -4,13 +4,27 @@ from __future__ import annotations
 
 import os
 import re
+from collections import defaultdict
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from judgment_core import claude_transcript as claude
 from judgment_core import codex_transcript as codex
+from judgment_core import optin
 from judgment_core.rows import records
 from t3 import antigravity
-from t3.store import Link, Turn, Unavailable, milliseconds
+from t3.store import STOPPED, Link, NativeAgent, Turn, Unavailable, milliseconds
+
+
+@dataclass
+class Session:
+    """The native agents and earlier requests of one provider session in this export."""
+
+    messages: dict[str, list[dict]] = field(default_factory=dict)
+    claude_stops: dict[str, int | None] = field(default_factory=dict)
+    claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
+    children: dict[str, antigravity.Child] = field(default_factory=dict)
+    task_tools: dict = field(default_factory=dict)
 
 
 def _one_path(base: Path, *patterns: str) -> Path:
@@ -21,6 +35,8 @@ def _one_path(base: Path, *patterns: str) -> Path:
 
 
 def _codex_file(session: str, cwd: Path) -> Path:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", session):
+        raise Unavailable("Invalid native session ID.")
     base = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     name = f"rollout-*-{session}.jsonl"
     path = _one_path(base, f"sessions/*/*/*/{name}", f"archived_sessions/{name}")
@@ -28,6 +44,55 @@ def _codex_file(session: str, cwd: Path) -> Path:
     if meta.get("id") != session or meta.get("cwd") != str(cwd):
         raise Unavailable("The Codex rollout does not match its session.")
     return path
+
+
+def _codex_child(agent: NativeAgent, turn: Turn, cwd: Path) -> Path:
+    child = agent.ref.rsplit(":", 1)[-1]
+    if agent.session and agent.session != child:
+        raise Unavailable("T3 and Codex disagree about the native child.")
+    log = _codex_file(child, cwd)
+    meta = codex.rollout_metadata(log)
+    source = meta.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    parent = agent.parent.rsplit(":", 1)[-1] if agent.parent else turn.session
+    if (not isinstance(spawn, dict) or meta.get("session_id") not in (None, turn.session)
+            or spawn.get("parent_thread_id") != parent):
+        raise Unavailable("Codex could not verify a native parent.")
+    return log
+
+
+def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]]:
+    # T3 moves a resumed child's task to the latest run. Codex keeps the root turn on each request.
+    owners = {(t.thread, t.session, t.native_turn): t for t in turns if t.driver == "codex"}
+    children = {turn: [] for turn in owners.values()}
+    for turn in owners.values():
+        for agent in turn.agents:
+            log = _codex_child(agent, turn, turn.worktree or cwd)
+            rows = records(log)
+            # A fork can copy its parent's earlier turns before its own history starts.
+            first = codex.rollout_metadata(log).get("subagent_history_start_ordinal")
+            if type(first) is int and first > 0:
+                rows = [row for row in rows if type(row.get("ordinal")) is int and row["ordinal"] >= first]
+            roots = set()
+            for row in rows:
+                child_turn = codex._turn_marker(row)
+                root = codex._root_turn(row["payload"]) if child_turn else ""
+                if root and root != child_turn:
+                    roots.add(root)
+            for root in roots or {turn.native_turn}:
+                owner = owners.get((turn.thread, turn.session, root))
+                if not owner:
+                    raise Unavailable("A native Codex task has no matching parent turn.")
+                if owner == turn:
+                    children[owner].append(agent)
+                    continue
+                chunk = codex._turn_rows(rows, "", "", root)
+                if not chunk:
+                    raise Unavailable("A native Codex turn has no matching requests.")
+                status = "interrupted" if chunk[-1]["payload"].get("type") == "turn_aborted" else "completed"
+                children[owner].append(replace(agent, start=chunk[0]["timestamp"], end=chunk[-1]["timestamp"], status=status))
+    return children
 
 
 def _codex_attempts(path: Path, seed: dict):
@@ -71,18 +136,47 @@ def _codex_events(seed: dict, path: Path, turn: Turn, cwd: Path) -> list[dict]:
     return prepared
 
 
-def _claude_prompt(path: Path, turn: Turn) -> dict:
-    # T3 can identify the final assistant message instead of the Claude prompt.
+def _usage_matches(turn: Turn, models: list[dict], path: Path) -> bool:
+    usage = [model.get("usage") or {} for model in models]
+    inputs = sum(item.get("input_tokens", 0) for item in usage)
+    if turn.driver != "codex":
+        inputs += sum(item.get("cache_read_input_tokens", 0) + item.get("cache_creation_input_tokens", 0)
+                      for item in usage)
+    outputs = sum(item.get("output_tokens", 0) for item in usage)
+    if turn.tokens == (inputs, outputs):
+        return True
+    if turn.driver != "codex":
+        return False
+    # Some T3 totals include compaction. Only count requests that the native reader identified as such.
+    start = milliseconds(turn.start)
+    thread = codex.read_thread(path, turn_id=turn.native_turn, since_ms=start)
+    if not thread["compactions"]:
+        return False
+    seed = dict(session_id=turn.session, turn_id=turn.native_turn, ts=start)
+    for event in _codex_attempts(path, seed):
+        if event["response_id"] in thread["compactions"]:
+            inputs += event["usage"].get("input_tokens", 0)
+            outputs += event["usage"].get("output_tokens", 0)
+    return turn.tokens == (inputs, outputs)
+
+
+def _claude_prompts(path: Path, turn: Turn, stops: dict) -> list[dict]:
+    # A steer can start a second prompt before T3 closes the provider turn.
     rows = {row["uuid"]: row for row in records(path) if row.get("uuid")}
     current = turn.native_turn
+    prompts = {}
     while current in rows:
         row = rows.pop(current)
         if row.get("sessionId") != turn.session:
             break
-        if claude._is_prompt(row) and row.get("promptId"):
-            return row
+        if claude._is_prompt(row) and row.get("promptId") and not row.get("queueTranscriptOnly") and not row.get("isMeta"):
+            if row["promptId"] in stops or (prompts and (claude._timestamp_ms(row) or 0) < milliseconds(turn.start)):
+                break
+            prompts[row["promptId"]] = row
         current = row.get("parentUuid")
-    raise Unavailable("The Claude turn has no verified prompt.")
+    if not prompts:
+        raise Unavailable("The Claude turn has no verified prompt.")
+    return list(reversed(prompts.values()))
 
 
 def _claude_tools(events: list[dict]) -> list[dict]:
@@ -110,15 +204,10 @@ def _native_events(turn: Turn, seed: dict, path: Path, cwd: Path) -> list[dict]:
             raise Unavailable("Invalid native agent ID.")
         parent = agent.parent.rsplit(":", 1)[-1] if agent.parent else ""
         if turn.driver == "codex":
-            log = _codex_file(child, cwd)
-            meta = codex.rollout_metadata(log)
-            spawn = meta.get("source", {}).get("subagent", {}).get("thread_spawn", {})
-            if meta.get("session_id") != turn.session or spawn.get("parent_thread_id") != (parent or turn.session):
-                raise Unavailable("Codex could not verify a native parent.")
+            log = _codex_child(agent, turn, cwd)
         else:
             log = _one_path(path.parent / turn.session, f"subagents/agent-{child}.jsonl")
-            if not any(row.get("agentId") == child and row.get("sessionId") == turn.session
-                       and row.get("promptId") == seed["turn_id"] for row in records(log)):
+            if not any(row.get("agentId") == child and row.get("sessionId") == turn.session for row in records(log)):
                 raise Unavailable("Claude could not verify a native task.")
         event = dict(seed, agent_id=child, parent_agent_id=parent, agent_transcript_path=str(log))
         events.append(dict(event, event="subagent_start", ts=milliseconds(agent.start)))
@@ -126,7 +215,44 @@ def _native_events(turn: Turn, seed: dict, path: Path, cwd: Path) -> list[dict]:
     return events
 
 
-def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link]) -> list[dict]:
+def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Session) -> list[dict]:
+    # A SendMessage moves the T3 task to the latest run. The native prompt ID still owns each reply.
+    stops = session.claude_stops
+    candidates = replace(turn, agents=tuple(session.claude_agents.values()))
+    current = {agent.ref for agent in turn.agents}
+    prepared = []
+    for prompt in _claude_prompts(path, turn, stops):
+        folder = Path(prompt.get("cwd") or "")
+        if (not folder.is_absolute() or not folder.resolve().is_relative_to(cwd)
+                or optin.find_optin(folder) != optin.find_optin(cwd)):
+            raise Unavailable("The Claude prompt belongs to another workspace.")
+        seed.update(harness="claude-code", turn_id=prompt["promptId"], transcript_path=str(path))
+        stop = dict(seed, event="turn_end", ts=milliseconds(turn.end), interrupted=turn.status != "completed")
+        source = [dict(seed, event="turn_start", prompt=claude._user_text(prompt)), *_native_events(candidates, seed, path, cwd), stop]
+        # Only the transcript reader can bind a queued peer notice to the prompt that resumed a child.
+        events = claude.enrich_claude_events(source, attempts=1, prior_stop=stops.get)
+        calls = defaultdict(list)
+        for event in events:
+            if event["event"] == "model":
+                calls[event.get("agent_id")].append(event)
+        for event in events:
+            child = event.get("agent_id")
+            if event["event"] == "turn_end" or (child and child not in calls):
+                continue
+            if child and child not in current:
+                # Only the latest run has T3 task times. Earlier calls have their own native times.
+                if event["event"] == "subagent_start":
+                    event["ts"] = calls[child][0]["ts"]
+                elif event["event"] == "subagent_end":
+                    last = calls[child][-1]
+                    event.update(ts=last.get("end_ts", last["ts"]), is_error=False)
+            prepared.append(event)
+        stops[prompt["promptId"]] = None if stop["interrupted"] else stop["ts"]
+    prepared.extend(_claude_tools(prepared))
+    return prepared
+
+
+def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session: Session) -> list[dict]:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn.session):
         raise Unavailable("Invalid native session ID.")
     seed = dict(session_id=turn.session, turn_id=turn.native_turn, cwd=str(cwd), ts=milliseconds(turn.start))
@@ -137,18 +263,12 @@ def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link]) -> list[
     elif turn.driver == "claudeAgent":
         base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
         path = _one_path(base / "projects", f"*/{turn.session}.jsonl")
-        prompt = _claude_prompt(path, turn)
-        if prompt.get("cwd") != str(cwd):
-            raise Unavailable("The Claude prompt belongs to another workspace.")
-        seed.update(harness="claude-code", turn_id=prompt["promptId"], transcript_path=str(path))
-        source = [dict(seed, event="turn_start", prompt=claude._user_text(prompt)), *_native_events(turn, seed, path, cwd)]
-        prepared = claude.enrich_claude_events(source, attempts=1)
-        prepared.extend(_claude_tools(prepared))
+        prepared = _claude_events(path, turn, seed, cwd, session)
     elif turn.driver == "antigravity":
         base = home / "userdata/providers/antigravity"
         path = _one_path(base, f"*/antigravity-acp/brain/{turn.session}/.system_generated/logs/transcript_full.jsonl")
         own = [link for link in links if link.provider_turn == turn.provider_turn]
-        prepared = antigravity.events(path, turn, seed, rules, own)
+        prepared = antigravity.events(path, turn, seed, rules, own, session.children, session.task_tools)
     else:
         raise Unavailable("No native reader for this T3 provider.")
     # A failed send still has a native tool result. Only successful sends can have a delivery link.
@@ -164,21 +284,15 @@ def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link]) -> list[
             event["is_error"] = True
     models = [event for event in prepared if event["event"] == "model" and not event.get("agent_id")]
     children = {e["agent_id"] for e in prepared if e["event"] == "subagent_start"}
+    if turn.driver == "claudeAgent" and any(agent.ref not in children for agent in turn.agents):
+        raise Unavailable("Claude could not verify a native task.")
     child_calls = {e.get("agent_id") for e in prepared if e["event"] == "model"}
     if children - child_calls:
         raise Unavailable("A native child has no complete model records.")
-    if not models:
+    if not models and turn.status not in STOPPED:
         raise Unavailable("The native turn has no complete model records.")
-    if turn.tokens:
-        # Codex includes cached input in its total. Claude and Antigravity report it separately.
-        usage = [model.get("usage") or {} for model in models]
-        inputs = sum(item.get("input_tokens", 0) for item in usage)
-        if turn.driver != "codex":
-            inputs += sum(item.get("cache_read_input_tokens", 0) + item.get("cache_creation_input_tokens", 0)
-                          for item in usage)
-        outputs = sum(item.get("output_tokens", 0) for item in usage)
-        if (inputs, outputs) != turn.tokens:
-            raise Unavailable(f"The {turn.driver} transcript does not match the T3 token totals.")
+    if turn.tokens and not _usage_matches(turn, models, path):
+        raise Unavailable(f"The {turn.driver} transcript does not match the T3 token totals.")
     prepared.append(dict(seed, event="turn_end", ts=milliseconds(turn.end), is_error=turn.status != "completed",
-                         output=models[-1].get("output", "")))
+                         output=models[-1].get("output", "") if models else ""))
     return prepared

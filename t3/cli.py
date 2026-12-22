@@ -15,7 +15,7 @@ from pathlib import Path
 from judgment_core import config, flush, optin, spans
 from t3 import export, store
 
-_LOCAL_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, KeyError)
+_LOCAL_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError)
 
 
 def _send(folder: Path, payload: dict, creds: dict) -> None:
@@ -28,8 +28,14 @@ def _send(folder: Path, payload: dict, creds: dict) -> None:
         headers["X-Organization-Id"] = creds["JUDGMENT_ORG_ID"]
     url = config.traces_url(creds["JUDGMENT_API_URL"])
     # A receipt requires every batch. Never mark a trace complete after a rejected span.
-    for batch in flush._batches(export.trace_spans(payload)):
+    batches = flush._batches(export.trace_spans(payload))
+    while batches:
+        batch = batches.pop(0)
         status = flush._post_retrying(folder, url, flush._body(payload, batch), headers)
+        if status == 413 and len(batch) > 1:
+            middle = len(batch) // 2
+            batches[:0] = [batch[:middle], batch[middle:]]
+            continue
         if status != 200:
             raise store.Unavailable(f"Judgment did not accept the trace (HTTP {status}).")
 
@@ -52,6 +58,21 @@ def _lock(folder: Path):
         if not flush._try_lock(handle.fileno()):
             raise store.Pending("Another T3 export is active.")
         yield
+
+
+def _check_native_exports(state: Path, turns: list[store.Turn]) -> None:
+    sessions = store.session_ids(turns)
+    # Native hooks write events before the flusher adds the session to its index.
+    for path in (state / "inbox").glob("*.json"):
+        try:
+            event = json.loads(path.read_text())
+        except FileNotFoundError:
+            continue
+        if event.get("session_id") in sessions:
+            raise store.Unavailable("A native plugin has pending events for a session in this tree.")
+    index = state / "index.json"
+    if index.exists() and any(key.split("\t")[1] in sessions for key in json.loads(index.read_text()) if key.count("\t") == 2):
+        raise store.Unavailable("A native plugin already owns a session in this tree.")
 
 
 def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -> int:
@@ -79,18 +100,15 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -
         pending = {}
         for turn in turns:
             receipt = folder / spans._ident(32, turn.driver, turn.session, turn.native_turn)
-            if not preview and receipt.exists():
+            if receipt.exists():
                 if receipt.read_text() != policy:
                     raise store.Unavailable("A turn uses another T3 session, destination, capture policy, or trace format.")
-            else:
-                pending[turn] = receipt
+                if not preview:
+                    continue
+            pending[turn] = receipt
         if not pending:
             return 0
-        index = optin.state_dir() / "index.json"
-        if not preview and index.exists():
-            sessions = {turn.session for turn in turns}
-            if any(key.split("\t")[1] in sessions for key in json.loads(index.read_text()) if key.count("\t") == 2):
-                raise store.Unavailable("A native plugin already owns a session in this tree.")
+        _check_native_exports(folder.parent, turns)
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
         groups = export.build(home, cwd, session, turns, links, options, creds, user)
@@ -106,6 +124,7 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -
             if _settings(cwd, False) != (options, creds):
                 raise store.Unavailable("The Judgment settings changed during this export.")
             export.check_sessions(cwd, turns, options)
+            _check_native_exports(folder.parent, turns)
             if not label.exists():
                 flush._private_write(label, export.field(group[-1], "judgment.customer_user_id"))
             _send(folder, payload, creds)

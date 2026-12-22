@@ -2,7 +2,7 @@
 
 One trace contains a T3 thread, its delegated children, and their native subagents. Each independent model history has a conversation. A follow-up adds calls to the same trace.
 
-The command supports local Codex, Claude Code, and Antigravity sessions. It reads T3 Code and native transcripts on the same machine. It does not require changes to T3 Code.
+The command supports local Codex, Claude Code, and Antigravity sessions. It reads T3 Code and native transcripts on the same machine. The standalone provider plugins do not start the T3 watcher.
 
 ## Start the watcher
 
@@ -18,7 +18,7 @@ The command supports local Codex, Claude Code, and Antigravity sessions. It read
 
 The watcher checks for new top-level threads in this project every three seconds. It waits for all active runs and tasks in a tree. Press Ctrl+C to stop it.
 
-Use one exporter per provider session. If a native plugin also exports from T3, set `JUDGMENT_TRACING=0` in that provider process. Keep the variable unset in the terminal that runs the watcher. The watcher rejects sessions that it finds in the native plugin index.
+Use one exporter per provider session. If a native plugin also exports from T3, set `JUDGMENT_TRACING=0` in that provider process. Keep the variable unset in the terminal that runs the watcher. The watcher checks the local plugin queue and index. It cannot prevent a separate exporter from starting later.
 
 ## Select an existing thread
 
@@ -44,6 +44,8 @@ Suppose Codex delegates to Claude and Antigravity. Claude then sends Antigravity
 
 The adapter checks the sender, message, recipient, and run before it links a delivery. It uses a separate T3 span when it cannot match a native tool ID.
 
+The conversation selector shows histories from the selected trace. A tree link selects a span. Use the selector again to change the visible conversation. In **Conversation attributes**, `agent.t3.parent_conversation_id` identifies the parent history when the adapter can verify it.
+
 ## Check Trajectory Store
 
 Use the Judgment MCP tool `sql_query`. Replace `TRACE_ID` with the ID from the command.
@@ -54,26 +56,28 @@ SELECT
   attributes['agent.harness'] AS harness,
   attributes['judgment.agent_id'] AS agent,
   attributes['judgment.parent_agent_id'] AS parent,
+  attributes['agent.t3.parent_conversation_id'] AS parent_history,
   attributes['agent.t3.sender_agent_id'] AS sender,
   count(*) AS calls
 FROM conversations.observations
 WHERE trace_id = 'TRACE_ID'
-GROUP BY conversation_id, harness, agent, parent, sender
+GROUP BY conversation_id, harness, agent, parent, parent_history, sender
 ORDER BY conversation_id, sender
 ```
 
 Count distinct conversation IDs. The same conversation can have rows with different senders. The sender identifies the agent whose message started a turn. A message that arrives during a turn has a separate delivery span. Check the recipient's later model input for the message or the result of a thread read.
 
-Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` for each conversation ID. Compare the agents with the T3 task tree. A healthy history alone cannot identify a missing agent. Use `list_conversation_health_findings` to identify other affected conversations in the project.
+Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` for each conversation ID. Compare the agents and the call counts with the T3 task tree and native logs. A healthy history alone cannot identify a missing agent or a missing first call. For a single call, check its input and output directly. Use `list_conversation_health_findings` to identify other affected conversations in the project.
 
 ## Data and limits
 
-- T3 Code Beta 0.1.16 supplies the local SQLite projections. The adapter opens `$T3CODE_HOME/userdata/statev2.sqlite` in read-only mode. The default home is `~/.t3`.
-- The adapter reads Codex rollouts, Claude project logs, and T3 Antigravity ACP logs. A provider can omit context, output, or precise tool times.
+- We tested the local SQLite projections in T3 Code Beta 0.1.17. The adapter opens `$T3CODE_HOME/userdata/statev2.sqlite` in read-only mode. The default home is `~/.t3`.
+- The adapter reads Codex rollouts, Claude project logs, and T3 Antigravity ACP logs. A provider can omit context, output, or precise times. A call with no end time can show the minimum duration of 1 ms.
 - The command uses Python 3.9 or later and SQLite with JSON support. T3 can change its local schema.
 - The adapter uses the existing capture modes. Sanitized capture can include prompts, instructions, definitions, and tool results. Environment rules can only see variables available to the exporter. Use metadata mode to omit text.
 - Every provider session must permit capture. Each separate worktree needs its own matching `.judgment/tracing.json`. A missing transcript, uncertain link, or conflicting token total blocks the tree.
-- The adapter compares request totals when T3 reports complete usage for the main agent. A billed Codex attempt without a reply has the status `IncompleteResponse`. Its usage remains in the trace. The adapter adds no assistant message.
+- The adapter checks token totals when T3 reports complete usage for the main agent. Codex can include compaction in its totals. A compaction does not add a conversation message.
+- A billed Codex attempt without a reply keeps its usage and has error status with `error.type=IncompleteResponse`. The adapter adds no assistant message. Encrypted task text appears as `[encrypted]`.
 - The watcher retries deferred exports. After a restart, select an older thread explicitly to resume it. The default receipt directory is `~/.local/state/judgment/t3/`.
 - A receipt prevents a second upload of the same turn. A follow-up updates the T3 root and adds only new turns. The first sanitized user label stays with the session.
 - A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.

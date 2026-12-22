@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
+from dataclasses import dataclass
 from pathlib import Path
 
 from judgment_core import antigravity_transcript as ag
 from judgment_core.rows import records
-from t3.store import Link, Turn, Unavailable, milliseconds
+from t3.store import Link, NativeAgent, Turn, Unavailable, milliseconds
 
 
 def _children(output: str, cwd: Path) -> list[str]:
@@ -16,7 +18,10 @@ def _children(output: str, cwd: Path) -> list[str]:
     match = re.match(r"Created the following subagents?:\s*", output)
     value, _ = json.JSONDecoder().raw_decode(output, match.end() if match else 0)
     if isinstance(value, dict):
-        value = value.get("subagents", [value])
+        if isinstance(value.get("conversationIds"), list):
+            value = [{"conversationId": child, "workspaceUris": value.get("workspaceUris")} for child in value["conversationIds"]]
+        else:
+            value = next((value[key] for key in ("subagents", "Subagents", "results") if key in value), [value])
     if not isinstance(value, list) or not value or not all(isinstance(entry, dict) for entry in value):
         raise Unavailable("Antigravity has no verified launch record.")
     children = []
@@ -37,8 +42,6 @@ def _call_id(call: dict, output: str, step: int, links: list[Link]) -> str:
     name = call["name"].removeprefix("mcp_t3-code_")
     if name == "tool_call" and isinstance(call.get("args"), dict):
         name = call["args"].get("name")
-    if output.startswith("Duration: "):
-        output = output.partition("\n")[2]
     if name in ("delegate_task", "t3_thread_send") and output.startswith("{"):
         result = json.loads(output)
         for link in links:
@@ -53,11 +56,21 @@ def _call_id(call: dict, output: str, step: int, links: list[Link]) -> str:
     return f"step-{step}"
 
 
-def _calls(seed: dict, steps: dict, first_step: int, links: list[Link]):
+def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Turn | NativeAgent | None = None):
+    tools = {tool.call_id: tool for tool in turn.tools} if isinstance(turn, Turn) else {}
+    ready = seed["ts"]
     for i, row in steps.items():
         if (row.get("type"), row.get("source")) not in (("PLANNER_RESPONSE", "MODEL"), ("ERROR_MESSAGE", "SYSTEM")):
             continue
-        when = milliseconds(row["created_at"])
+        previous = steps.get(i - 1, {})
+        if (row["type"] == "ERROR_MESSAGE" and str(row.get("error", "")).startswith("model output error:")
+                and previous.get("type") == "PLANNER_RESPONSE" and not previous.get("content") and not previous.get("tool_calls")):
+            # The shared reader marks the preceding empty response as failed. This record describes that same call.
+            continue
+        # ACP timestamps mark step starts and can round down to the previous second.
+        when = max(ready, milliseconds(row["created_at"]))
+        following = steps.get(i + 1, {}).get("created_at")
+        end = milliseconds(following) if following else milliseconds(turn.end) if turn else when
         first = i
         while first > first_step and steps.get(first - 1, {}).get("type") == "SYSTEM_MESSAGE":
             first -= 1
@@ -67,18 +80,105 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link]):
             if result.get("type") != "GENERIC" or result.get("source") != "MODEL":
                 raise Unavailable("Antigravity has no matching result at the tool step.")
             output = ag._GENERIC_META.sub("", result.get("content") or "")
+            body = output.partition("\n")[2] if output.startswith("Duration: ") else output
             failed = result.get("status") in ("FAILED", "ERROR", "CANCELED")
-            call_id = _call_id(call, output, number, [] if failed else links)
+            call_id = _call_id(call, body, number, [] if failed else links)
+            timing = tools.get(call_id)
+            step_start = milliseconds(result["created_at"])
+            tool_start = milliseconds(timing.start) if timing and timing.start else step_start
+            ready = max(ready, milliseconds(timing.end) if timing and timing.end else step_start)
             tool = dict(seed, message_id=str(number), tool_call_id=call_id,
-                        tool_name=call["name"], tool_input=call.get("args", {}), ts=when)
+                        tool_name=call["name"], tool_input=call.get("args", {}), ts=tool_start)
             yield dict(tool, event="tool_start")
             if not failed and call["name"] == "invoke_subagent":
-                tool["bind_agent"] = _children(output, Path(seed["cwd"]))
-            yield dict(tool, event="tool", ts=milliseconds(result["created_at"]), tool_output=output, is_error=failed)
-        yield dict(seed, event="model", ts=when, message_id=str(first))
+                tool["bind_agent"] = _children(body, Path(seed["cwd"]))
+            yield dict(tool, event="tool", ts=step_start, tool_output=output, is_error=failed)
+        yield dict(seed, event="model", ts=max(when, end), message_id=str(first))
 
 
-def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link]) -> list[dict]:
+@dataclass
+class Child:
+    path: Path
+    parent: str
+    requests: deque[dict]
+    name: str | None = None
+
+
+def _launch(brain: Path, child: str, parent: str) -> Child:
+    log = brain / child / ".system_generated/logs/transcript_full.jsonl"
+    if log.resolve() != log or not log.is_file():
+        raise Unavailable("Antigravity has no verified child transcript.")
+    steps = {row["step_index"]: row for row in records(log)}
+    if next(iter(steps), None) != 0 or ag._step0_sender(steps) != parent or any(row.get("type") == "USER_INPUT" for row in steps.values()):
+        raise Unavailable("Antigravity could not verify the sender of a child task.")
+    # Each agent message starts a new request. Task notices and system events stay with it.
+    requests = deque()
+    for index, row in steps.items():
+        message = ag._trusted_message(row)
+        if message and message[1] != "system" and not ag._is_task_sender(message[1]):
+            requests.append({})
+        requests[-1][index] = row
+    return Child(log, parent, requests)
+
+
+def _child_calls(group, brain, seed, links, children, tasks):
+    active = set()
+    for event in group:
+        if event["event"] != "tool" or event.get("is_error"):
+            continue
+        sender = event.get("agent_id", seed["session_id"])
+        targets = ag.bound_agents(event)
+        for child in targets:
+            if child in children or child == seed["session_id"]:
+                raise Unavailable("Antigravity has a duplicate child launch.")
+            children[child] = _launch(brain, child, sender)
+        # A recipient in a tool argument alone can never authorize a transcript read.
+        args = event.get("tool_input")
+        if event["tool_name"] == "send_message" and isinstance(args, dict) and args.get("Recipient") in children:
+            targets = [args["Recipient"]]
+        for child in targets:
+            task = children[child]
+            if not task.requests:
+                raise Unavailable("Antigravity has no matching child delivery.")
+            steps = task.requests.popleft()
+            first = next(iter(steps))
+            message = ag._trusted_message(steps[first])
+            if message[1] != sender or (first and message[2].rstrip() != str(args.get("Message", "")).rstrip()):
+                raise Unavailable("Antigravity could not match a child delivery to the sender.")
+            timing = tasks.get(child)
+            start = milliseconds(timing.start) if timing else event["ts"]
+            agent = dict(seed, agent_id=child, parent_agent_id=task.parent, transcript_path=str(task.path), ts=start)
+            if child not in active:
+                group.append(dict(agent, event="subagent_start"))
+                active.add(child)
+            group.extend(_calls(agent, steps, first, links, timing))
+    return active
+
+
+def _inline_messages(steps, inline, events, policy):
+    # The native reader collects system messages after the last input. Keep the ones before it, too.
+    for event in events:
+        if not inline:
+            break
+        if event["event"] != "model" or event.get("agent_id"):
+            continue
+        received = []
+        while inline and inline[0]["step_index"] < int(event["message_id"]):
+            notice = inline.pop(0)
+            before = []
+            index = notice["step_index"] - 1
+            while steps.get(index, {}).get("type") == "SYSTEM_MESSAGE":
+                if ag._trusted_message(steps[index]):
+                    text = steps[index]["content"]
+                    before.append(ag._task_message(text, policy)[0] if policy else text)
+                index -= 1
+            received.extend(reversed(before))
+            received.append(notice["content"])
+        if received:
+            event["received"] = received + event.get("received", [])
+
+
+def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], children: dict[str, Child], task_tools: dict) -> list[dict]:
     rows = records(path)
     match = re.fullmatch(re.escape(turn.session) + r":turn:([1-9][0-9]*)", turn.native_turn)
     inputs = [i for i, row in enumerate(rows) if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT"]
@@ -94,36 +194,27 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link]) -> list
     if any(not marker or marker not in row["content"] for marker, row in zip(turn.inline_inputs, inline)):
         raise Unavailable("Antigravity could not verify an in-turn delivery.")
     prompt = rows[start]
+    if turn.opening_prompt and turn.opening_prompt not in prompt["content"]:
+        raise Unavailable("The Antigravity prompt does not match the T3 turn.")
     step = prompt["step_index"] + 1
     seed.update(harness="antigravity", turn_id=f"step-{step}", transcript_path=str(path))
     group = [dict(seed, event="turn_start", prompt=prompt["content"])]
-    group.extend(_calls(seed, {row["step_index"]: row for row in rows[start:end]}, step, links))
-    seen = {turn.session}
-    brain = path.parents[3]
-    for event in group:
-        for child in ag.bound_agents(event):
-            log = brain / child / ".system_generated/logs/transcript_full.jsonl"
-            if child in seen or log.resolve() != log or not log.is_file():
-                raise Unavailable("Antigravity has no unique child transcript.")
-            seen.add(child)
-            steps = {row["step_index"]: row for row in records(log)}
-            parent = event.get("agent_id", turn.session)
-            if ag._step0_sender(steps) != parent or any(row.get("type") == "USER_INPUT" for row in steps.values()):
-                raise Unavailable("Antigravity could not verify the sender of a child task.")
-            agent = dict(seed, agent_id=child, parent_agent_id=parent, transcript_path=str(log), ts=event["ts"])
-            group.append(dict(agent, event="subagent_start"))
-            group.extend(_calls(agent, steps, 0, links))
-    if len(seen) - 1 < len(turn.agents):
+    steps = {row["step_index"]: row for row in rows[start:end]}
+    group.extend(_calls(seed, steps, step, links, turn))
+    tasks = {agent.session: agent for agent in turn.agents if agent.session}
+    active = _child_calls(group, path.parents[3], seed, links, children, tasks)
+    if len(active) < len(turn.agents) or not tasks.keys() <= active:
         raise Unavailable("Antigravity has an unmatched native task.")
-    prepared, _ = ag.enrich_antigravity_events(group, rules=rules, prior=lambda agent, steps: {})
-    # Only requests after the delivery saw it. Native child histories remain independent.
+
+    def prior(agent, indexes):
+        return {index: task_tools[agent, index] for index in indexes if (agent, index) in task_tools}
+
+    prepared, policies = ag.enrich_antigravity_events(group, rules=rules, prior=prior)
     for event in prepared:
-        if not inline:
-            break
-        if event["event"] == "model" and not event.get("agent_id"):
-            received = []
-            while inline and inline[0]["step_index"] < int(event["message_id"]):
-                received.append(inline.pop(0)["content"])
-            if received:
-                event["received"] = received + event.get("received", [])
+        if event["event"] == "subagent_start":
+            child = children[event["agent_id"]]
+            child.name = event.get("agent_name") or child.name
+            if child.name:
+                event["agent_name"] = child.name
+    _inline_messages(steps, inline, prepared, policies.get(""))
     return prepared
