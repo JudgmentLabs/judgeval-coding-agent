@@ -182,6 +182,33 @@ class Antigravity(unittest.TestCase):
                          ["first task", "17", "add three"])
         self.assertNotIn("first task", attrs(roots(spans)[-1])["judgment.input"])
 
+    def test_a_peer_can_resume_an_old_child_before_the_send_hook_finishes(self):
+        receiver = "33dfae80-3cdf-4216-b803-f17528427292"
+        self.write(planner(1, "first"), planner(3, "second"))
+        self.write(message(0, "parent", "wait"), planner(1, "ready"),
+                   message(2, "sender", "17"), planner(3, "22"), agent=receiver)
+        self.write(message(0, "parent", "contact the receiver"), planner(1), agent="sender")
+        self.request(1)
+        self.request(0, agent=receiver)
+        self.hook("Stop", receiver)
+        self.hook("Stop")
+        [before] = roots(self.flush())
+        self.request(3, prompt="next")
+        self.hook("PreInvocation", "sender", initialNumSteps=0, invocationNum=0)
+        self.request(2, agent=receiver)
+        self.hook("PostToolUse", "sender", toolCall={"name": "send_message", "id": "send",
+                  "args": {"Recipient": receiver, "Message": "17"}}, result="Message sent.")
+        self.hook("PostInvocation", "sender", initialNumSteps=0, invocationNum=0)
+        self.hook("Stop", receiver)
+        self.hook("Stop", "sender")
+        self.hook("Stop")
+        spans = self.flush()
+        [reply] = [s for s in spans if attrs(s)["judgment.span_kind"] == "llm" and "22" in attrs(s)["judgment.output"]]
+        self.assertNotEqual(reply["traceId"], before["traceId"])
+        messages = json.loads(attrs(reply)["judgment.input"])
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user"])
+        self.assertIn("sender=sender", messages[-1]["parts"][0]["content"])
+
     def test_a_peer_delivery_does_not_become_the_answer_to_the_parent(self):
         self.write(planner(1, "waiting"))
         self.write(message(0, "parent", "send a message"), planner(1), agent="sender")

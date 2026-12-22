@@ -122,6 +122,9 @@ def _enrich_agent(events: list[dict], launch: dict) -> None:
                 if initial and initial.group(1) == (child.get("parent_agent_id") or child["session_id"]):
                     messages.pop(0)
                     child["prompt"] = child.get("prompt") or initial.group(2).rstrip()
+                elif not child.get("prompt"):
+                    # A peer resumed this agent. Keep the sender in the first input.
+                    child["prompt"] = messages.pop(0)
             first_request = False
             if messages:
                 event["received"] = messages

@@ -225,9 +225,13 @@ class Fold:
         turn = self.s["open"].get(session)
         if agent:
             key = _key(session, agent)
-            if event["event"] == "subagent_start" and turn:
-                # A revived child can start before the sender reports the delivery.
-                if key not in self.s["binds"] or wake_sender(event) == session:
+            if event["event"] == "subagent_start":
+                # The recipient can resume before the sender reports the delivery.
+                sender = wake_sender(event)
+                source_turn = turn if sender == session else self.s["binds"].get(_key(session, sender))
+                if source_turn:
+                    self.s["binds"][key] = source_turn
+                elif turn and key not in self.s["binds"]:
                     self.s["binds"][key] = turn
             turn = self.s["binds"].get(key)
         if not turn:

@@ -16,7 +16,15 @@ The subagent span and its model, tool, and thought spans share that conversation
 
 A tool span uses `gen_ai.tool.call.id` to identify the call that requested the work. Several commands in a single model call can share that ID. Use the conversation ID and the call ID together. A model span can also carry `gen_ai.response.id` when the provider reports it.
 
-Every span, subagent spans included, carries `judgment.customer_user_id`, the person who ran the session. It is `JUDGMENT_CUSTOMER_USER_ID` when set, from the environment or the credentials file, else `git config --global user.email`. With neither, spans have no `judgment.customer_user_id`. In Claude Code, Codex, Cursor, and Pi, the session's first traced event reads it and every turn of the session keeps it, so a change applies from the next session. Hermes reads it again every few seconds as it rereads the project settings, so a change applies to its next turn; it reads the git email once per Hermes process. It is kept under every `capture` mode. Redaction treats it as a label: no built-in rule matches an email address, so it is sent as it is unless a project's own `redactPatterns` match it. It is redacted before it is written to disk, under every `capture` mode. When redaction fails for an event, that event has no `judgment.customer_user_id`.
+The sender adds `judgment.customer_user_id` to each span when it can identify the person who ran the session. It checks these sources in order.
+
+1. The `JUDGMENT_CUSTOMER_USER_ID` environment variable.
+2. The same variable in the credentials file.
+3. The result of `git config --global user.email`.
+
+Antigravity, Claude Code, Codex, Cursor, and Pi keep the first recorded ID for the session. An ID change applies to the next session. Hermes reads the project settings again every few seconds. It uses the new ID for the next turn. It reads the Git email once per process.
+
+All capture modes keep this label. The hook applies label redaction before it writes the ID to disk. The built-in rules allow email addresses. A project can use `redactPatterns` to hide them. An event with a redaction error has no user ID.
 
 The root also carries `agent.workspace_name`, the name of the folder the agent runs in. It's the last part of the path only. It's left out when that folder is your home folder, and when `capture` is `metadata`.
 
@@ -64,7 +72,7 @@ The sender uses the tool result from the model input when available. Otherwise i
 
 The system prompt, the tool definitions, and the earlier messages are redacted like any other text under `sanitized`, and dropped under `metadata`.
 
-A transcript holds every earlier turn of the session, including turns that were never traced (tracing was off for them), were sent under `metadata`, went to another project, or have not been sent yet. Each request read from a transcript names the earlier turns its input holds, a compacted summary's included. It keeps that input only when every one of them was sent to the same project with its text. Otherwise its input is built as for an agent without a transcript: the messages kept for earlier turns, then its own turn's prompt, tool calls, and results. Each request is checked on its own, so a subagent, whose transcript holds only the tasks it was given, keeps its input. A request whose input hits a redaction limit is rebuilt the same way, and the turn's other requests keep theirs.
+A transcript holds every earlier turn of the session, including turns that were never traced (tracing was off for them), were sent under `metadata`, went to another project, or have not been sent yet. Each request read from a transcript names the earlier turns its input holds, a compacted summary's included. It keeps that input only when every one of them was sent to the same project with its text. Otherwise its input is built as for an agent without a transcript: the messages kept for earlier turns, then its own turn's prompt, tool calls, and results. The sender checks each request separately. The same policy applies when a child inherits its parent's history. A request whose input hits a redaction limit is rebuilt the same way, and the turn's other requests keep theirs.
 
 A request the server refuses as too large is split in two and each half sent again. A span the server refuses on its own is dropped alone, and the rest of the turn is still sent.
 
