@@ -27,6 +27,8 @@ These plugins send coding agent sessions to [Judgment](https://judgmentlabs.ai/)
 
 Tracing stays off until a project opts in. A hook writes each event to a local queue and returns, so the agent never waits on the network. A background process sends the turn after it ends. If a send fails, the agent keeps running and the send is retried later.
 
+[Trace a T3 Code session](t3/README.md) to group Codex, Claude Code, and Antigravity in one session. Each agent keeps its own conversation.
+
 ## Install
 
 The plugins run on macOS and Linux. The hooks need `jq` and `python3` (3.9 or later) on `PATH`. Without either one, the hooks still return and nothing is traced. Pi without `jq` records each event's ids and timing, and none of its text. The Hermes plugin runs in Hermes's own Python and doesn't need `jq`.
@@ -154,6 +156,7 @@ export PATH="$HOME/judgment-tracing/bin:$PATH"
 | `judgment-trace enable` | Writes the file above, and adds `.judgment/` to `.git/info/exclude`. |
 | `judgment-trace disable` | Removes the file. |
 | `judgment-trace status` | Prints the mode Judgment uses from this directory. |
+| `judgment-trace t3 --follow` | Watches new T3 Code threads in this project. See the [T3 setup](t3/README.md). |
 | `judgment-trace doctor` | Reports a missing tool, a missing credential, and whether tracing is on here. |
 
 ## Credentials

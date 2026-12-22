@@ -1,0 +1,162 @@
+"""Trace a local T3 Code thread and its children in one Judgment session."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from judgment_core import config, flush, optin, spans
+from t3 import export, store
+
+_LOCAL_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, KeyError)
+
+
+def _send(folder: Path, payload: dict, creds: dict) -> None:
+    headers = {
+        "Authorization": "Bearer " + creds["JUDGMENT_API_KEY"],
+        "X-Project-Id": creds["JUDGMENT_PROJECT_ID"],
+        "Content-Type": "application/json", "Content-Encoding": "gzip",
+    }
+    if creds.get("JUDGMENT_ORG_ID"):
+        headers["X-Organization-Id"] = creds["JUDGMENT_ORG_ID"]
+    url = config.traces_url(creds["JUDGMENT_API_URL"])
+    # A receipt requires every batch. Never mark a trace complete after a rejected span.
+    for batch in flush._batches(export.trace_spans(payload)):
+        status = flush._post_retrying(folder, url, flush._body(payload, batch), headers)
+        if status != 200:
+            raise store.Unavailable(f"Judgment did not accept the trace (HTTP {status}).")
+
+
+def _settings(cwd: Path, preview: bool) -> tuple[dict, dict]:
+    found = optin.find_optin(cwd)
+    options = optin.load_project(found[1]) if found else None
+    if not options or not options["enabled"] or optin.tracing_forced_off():
+        raise store.Unavailable("Enable tracing for this workspace before you trace T3.")
+    creds = config.load_credentials()
+    if not preview and not (creds.get("JUDGMENT_PROJECT_ID") and creds.get("JUDGMENT_API_KEY")):
+        raise store.Unavailable("Set the Judgment project ID and API key.")
+    return options, creds
+
+
+@contextlib.contextmanager
+def _lock(folder: Path):
+    flush._private_state(folder)
+    with (folder / "export.lock").open("a") as handle:
+        if not flush._try_lock(handle.fileno()):
+            raise store.Pending("Another T3 export is active.")
+        yield
+
+
+def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -> int:
+    options, creds = _settings(cwd, preview)
+    environment = (home / "userdata/environment-id").read_text().strip()
+    if not environment:
+        raise store.Unavailable("The T3 environment has no ID.")
+    if root.startswith("t3-thread://"):
+        prefix = f"t3-thread://v2/{environment}/"
+        if not root.startswith(prefix):
+            raise store.Unavailable("Select a thread from this local T3 environment.")
+        root = root[len(prefix):]
+    db.execute("BEGIN")
+    try:
+        turns, links = store.tree(db, project, root)
+    finally:
+        db.rollback()
+
+    session = spans._ident(32, "t3", environment, project, root)
+    policy = spans._ident(32, session, json.dumps(options, sort_keys=True), creds["JUDGMENT_API_URL"],
+                          creds.get("JUDGMENT_ORG_ID", ""), creds.get("JUDGMENT_PROJECT_ID", ""))
+    folder = optin.state_dir() / "t3"
+    with contextlib.nullcontext() if preview else _lock(folder):
+        # Key receipts by native identity so an overlapping subtree cannot claim the same turn.
+        pending = {}
+        for turn in turns:
+            receipt = folder / spans._ident(32, turn.driver, turn.session, turn.native_turn)
+            if not preview and receipt.exists():
+                if receipt.read_text() != policy:
+                    raise store.Unavailable("A turn belongs to another T3 session, destination, or capture policy.")
+            else:
+                pending[turn] = receipt
+        if not pending:
+            return 0
+        index = optin.state_dir() / "index.json"
+        if not preview and index.exists():
+            sessions = {turn.session for turn in turns}
+            if any(key.split("\t")[1] in sessions for key in json.loads(index.read_text()) if key.count("\t") == 2):
+                raise store.Unavailable("A native plugin already owns a session in this tree.")
+        label = folder / "users" / session
+        user = label.read_text() if label.exists() else export.customer_user(creds)
+        traces = export.build(home, cwd, session, turns, links, options, creds, user)
+        for turn, receipt in pending.items():
+            payload = traces[turn]
+            group = export.trace_spans(payload)
+            count = sum(export.field(span, "judgment.span_kind") == "llm" for span in group)
+            if not preview:
+                if _settings(cwd, False) != (options, creds):
+                    raise store.Unavailable("The Judgment settings changed during this export.")
+                export.check_sessions(cwd, turns, options)
+                if not label.exists():
+                    flush._private_write(label, export.field(group[-1], "judgment.customer_user_id"))
+                _send(folder, payload, creds)
+                flush._private_write(receipt, policy)
+            verb = "Preview" if preview else "Sent"
+            print(f"{verb} {turn.driver} · {count} model calls · trace {group[-1]['traceId']} · session {session}", flush=True)
+        return len(pending)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="judgment-trace t3", description=__doc__)
+    parser.add_argument("--thread", help="Select a local thread by ID or link. Include its delegated children.")
+    parser.add_argument("--follow", action="store_true", help="Watch this thread or start with new workspace threads.")
+    parser.add_argument("--dry-run", action="store_true", help="Check a thread locally without uploads.")
+    args = parser.parse_args()
+    if not args.thread and not args.follow:
+        parser.error("Select --thread ID or --follow.")
+    if args.dry_run and args.follow:
+        parser.error("Use --dry-run with --thread only.")
+    since = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
+    cwd = Path.cwd().resolve()
+    settings = _settings(cwd, args.dry_run)
+    with contextlib.closing(store.connect(home)) as db:
+        project = store.project_id(db, cwd)
+        if not args.follow:
+            if not collect(db, home, cwd, project, args.thread, args.dry_run):
+                print("No new turns.")
+            return 0
+        print("Watching T3 Code. Press Ctrl+C to stop.", flush=True)
+        warnings = {}
+        while True:
+            if _settings(cwd, False) != settings:
+                raise store.Unavailable("The Judgment settings changed. Restart the T3 command.")
+            threads = [args.thread] if args.thread else store.roots(db, project, since)
+            for thread in threads:
+                try:
+                    collect(db, home, cwd, project, thread, False)
+                    warnings.pop(thread, None)
+                except store.Pending:
+                    continue
+                except (store.Unavailable, *_LOCAL_ERRORS) as error:
+                    reason = str(error) if isinstance(error, store.Unavailable) else type(error).__name__
+                    if warnings.get(thread) != reason:
+                        print(f"T3 export deferred. {reason}", file=sys.stderr, flush=True)
+                        warnings[thread] = reason
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(0)
+    except store.Unavailable as error:
+        sys.exit(str(error))
+    except _LOCAL_ERRORS as error:
+        sys.exit(f"Cannot read local T3 data or send the trace ({type(error).__name__}).")
