@@ -147,11 +147,24 @@ def _queued_task(row: dict) -> str:
     return match[1] if match else ""
 
 
-def _bind_queued_notices(rows: list[dict], stop_time: Callable[[str], int | None]) -> None:
-    """Bind a notice to a tool result or the next prompt in the same request. Keep the launch in replay checks."""
+def _bind_queued_notices(
+    rows: list[dict], stop_time: Callable[[str], int | None],
+) -> dict[tuple[str, str], tuple[str, str]]:
+    """Bind each verified notice to its request. A peer can receive the original notice ID as its prompt ID."""
     if not any(row.get("queueTranscriptOnly") is True for row in rows):
-        return
+        return {}
     pending = []
+    peer_turns = {}
+
+    def bind(owner: str) -> None:
+        for task, notice in pending:
+            session = str(notice.get("sessionId") or "")
+            queued = str(notice.get("promptId") or "")
+            if session and queued:
+                peer_turns[session, queued] = task, owner
+            notice["promptId"] = owner
+        pending.clear()
+
     prompts = set()
     launches = set()
     agents = set()
@@ -163,8 +176,7 @@ def _bind_queued_notices(rows: list[dict], stop_time: Callable[[str], int | None
             stop = stop_time(result_owner)
             stamp = _timestamp_ms(row)
             if stop is not None and stamp is not None and stamp <= stop:
-                for notice in pending:
-                    notice["promptId"] = result_owner
+                bind(result_owner)
         if role == "assistant" or row.get("type") in ("system", "api-request"):
             pending.clear()
             result_owner = ""
@@ -180,18 +192,32 @@ def _bind_queued_notices(rows: list[dict], stop_time: Callable[[str], int | None
                 isinstance(part, dict) and str(part.get("tool_use_id")) in launches for part in _message(row).get("content") or []
             ):
                 agents.add(str(tool["agentId"]))
-        if _queued_task(row) in agents:
-            pending.append(row)
+        task = _queued_task(row)
+        if task in agents:
+            pending.append((task, row))
         elif prompt_id and (result or row.get("turnPromptId") == prompt_id):
-            for notice in pending:
-                notice["promptId"] = prompt_id
-            pending.clear()
+            bind(prompt_id)
             result_owner = prompt_id if result else ""
         elif not row.get("isMeta"):
             pending.clear()
             result_owner = ""
         if prompt_id and _is_prompt(row) and not row.get("queueTranscriptOnly"):
             prompts.add(prompt_id)
+    return peer_turns
+
+
+def _bind_peer_prompts(rows: list[dict], session: str, agent: str, peer_turns: dict) -> None:
+    """Claude can stamp a delivery with the queued notice ID of either peer."""
+    for row in rows:
+        if row.get("sessionId") != session or row.get("agentId") != agent or row.get("isSidechain") is not True:
+            continue
+        origin = row.get("origin")
+        if not (row.get("isMeta") is True and isinstance(origin, dict) and origin.get("kind") == "peer" and _is_prompt(row)):
+            continue
+        queued = str(row.get("promptId") or "")
+        task, owner = peer_turns.get((session, queued), ("", ""))
+        if task and task in (agent, origin.get("senderTaskId")):
+            row["promptId"] = owner
 
 
 def _ends_turn(row: dict, prompt_id: str) -> bool:
@@ -814,11 +840,12 @@ def enrich_claude_events(
     # model span already stored still starts at the earlier transcript time.
     rows: list[dict] = []
     assistants: list[dict] = []
+    peer_turns = {}
     if path is not None and path.is_file():
         since = min((_as_int(event.get("ts")) or 0 for event in source), default=0) or None
         for attempt in range(max(attempts, 1)):
             rows = [row for row in _records(path, since, _is_compaction, _pins) if not _agent_of(row)]
-            _bind_queued_notices(rows, stop_time)
+            peer_turns = _bind_queued_notices(rows, stop_time)
             assistants = _assistant_after(rows, prompt, anchor_ms=_as_int(anchor), end_ms=_as_int(end_ms), turn_id=turn_id)
             if assistants and (not final or final in assistants[-1]["text"]):
                 break
@@ -875,6 +902,8 @@ def enrich_claude_events(
             sub_rows = _records(sub_path) if sub_path is not None else []
         sub_rows = [row for row in sub_rows if row.get("type") == "fork-context-ref" or _agent_of(row) in ("", "sidechain", agent_id)]
         _bind_queued_notices(sub_rows, stop_time)
+        if peer_turns:
+            _bind_peer_prompts(sub_rows, session_id, agent_id, peer_turns)
         fork = _fork_context(rows, sub_rows, session_id, turn_id, agent_id, assistants)
         # The copied launch belongs to the parent. The fork starts work after the first user row.
         start = next((i for i, row in enumerate(sub_rows) if _role(row) == "user"), len(sub_rows)) if fork else 0

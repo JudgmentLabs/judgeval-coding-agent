@@ -820,6 +820,44 @@ class ClaudeTest(Shared):
             partial = {key: sent}
             self.assertNotIn("input_messages", flush._replayable(partial, "claude-code\ts\tp3", "project", [model])[0])
 
+    def _queued_peer_models(self, recipient: str, sender: str, **fields) -> list[dict]:
+        folder = self.tmpdir()
+        main = _jsonl(folder / "main.jsonl", [
+            *self._launch(), _assistant("a1", "r1", {"type": "text", "text": "waiting"}, "end_turn", 2),
+            {**self._notice(), "sessionId": "s"},
+            {**_prompt("c", "p2", "next", 4), "turnPromptId": "p2", "turnOrigin": "task_notification"},
+        ])
+        peer = {**_prompt("mail", "queue-id", "number 26", 3), "isMeta": True,
+                "origin": {"kind": "peer", "senderTaskId": sender}, **fields}
+        call = {"type": "tool_use", "id": "send", "name": "SendMessage", "input": {"to": sender, "message": "35"}}
+        rows = [_prompt("u", "p1", "wait for a number", 1),
+                _assistant("a", "old", {"type": "text", "text": "waiting"}, "end_turn", 2),
+                peer, _assistant("b", "send", call, "tool_use", 5), _result("v", "p2", "send", "delivered", 6),
+                _assistant("d", "reply", {"type": "text", "text": "35"}, "end_turn", 7)]
+        side = {"agentId": recipient, "sessionId": "s", "isSidechain": True}
+        sub = _jsonl(folder / "child.jsonl", [{**side, **row} for row in rows])
+        start = {"harness": "claude-code", "session_id": "s", "turn_id": "p2", "event": "turn_start",
+                 "transcript_path": str(main), "prompt": "next"}
+        stop = {**start, "event": "subagent_end", "agent_id": recipient, "agent_type": "worker",
+                "agent_transcript_path": str(sub), "output": "35"}
+        events = enrich_claude_events([start, stop], attempts=1)
+        return [e for e in events if e["event"] == "model" and e.get("agent_id") == recipient]
+
+    def test_either_peer_can_have_the_queued_notice_id_as_its_prompt_id(self) -> None:
+        for recipient, sender in (("sender", "receiver"), ("receiver", "sender")):
+            with self.subTest(recipient=recipient):
+                models = self._queued_peer_models(recipient, sender)
+                self.assertEqual([e["response_id"] for e in models], ["msg_send", "msg_reply"])
+                self.assertEqual([e["replay_turns"] for e in models], [["p1"], ["p1"]])
+                self.assertIn("number 26", json.dumps(models[0]["input_messages"]))
+                self.assertIn("delivered", json.dumps(models[1]["input_messages"]))
+
+    def test_a_queued_notice_cannot_bind_an_unrelated_message(self) -> None:
+        self.assertEqual(self._queued_peer_models("receiver", "other"), [])
+        for change in ({"sessionId": "other"}, {"origin": {"kind": "user"}}, {"promptId": "unknown"}, {"isMeta": False}):
+            with self.subTest(change=change):
+                self.assertEqual(self._queued_peer_models("sender", "receiver", **change), [])
+
     def test_queue_flag_alone_cannot_authorize_a_prompt(self) -> None:
         for change in ({"promptSource": "sdk"}, {"origin": None}, {"rowSource": "local"}, {"queueTranscriptOnly": False},
                        {"turnPromptId": "queue-id"}, {"turnOrigin": "task_notification"}, self._notice("other")):
