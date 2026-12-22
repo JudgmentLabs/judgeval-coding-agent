@@ -355,7 +355,7 @@ def _read_settled(resolve, final: str, attempts: int, pause: float) -> list[dict
         path = resolve()
         rows = _records(path) if path is not None else []
         sig = _file_sig(path)
-        groups = _assistant_after(rows, "", include_agents=True) if rows else []
+        groups = _assistant_after(rows, "") if rows else []
         quiet = sig is not None and sig == previous
         if groups and _contains_assistant(rows, final) and quiet:
             return rows
@@ -675,7 +675,8 @@ def _add_context(rows: list[dict], groups: list[dict], turn_id: str, *, main: bo
         if not own:
             continue
         blocks = [block for row in own for block in (_message(row).get("content") or []) if isinstance(block, dict)]
-        reply = sent_replies.get(_call_ids(blocks)) if _call_ids(blocks) else None
+        call_ids = _call_ids(blocks)
+        reply = sent_replies.get(call_ids) if call_ids else None
         group["output_message"] = _assistant_of(reply["content"] if reply else blocks)
         stop = next((_message(row).get("stop_reason") for row in reversed(own) if _message(row).get("stop_reason")), None)
         if stop:
@@ -698,7 +699,9 @@ def _add_context(rows: list[dict], groups: list[dict], turn_id: str, *, main: bo
         group["replay_turns"] = earlier
 
 
-def _fork_context(rows: list[dict], child: list[dict], session: str, turn: str, agent: str) -> dict | None:
+def _fork_context(
+    rows: list[dict], child: list[dict], session: str, turn: str, agent: str, parent_requests: list[dict],
+) -> dict | None:
     """A fork references its parent's input and copies the launch into its own transcript."""
     if not child or child[0].get("type") != "fork-context-ref":
         return None
@@ -713,7 +716,10 @@ def _fork_context(rows: list[dict], child: list[dict], session: str, turn: str, 
                 and row.get("parentUuid") == ref["parentLastUuid"] and _message_id(row) == _message_id(copied)]
     if len(launches) != 1:
         return unknown
-    # Read only the already selected session. Never resolve a transcript path from the fork reference.
+    # Reuse the exact request when this turn includes the launch. A resumed fork can refer to an earlier turn.
+    for request in parent_requests:
+        if request["rows"][0] is launches[0]:
+            return request
     launch = {"rows": launches}
     _add_context(rows, [launch], turn, main=True)
     return launch
@@ -807,6 +813,7 @@ def enrich_claude_events(
     # payload too. Otherwise the resent root starts at the hook time and the
     # model span already stored still starts at the earlier transcript time.
     rows: list[dict] = []
+    assistants: list[dict] = []
     if path is not None and path.is_file():
         since = min((_as_int(event.get("ts")) or 0 for event in source), default=0) or None
         for attempt in range(max(attempts, 1)):
@@ -822,11 +829,8 @@ def enrich_claude_events(
         results[""] = _tool_results(rows, assistants, turn_id)
         _attach_results(assistants, {**_agent_answers(assistants, source), **results[""]})
         _add_context(rows, assistants, turn_id, main=True)
-        first_main = True
-        for assistant in assistants:
-            text = prompt if first_main else ""
-            first_main = False
-            added.append(_model_event(seed, assistant, prompt=text))
+        for index, assistant in enumerate(assistants):
+            added.append(_model_event(seed, assistant, prompt=prompt if index == 0 else ""))
         if added and not added[-1].get("output") and not added[-1].get("tool_calls") and final:
             added[-1]["output"] = final
 
@@ -859,7 +863,7 @@ def enrich_claude_events(
             ),
             "",
         )
-        if final_output and (directory_ready or explicit):
+        if final_output and directory_ready:
             sub_rows = _read_settled(
                 lambda: _subagent_transcript(path, agent_id, explicit),
                 final_output,
@@ -871,10 +875,10 @@ def enrich_claude_events(
             sub_rows = _records(sub_path) if sub_path is not None else []
         sub_rows = [row for row in sub_rows if row.get("type") == "fork-context-ref" or _agent_of(row) in ("", "sidechain", agent_id)]
         _bind_queued_notices(sub_rows, stop_time)
-        fork = _fork_context(rows, sub_rows, session_id, turn_id, agent_id)
+        fork = _fork_context(rows, sub_rows, session_id, turn_id, agent_id, assistants)
         # The copied launch belongs to the parent. The fork starts work after the first user row.
         start = next((i for i, row in enumerate(sub_rows) if _role(row) == "user"), len(sub_rows)) if fork else 0
-        groups = _assistant_after(sub_rows[start:], "", turn_id=turn_id, include_agents=True) if sub_rows else []
+        groups = _assistant_after(sub_rows[start:], "", turn_id=turn_id) if sub_rows else []
         if not groups:
             continue
         events = [
@@ -992,7 +996,6 @@ def _assistant_after(
     anchor_ms: int | None = None,
     end_ms: int | None = None,
     turn_id: str = "",
-    include_agents: bool = False,
 ) -> list[dict]:
     start = 0
     boundary = None
@@ -1013,7 +1016,7 @@ def _assistant_after(
     index_by_id: dict[str, int] = {}
     for row in rows[start:]:
         if _ends_turn(row, prompt_id):
-            if groups or (prompt_id and row.get("promptId") and row["promptId"] != prompt_id):
+            if groups or (prompt_id and row.get("promptId")):
                 break
             stamp = _timestamp_ms(row)
             if stamp is not None:
@@ -1034,8 +1037,6 @@ def _assistant_after(
         if not usage and not model and not text and not calls:
             continue
         agent = _agent_of(row)
-        if agent and not include_agents:
-            continue
         stamp = _timestamp_ms(row)
         keys = _group_keys(row)
         found = next((index_by_id[key] for key in keys if key in index_by_id), None)
