@@ -279,10 +279,9 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], childre
 
     prepared, policies = ag.enrich_antigravity_events(group, rules=rules, prior=prior)
     for event in prepared:
-        if event.get("received") and not event.get("agent_id"):
-            first = rows[int(event["message_id"])]
-            if _at_close(milliseconds(first["created_at"]), milliseconds(turn.end)):
-                event["post_turn_wake"] = True
+        # The first notice or internal metadata can precede the close. The request time determines its usage.
+        if event.get("received") and not event.get("agent_id") and _at_close(event["start_ts"], milliseconds(turn.end)):
+            event["post_turn_wake"] = True
         if event["event"] == "subagent_start":
             child = children[event["agent_id"]]
             child.name = event.get("agent_name") or child.name

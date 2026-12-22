@@ -551,15 +551,16 @@ class T3Test(unittest.TestCase):
         self.db.execute(f"UPDATE {PREFIX}provider_turns SET completed_at=?, "
                         "payload_json=json_set(payload_json, '$.turnTokenUsage', json(?)) WHERE thread_id='planner'",
                         (iso(START + 6400), json.dumps(usage)))
-        rows = [request("Count"), dict(response("17"), input_tokens=20, output_tokens=2)]
+        rows = [request("Count"), dict(response("17"), input_tokens=20, output_tokens=2),
+                {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "Internal metadata"}]
         log = self.antigravity_log("planner", rows)
         self.trace(thread="planner")
         first = self.sink.spans()
         saved = [json.loads(line) for line in log.read_text().splitlines()]
-        saved.append(dict(notice("system", "Add four"), step_index=2, created_at=notice_at))
+        saved.append(dict(notice("system", "Add four"), step_index=3, created_at=notice_at))
         write_log(log, saved)
         self.assertIn("No new turns", self.trace(thread="planner"))
-        saved.append(dict(response("21"), step_index=3, created_at=reply_at, input_tokens=32, output_tokens=2))
+        saved.append(dict(response("21"), step_index=4, created_at=reply_at, input_tokens=32, output_tokens=2))
         write_log(log, saved)
         self.assertIn("model calls 1", self.trace(thread="planner"))
         self.assertIn("No new turns", self.trace(thread="planner"))
@@ -570,6 +571,7 @@ class T3Test(unittest.TestCase):
         earlier, = [s for s in first if s["name"] == "gemini-4-carbon-high"]
         self.assertLessEqual(int(earlier["endTimeUnixNano"]), int(call["startTimeUnixNano"]))
         self.assertIn("Add four", attrs(call)["judgment.input"])
+        self.assertNotIn("Internal metadata", attrs(call)["judgment.input"])
         self.assertIn("21", attrs(call)["judgment.output"])
         self.assertNotIn("Add four", self.box.state_text())
 
@@ -578,6 +580,25 @@ class T3Test(unittest.TestCase):
 
     def test_antigravity_notice_in_the_closing_second_can_resume_after_a_receipt(self):
         self.check_late_antigravity_reply("2026-01-01T00:00:06Z", "2026-01-01T00:00:06Z")
+
+    def test_antigravity_reply_to_an_active_notice_can_start_after_the_turn_ends(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        usage = {"usageStatus": "complete", "usageScope": "main_agent", "inputTokens": 20, "outputTokens": 2}
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET payload_json=json_set(payload_json, '$.turnTokenUsage', json(?)) "
+                        "WHERE thread_id='planner'", (json.dumps(usage),))
+        log = self.antigravity_log("planner", [
+            request("Count"), dict(response("17"), input_tokens=20, output_tokens=2), notice("system", "Add four"),
+        ])
+        self.assertIn("no reply", self.trace(thread="planner", success=False))
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        rows.append(dict(response("21"), step_index=3, created_at=iso(START + 2000), input_tokens=32, output_tokens=2))
+        write_log(log, rows)
+        self.assertIn("token totals", self.trace(thread="planner", success=False))
+        self.assertFalse(self.sink.requests)
+        rows[-1]["created_at"] = iso(START + 8000)
+        write_log(log, rows)
+        self.assertIn("model calls 2", self.trace(thread="planner"))
 
     def test_antigravity_cannot_replace_a_call_after_a_receipt(self):
         self.thread("planner", "antigravity")
@@ -805,6 +826,18 @@ class T3Test(unittest.TestCase):
         rows[7].update(uuid="wake-end", parentUuid=rows[4]["uuid"])
         rows[8].update(cwd=str(self.box.project), parentUuid="wake-end")
         rows[-1].update(uuid="next", parentUuid=rows[8]["uuid"])
+        write_log(self.claude, rows)
+        self.assertIn("unmatched prompt", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_claude_cannot_skip_a_prompt_before_the_first_recorded_turn(self):
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET started_at=?, completed_at=? WHERE provider_turn_id='review1'",
+                        (iso(START + 4000), iso(START + 9000)))
+        claude_transcript(self.claude, "review", "more", "Double it", START + 4100, "mul", "times", "ok", "34")
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        rows[3]["uuid"] = "first"
+        rows[4].update(cwd=str(self.box.project), parentUuid="first")
+        rows[-1].update(uuid="final", parentUuid=rows[4]["uuid"])
         write_log(self.claude, rows)
         self.assertIn("unmatched prompt", self.trace(success=False))
         self.assertFalse(self.sink.requests)

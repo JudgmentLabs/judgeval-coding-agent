@@ -256,9 +256,7 @@ def _claude_prompts(path: Path, turn: Turn, stops: dict) -> list[dict]:
             if row["promptId"] in stops:
                 break
             if prompts and (claude._timestamp_ms(row) or 0) < milliseconds(turn.start):
-                if stops:
-                    raise Unavailable("Claude has an unmatched prompt between T3 turns.")
-                break
+                raise Unavailable("Claude has an unmatched prompt before this T3 turn.")
             prompts[row["promptId"]] = row
         current = row.get("parentUuid")
         if not current and claude._is_compaction(row):
