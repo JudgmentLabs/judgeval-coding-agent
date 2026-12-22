@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from judgment_core import antigravity_transcript as ag
@@ -73,8 +73,18 @@ def _at_close(stamp: int, closed: int) -> bool:
     return stamp >= closed or stamp == closed // 1000 * 1000
 
 
-def _calls(seed: dict, steps: dict, first_step: int, links: list[Link],
-           turn: Turn | NativeAgent | None = None, child: Child | None = None):
+def _take_send(sent, key, notice) -> int | None:
+    matches = sent.get(key)
+    if not matches:
+        return None
+    request_ms, invocation = matches.popleft()
+    # The recipient can see the message before ACP records the result of the send.
+    invocation["ts"] = min(invocation["ts"], max(request_ms, milliseconds(notice["created_at"])))
+    return invocation["ts"]
+
+
+def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent | None,
+           *, child: Child | None = None, replies: dict | None = None):
     tools = {tool.call_id: tool for tool in turn.tools} if isinstance(turn, Turn) else {}
     results = {i for i, row in steps.items() if row.get("type") == "GENERIC" and row.get("source") == "MODEL"}
     ready = max(seed["ts"], child.next_request_ms) if child else seed["ts"]
@@ -88,18 +98,30 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link],
             # The shared reader marks the preceding empty response as failed. This record describes that same call.
             continue
         first = i
-        while first > first_step and steps.get(first - 1, {}).get("type") == "SYSTEM_MESSAGE":
+        while steps.get(first - 1, {}).get("type") == "SYSTEM_MESSAGE":
             first -= 1
-        # Compare the raw ACP time before we separate calls that share a whole-second timestamp.
+        # A child's step zero opens the task. Only a later notice can wake it after an export.
         stamp = milliseconds(row["created_at"])
-        wake = (isinstance(turn, Turn) and _at_close(stamp, closed)
-                and any(ag._trusted_message(steps[n]) for n in range(first, i)))
+        wake = False
+        for n in range(first, i):
+            notice = steps[n]
+            message = ag._trusted_message(notice)
+            if not message:
+                continue
+            ready = max(ready, milliseconds(notice["created_at"]))
+            wake = first > 0 and closed is not None and _at_close(stamp, closed)
+            if replies is not None:
+                sent_ms = _take_send(replies, (seed["session_id"], message[1], message[2].rstrip()), notice)
+                if sent_ms is not None:
+                    ready = max(ready, sent_ms)
         when = max(ready, stamp, closed if wake else 0)
         following = steps.get(i + 1, {})
+        if not following and child and child.requests:
+            following = child.requests[0].notice
         end = milliseconds(following["created_at"]) if following else closed or when
         # A notice can arrive long after the last request. An idle child can have no T3 end time.
         if closed is not None and when <= closed:
-            end = closed if ag._trusted_message(following) and _at_close(end, closed) else min(end, closed)
+            end = closed if following.get("type") == "SYSTEM_MESSAGE" and _at_close(end, closed) else min(end, closed)
         elif following.get("type") == "SYSTEM_MESSAGE":
             end = when
         yield dict(seed, event="model_start", ts=when, message_id=str(first))
@@ -139,10 +161,18 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link],
 
 
 @dataclass
+class Delivery:
+    sender: str
+    text: str | None
+    notice: dict
+    steps: dict = field(default_factory=dict)
+
+
+@dataclass
 class Child:
     path: Path
     parent: str
-    requests: deque[tuple[str, str | None, dict]]
+    requests: deque[Delivery]
     name: str | None = None
     unanswered: tuple[dict, ...] = ()
     next_request_ms: int = 0
@@ -163,9 +193,9 @@ def _launch(brain: Path, child: str, parent: str) -> Child:
             notices[index] = row
             message = ag._trusted_message(row)
             if message and message[1] != "system" and not ag._is_task_sender(message[1]):
-                requests.append((message[1], message[2].rstrip() if index else None, {}))
+                requests.append(Delivery(message[1], message[2].rstrip() if index else None, row))
             continue
-        request = requests[-1][2]
+        request = requests[-1].steps
         request.update(notices)
         notices.clear()
         request[index] = row
@@ -173,23 +203,43 @@ def _launch(brain: Path, child: str, parent: str) -> Child:
     return Child(log, parent, requests, unanswered=tuple(notices.values()))
 
 
-def _child_calls(group, brain, seed, links, children, tasks):
+def _completed_tools(calls, group):
+    # Process each request and its child events before the parent reads its next message.
+    cursor = 0
+    for event in calls:
+        group.append(event)
+        if event["event"] != "model":
+            continue
+        while cursor < len(group):
+            item = group[cursor]
+            cursor += 1
+            if item["event"] == "model_start":
+                request_ms = item["ts"]
+            elif item["event"] == "tool_start":
+                invocation = item
+            elif item["event"] == "tool" and not item.get("is_error"):
+                yield request_ms, invocation, item
+
+
+def _tree_calls(seed, steps, links, turn, children):
+    group = []
+    brain = Path(seed["transcript_path"]).parents[3]
+    tasks = {agent.session: agent for agent in turn.agents if agent.session}
     active = set()
     sent = defaultdict(deque)
-    for event in group:
-        if event["event"] != "tool" or event.get("is_error"):
-            continue
+    calls = _calls(seed, steps, links, turn, replies=sent)
+    for request_ms, invocation, event in _completed_tools(calls, group):
         sender = event.get("agent_id", seed["session_id"])
         targets = ag.bound_agents(event)
         for child in targets:
             if child in children or child == seed["session_id"]:
                 raise Unavailable("Antigravity has a duplicate child launch.")
             children[child] = _launch(brain, child, sender)
-            sent[child, sender, None].append(event)
+            sent[child, sender, None].append((request_ms, invocation))
         # A recipient in a tool argument alone can never authorize a transcript read.
         args = event.get("tool_input")
         if event["tool_name"] == "send_message" and isinstance(args, dict) and isinstance(args.get("Recipient"), str):
-            sent[args["Recipient"], sender, str(args.get("Message", "")).rstrip()].append(event)
+            sent[args["Recipient"], sender, str(args.get("Message", "")).rstrip()].append((request_ms, invocation))
             targets = [args["Recipient"]]
         for child in targets:
             if child not in children:
@@ -197,25 +247,25 @@ def _child_calls(group, brain, seed, links, children, tasks):
             task = children[child]
             # A sibling can send before the parent. The recipient transcript determines the order.
             while task.requests:
-                author, text, steps = task.requests[0]
-                matches = sent.get((child, author, text))
-                if not matches:
+                request = task.requests[0]
+                sent_ms = _take_send(sent, (child, request.sender, request.text), request.notice)
+                if sent_ms is None:
                     break
                 task.requests.popleft()
-                delivery = matches.popleft()
-                task.next_request_ms = max(task.next_request_ms, delivery["ts"])
+                task.next_request_ms = max(task.next_request_ms, sent_ms)
                 timing = tasks.get(child)
-                start = milliseconds(timing.start) if timing else delivery["ts"]
+                start = milliseconds(timing.start) if timing else sent_ms
                 agent = dict(seed, agent_id=child, parent_agent_id=task.parent, transcript_path=str(task.path), ts=start)
                 if child not in active:
                     group.append(dict(agent, event="subagent_start"))
                     active.add(child)
-                if steps:
-                    # Only the last reply can use the task completion time.
-                    group.extend(_calls(agent, steps, next(iter(steps)), links, timing if not task.requests else None, task))
+                if request.steps:
+                    group.extend(_calls(agent, request.steps, links, timing, child=task))
     if any(queue for (recipient, _, _), queue in sent.items() if recipient in children):
         raise Unavailable("Antigravity could not match a child delivery to the sender.")
-    return active
+    if len(active) < len(turn.agents) or not tasks.keys() <= active:
+        raise Unavailable("Antigravity has an unmatched native task.")
+    return group
 
 
 def _notices_before(rows, end):
@@ -273,11 +323,7 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], childre
     seed.update(harness="antigravity", turn_id=f"step-{step}", transcript_path=str(path))
     group = [dict(seed, event="turn_start", prompt=prompt["content"])]
     steps = {row["step_index"]: row for row in rows[start:end]}
-    group.extend(_calls(seed, steps, step, links, turn))
-    tasks = {agent.session: agent for agent in turn.agents if agent.session}
-    active = _child_calls(group, path.parents[3], seed, links, children, tasks)
-    if len(active) < len(turn.agents) or not tasks.keys() <= active:
-        raise Unavailable("Antigravity has an unmatched native task.")
+    group.extend(_tree_calls(seed, steps, links, turn, children))
 
     def prior(agent, indexes):
         return {index: task_tools[agent, index] for index in indexes if (agent, index) in task_tools}

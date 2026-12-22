@@ -27,6 +27,13 @@ def write_log(path: Path, rows: list[dict]):
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
+def append_steps(log, stamp, *steps):
+    rows = [json.loads(line) for line in log.read_text().splitlines()]
+    for step in steps:
+        rows.append(dict(step, step_index=len(rows), created_at=stamp))
+    write_log(log, rows)
+
+
 def request(content):
     return {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": content}
 
@@ -1088,12 +1095,13 @@ class T3Test(unittest.TestCase):
         self.assertIn("21", answer["judgment.output"])
         self.assertIn("No new turns", self.trace())
 
-    def bind_antigravity_child(self, child, run, status, start=START):
+    def bind_antigravity_child(self, child, run, status, start_ms=START, end_ms=START + 6000):
         self.thread(child, "antigravity", "boss")
         task = "job-" + child
         ref = {"nativeTaskRef": {"nativeId": "call_" + child, "strength": "strong"},
                "driver": "antigravity", "providerThreadId": child}
-        self.add("subagents", "boss", run, task, child, None, "provider_native", status, None, iso(start), END, json.dumps(ref))
+        self.add("subagents", "boss", run, task, child, None, "provider_native", status, None,
+                 iso(start_ms), iso(end_ms), json.dumps(ref))
         self.add("turn_items", "boss", run, run, "subagent", task, status, "{}")
 
     def antigravity_follow_up(self, *, incremental):
@@ -1227,32 +1235,81 @@ class T3Test(unittest.TestCase):
         self.assertEqual(last["agent.t3.parent_conversation_id"], "boss")
         self.assertIn("Check again", last["judgment.input"])
 
+    def test_antigravity_child_can_start_before_the_launch_result(self):
+        child, parent = self.unbound_antigravity_child()
+        self.bind_antigravity_child(child, "boss1", "idle", START + 1200)
+        rows = [json.loads(line) for line in parent.read_text().splitlines()]
+        rows[2]["created_at"] = iso(START + 4000)
+        rows[3]["created_at"] = iso(START + 4500)
+        write_log(parent, rows)
+        log = self.antigravity_log(child, [])
+        write_log(log, [dict(notice("boss", "Count"), step_index=0, created_at=iso(START + 1300)),
+                        dict(response("17"), step_index=1, created_at=iso(START + 2000))])
+        self.trace(thread="boss")
+        launch, = [s for s in self.sink.spans() if s["name"] == "invoke_subagent"]
+        reply, = [s for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"
+                  and attrs(s)["judgment.agent_id"] == child]
+        self.assertLessEqual(int(launch["startTimeUnixNano"]), (START + 1300) * 1_000_000)
+        self.assertEqual(int(reply["startTimeUnixNano"]), (START + 2000) * 1_000_000)
+        self.assertEqual(int(launch["endTimeUnixNano"]), (START + 4000) * 1_000_000)
+
+    def test_antigravity_parent_cannot_answer_before_the_child_sends(self):
+        child, parent = self.unbound_antigravity_child()
+        self.bind_antigravity_child(child, "boss1", "idle", START + 1410)
+        send = {"name": "send_message", "args": {"Recipient": "boss", "Message": "Counted 17"}}
+        log = self.antigravity_log(child, [notice("boss", "Count")])
+        append_steps(log, iso(START + 1700), response("", send))
+        append_steps(log, iso(START + 3600), {"type": "GENERIC", "source": "MODEL", "content": "Sent"}, response("Done"))
+        rows = [json.loads(line) for line in parent.read_text().splitlines()]
+        second = "2026-01-01T00:00:01Z"
+        rows[3]["created_at"] = second
+        write_log(parent, rows)
+        append_steps(parent, second, notice(child, "Counted 17"), response("Confirmed"))
+        self.trace(thread="boss")
+        calls = [s for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        sender, = [s for s in calls if "send_message" in attrs(s)["judgment.output"]]
+        answer, = [s for s in calls if "Confirmed" in attrs(s)["judgment.output"]]
+        self.assertLessEqual(int(sender["startTimeUnixNano"]), int(answer["startTimeUnixNano"]))
+        self.assertLess(int(answer["startTimeUnixNano"]), (START + 2000) * 1_000_000)
+
+    def test_antigravity_child_wake_respects_the_first_export_after_metadata(self):
+        child, _ = self.unbound_antigravity_child()
+        self.bind_antigravity_child(child, "boss1", "idle", end_ms=START + 6400)
+        log = self.antigravity_log(child, [])
+        second = "2026-01-01T00:00:06Z"
+        append_steps(log, second, notice("boss", "Count"), response("17"))
+        self.assertIn("model calls 3", self.trace(thread="boss"))
+        append_steps(log, second, {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "content": "Internal metadata"},
+                     notice("system", "Check again"), response("Confirmed"))
+        self.assertIn("model calls 1", self.trace(thread="boss"))
+        first, last = [s for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"
+                       and attrs(s)["judgment.agent_id"] == child]
+        self.assertEqual(int(first["startTimeUnixNano"]), (START + 6000) * 1_000_000)
+        self.assertEqual(int(first["endTimeUnixNano"]), (START + 6400) * 1_000_000)
+        self.assertLessEqual(int(first["endTimeUnixNano"]), int(last["startTimeUnixNano"]))
+
     def test_antigravity_rounded_delivery_cannot_precede_the_sender(self):
         child, parent = self.unbound_antigravity_child()
-        self.bind_antigravity_child(child, "boss1", "idle")
+        self.bind_antigravity_child(child, "boss1", "idle", end_ms=START + 6500)
         self.db.execute(f"UPDATE {PREFIX}provider_turns SET completed_at=? WHERE provider_turn_id='boss1'",
                         (iso(START + 6400),))
         receiver = self.antigravity_log(child, [notice("boss", "Count"), response("17")])
         self.assertIn("model calls 3", self.trace(thread="boss"))
 
-        def append(log, *steps):
-            rows = [json.loads(line) for line in log.read_text().splitlines()]
-            for step in steps:
-                rows.append(dict(step, step_index=len(rows), created_at="2026-01-01T00:00:06Z"))
-            write_log(log, rows)
-
+        second = "2026-01-01T00:00:06Z"
         send = {"name": "send_message", "args": {"Recipient": child, "Message": "Add four"}}
-        append(parent, notice("system", "Adjust"), response("", send),
-               {"type": "GENERIC", "source": "MODEL", "content": "Sent"}, response("Updated"))
-        append(receiver, notice("boss", "Add four"), response("21"))
+        append_steps(parent, second, notice("system", "Adjust"), response("", send),
+                     {"type": "GENERIC", "source": "MODEL", "content": "Sent"}, response("Updated"))
+        append_steps(receiver, second, notice("boss", "Add four"), response("21"))
         self.assertIn("model calls 3", self.trace(thread="boss"))
         spans = self.sink.spans()
         sender, = [s for s in spans if s["name"] == "gemini-4-carbon-high" and "send_message" in attrs(s)["judgment.output"]]
         tool, = [s for s in spans if s["name"] == "send_message"]
-        reply, = [s for s in spans if s["name"] == "gemini-4-carbon-high" and attrs(s)["judgment.agent_id"] == child
-                  and "Add four" in attrs(s)["judgment.input"]]
+        previous, reply = [s for s in spans if s["name"] == "gemini-4-carbon-high" and attrs(s)["judgment.agent_id"] == child]
+        self.assertIn("Add four", attrs(reply)["judgment.input"])
         self.assertLessEqual(int(sender["startTimeUnixNano"]), int(tool["startTimeUnixNano"]))
         self.assertLessEqual(int(tool["startTimeUnixNano"]), int(reply["startTimeUnixNano"]))
+        self.assertLessEqual(int(previous["endTimeUnixNano"]), int(reply["startTimeUnixNano"]))
 
     def test_stopped_antigravity_child_without_a_provider_binding_keeps_its_request(self):
         child, _ = self.unbound_antigravity_child()
