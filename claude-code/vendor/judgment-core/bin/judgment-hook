@@ -50,29 +50,43 @@ judgment_tracing_off && exit 0
 payload=$(cat) || exit 0
 [ -n "$payload" ] || exit 0
 
-judgment_field "$payload" cwd
-if [ -z "$JR" ]; then
-  # Cursor sends workspace_roots, not cwd, and the desktop app runs most hooks outside the project.
-  case $payload in
-    *'"workspace_roots":'*)
-      JR=${payload#*'"workspace_roots":'}
-      JR=${JR#"${JR%%[!][ ]*}"}
-      case $JR in
-        '"'*) JR=${JR#\"}; JR=${JR%%\"*} ;;
-        *) JR= ;;
-      esac
-      ;;
-  esac
+# A tool can have its own cwd and session ID. Only the outer object selects the project and session.
+if command -v jq >/dev/null 2>&1; then
+  route=$(jq -ers --arg block "$BLOCK" '
+    select(length == 1) | .[0] | select(type == "object")
+    | (if $block == "cursor" then [.cwd // .workspace_roots[0] // "", .parent_conversation_id // .conversation_id // .session_id]
+       else [.cwd // "", .session_id] end)
+    | select(all(.[]; type == "string" and (test("[[:cntrl:]]") | not)) and .[1] != "")
+    | .[]' <<JUDGMENT_ROUTE
+$payload
+JUDGMENT_ROUTE
+  ) || exit 0
+  {
+    IFS= read -r cwd
+    IFS= read -r session_id
+  } <<JUDGMENT_FIELDS
+$route
+JUDGMENT_FIELDS
+else
+  [ "$RAW" -eq 1 ] || exit 0
+  # Pi can send metadata without jq. Discard nested objects before the shell reads any fields.
+  payload=$(python3 -IS -c '
+import json, sys
+event = json.load(sys.stdin)
+print(json.dumps({k: v for k, v in event.items() if isinstance(v, (str, int))}, ensure_ascii=False))
+' <<JUDGMENT_RAW
+$payload
+JUDGMENT_RAW
+  ) || exit 0
+  judgment_field "$payload" cwd || exit 0
+  cwd=$JR
+  judgment_field "$payload" session_id || exit 0
+  session_id=$JR
 fi
-judgment_project_root "$JR" || exit 0
+[ -n "$session_id" ] || exit 0
+judgment_project_root "$cwd" || exit 0
 root=$JR
 opt="$root/.judgment/tracing.json"
-
-session_id=
-for field in session_id parent_conversation_id conversation_id; do
-  judgment_field "$payload" "$field" && [ -n "$JR" ] && { session_id=$JR; break; }
-done
-[ -n "$session_id" ] || exit 0
 
 if [ -n "${JUDGMENT_STATE_DIR:-}" ]; then
   STATE=$JUDGMENT_STATE_DIR
@@ -215,13 +229,13 @@ flush=0
 # One file per event: concurrent hooks never share a file, so no lock and no torn lines.
 record() {
   line=$1
-  judgment_field "$line" kind
-  if [ "$JR" = command ]; then
-    judgment_field "$line" name; name=$JR
-    msg=$("$HERE_HOOK/judgment-session" "$name" --cwd "$root" --session "$session_id" 2>/dev/null || true)
-    emit_block "$msg"
-    return 0
-  fi
+  case $line in
+    '{"kind":"command","name":'*)
+      judgment_field "$line" name; name=$JR
+      msg=$("$HERE_HOOK/judgment-session" "$name" --cwd "$root" --session "$session_id" 2>/dev/null || true)
+      emit_block "$msg"
+      return 0 ;;
+  esac
   judgment_field "$line" event || return 0
   case $JR in
     turn_end|session_end|subagent_start|subagent_end) flush=1 ;;

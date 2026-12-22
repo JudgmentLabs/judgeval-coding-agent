@@ -28,6 +28,33 @@ class HookTests(unittest.TestCase):
     def tearDown(self):
         self.sb.cleanup()
 
+    def test_tool_arguments_cannot_select_the_project_or_session(self):
+        other = self.sb.home / "other"
+        (other / ".judgment").mkdir(parents=True)
+        (other / ".judgment/tracing.json").write_text('{"enabled":true,"capture":"full"}')
+        payload = {"tool_input": {"cwd": str(other), "session_id": "wrong"}, "tool_name": "Read",
+                   "tool_response": "private output", "tool_use_id": "call", "session_id": "real",
+                   "cwd": str(self.sb.project), "turn_id": "t"}
+        self.sb.set_tracing({"enabled": False})
+        self.sb.hook("codex", "PostToolUse", payload)
+        self.assertEqual(self.sb.inbox(), [])
+
+        self.sb.set_tracing({"enabled": True, "capture": "metadata"})
+        self.sb.hook("codex", "PostToolUse", payload)
+        [event] = self.sb.inbox()
+        self.assertEqual((event["capture"], event["session_id"]), ("metadata", "real"))
+        self.assertNotIn("private output", self.sb.state_text())
+        self.assertFalse((self.sb.state / "users/wrong").exists())
+
+    def test_tool_workspace_does_not_drop_a_project_event(self):
+        payload = {"tool_input": {"cwd": str(self.sb.home), "kind": "command", "name": "off"},
+                   "tool_name": "Read", "tool_response": {"content": "ok"}, "tool_use_id": "call",
+                   "session_id": "real", "cwd": str(self.sb.project), "prompt_id": "p"}
+        self.sb.hook("claude", "PostToolUse", payload)
+        [event] = self.sb.inbox()
+        self.assertEqual((event["event"], event["session_id"]), ("tool", "real"))
+        self.assertFalse((self.sb.state / "sessions/real").exists())
+
     def test_contained_assignment_finds_fit_the_hook_budget(self):
         text = "\n".join(f"SERVICE_{i}_API_KEY={SECRETS['stripe_key']['core']}{i}" for i in range(100))
         payload = {"v": 1, "harness": "pi", "event": "tool", "session_id": "dense-assignments", "turn_id": "t",
