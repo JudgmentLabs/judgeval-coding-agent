@@ -70,18 +70,26 @@ JUDGMENT_FIELDS
 else
   [ "$RAW" -eq 1 ] || exit 0
   # Pi can send metadata without jq. Discard nested objects before the shell reads any fields.
-  payload=$(python3 -IS -c '
+  route=$(python3 -IS -c '
 import json, sys
 event = json.load(sys.stdin)
-print(json.dumps({k: v for k, v in event.items() if isinstance(v, (str, int))}, ensure_ascii=False))
+for field in ("cwd", "session_id"):
+    value = event.get(field)
+    if not isinstance(value, str) or not value.isprintable():
+        sys.exit(1)
+    print(value)
+print(json.dumps({k: v for k, v in event.items() if isinstance(v, (str, int))}))
 ' <<JUDGMENT_RAW
 $payload
 JUDGMENT_RAW
   ) || exit 0
-  judgment_field "$payload" cwd || exit 0
-  cwd=$JR
-  judgment_field "$payload" session_id || exit 0
-  session_id=$JR
+  {
+    IFS= read -r cwd
+    IFS= read -r session_id
+    IFS= read -r payload
+  } <<JUDGMENT_FIELDS
+$route
+JUDGMENT_FIELDS
 fi
 [ -n "$session_id" ] || exit 0
 judgment_project_root "$cwd" || exit 0
@@ -244,11 +252,21 @@ record() {
   case $line in
     *'"agent_id":"'?*) flush=1 ;;
   esac
+  # Check the depth only for events with these keys. A tool can return the same keys.
+  stamp=all
   case $line in
-    *'"export_fp":'*) ;;
-    # An event whose redaction failed keeps no label (redact.outcome), so it carries no person.
-    *'"redaction_error":true'*) line="${line%?}${STAMP}}" ;;
-    *)
+    *'"export_fp":'*|*'"redaction_error":true'*)
+      stamp=destination
+      if command -v jq >/dev/null 2>&1; then
+        stamp=$(jq -r 'if has("export_fp") then "none" elif .redaction_error then "destination" else "all" end' <<JUDGMENT_STAMP
+$line
+JUDGMENT_STAMP
+        ) || return 0
+      fi ;;
+  esac
+  case $stamp in
+    destination) line="${line%?}${STAMP}}" ;;
+    all)
       [ "$user_done" -eq 1 ] || stamp_customer_user
       line="${line%?}${STAMP}${USER_STAMP}}"
       ;;
