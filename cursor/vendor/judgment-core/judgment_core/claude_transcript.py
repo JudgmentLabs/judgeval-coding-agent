@@ -131,8 +131,20 @@ def _role(row: dict) -> str:
 
 
 def _is_prompt(row: dict) -> bool:
-    """A user message. Tool results and compaction summaries are user rows too."""
-    return _role(row) == "user" and not _is_tool_result(row) and not row.get("isCompactSummary")
+    """Return whether a user row can start a turn."""
+    if _role(row) != "user" or _is_tool_result(row) or row.get("isCompactSummary"):
+        return False
+    # Claude adds queued notices to the next request. Their queue IDs have no prompt hook.
+    origin = row.get("origin")
+    return not (
+        row.get("queueTranscriptOnly") is True
+        and row.get("promptSource") == "system"
+        and row.get("rowSource") == "recorded"
+        and isinstance(origin, dict)
+        and origin.get("kind") == "task-notification"
+        and not row.get("turnPromptId")
+        and not row.get("turnOrigin")
+    )
 
 
 def _ends_turn(row: dict, prompt_id: str) -> bool:
