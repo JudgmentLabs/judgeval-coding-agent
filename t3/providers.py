@@ -332,8 +332,8 @@ def _check_responses(turn: Turn, events: list[dict], session: Session) -> None:
     stopped = {a.session or a.ref.rsplit(":", 1)[-1] for a in turn.agents if a.status in STOPPED}
     if turn.status in STOPPED:
         stopped.add("")
-        if turn.driver == "antigravity" and not turn.agents:
-            # ACP can record a launch before T3 creates a task for it.
+        if turn.driver == "antigravity" and all(a.status in STOPPED for a in turn.agents):
+            # A stop can precede the T3 task record or its provider binding.
             stopped.update(children)
     if turn.driver == "claudeAgent" and any(a.ref not in children and a.status not in STOPPED for a in turn.agents):
         raise Unavailable("Claude could not verify a native task.")

@@ -240,9 +240,11 @@ class T3Test(unittest.TestCase):
 
     def antigravity_log(self, session, rows):
         brain = self.data / "providers/antigravity/local/antigravity-acp/brain"
-        write_log(brain / session / ".system_generated/logs/transcript_full.jsonl", [
+        log = brain / session / ".system_generated/logs/transcript_full.jsonl"
+        write_log(log, [
             dict(row, step_index=i, created_at=iso(START + i * 500)) for i, row in enumerate(rows)
         ])
+        return log
 
     def peer(self):
         self.thread("counter", "antigravity", "main")
@@ -819,7 +821,7 @@ class T3Test(unittest.TestCase):
     def test_antigravity_child_resumes_after_a_receipt(self):
         self.antigravity_follow_up(incremental=True)
 
-    def test_antigravity_child_can_resume_after_a_tool_request_without_a_result(self):
+    def resumed_antigravity_child(self):
         self.thread("boss", "antigravity")
         self.turn("boss", "antigravity", "boss:turn:1")
         self.turn("boss", "antigravity", "boss:turn:2", ordinal=2)
@@ -831,6 +833,10 @@ class T3Test(unittest.TestCase):
             request("Continue"), response("", {"name": "send_message", "args": {"Recipient": child, "Message": "Resume"}}),
             {"type": "GENERIC", "source": "MODEL", "content": "Sent"}, response("Done"),
         ])
+        return child
+
+    def test_antigravity_child_can_resume_after_a_tool_request_without_a_result(self):
+        child = self.resumed_antigravity_child()
         self.antigravity_log(child, [notice("boss", "Count"), response("", {"name": "run_command", "args": {}}),
                                      notice("boss", "Resume"), response("17")])
         self.trace(thread="boss")
@@ -841,7 +847,29 @@ class T3Test(unittest.TestCase):
         self.assertNotIn("tool_call_response", last["judgment.input"])
         self.assertIn("17", last["judgment.output"])
 
-    def test_antigravity_launch_without_a_t3_session_binding_respects_child_settings(self):
+    def test_antigravity_child_needs_a_matching_result_step_across_messages(self):
+        child = self.resumed_antigravity_child()
+        log = self.antigravity_log(child, [
+            notice("boss", "Count"), response("", {"name": "run_command", "args": {}}),
+            notice("boss", "Resume"), {"type": "GENERIC", "source": "MODEL", "content": "Counted 17"}, response("17"),
+        ])
+        self.assertIn("tool step", self.trace(thread="boss", success=False))
+        self.assertFalse(self.sink.requests)
+        # ACP can write a result after a message that has a later step number.
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        rows[2]["step_index"], rows[3]["step_index"] = 3, 2
+        write_log(log, rows[:3] + rows[4:])
+        self.assertIn("missing step", self.trace(thread="boss", success=False))
+        self.assertFalse(self.sink.requests)
+        write_log(log, rows)
+        self.trace(thread="boss")
+        _, resumed = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                      and attrs(s)["judgment.agent_id"] == child]
+        history = json.loads(resumed["judgment.input"])
+        self.assertEqual(history[-2]["parts"][0]["response"], "Counted 17")
+        self.assertEqual(history[-1]["parts"][0]["content"], "Resume")
+
+    def unbound_antigravity_child(self):
         self.thread("boss", "antigravity")
         self.turn("boss", "antigravity", "boss:turn:1")
         child = "11111111-1111-1111-1111-111111111111"
@@ -850,6 +878,23 @@ class T3Test(unittest.TestCase):
             request("Start"), response("", {"name": "invoke_subagent", "args": {"Prompt": "Count"}}),
             {"type": "GENERIC", "source": "MODEL", "content": json.dumps(launch)}, response("Done"),
         ])
+        return child
+
+    def test_stopped_antigravity_child_without_a_provider_binding_keeps_its_request(self):
+        child = self.unbound_antigravity_child()
+        self.antigravity_log(child, [notice("boss", "Count"), response("", {"name": "run_command", "args": {}})])
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='boss1'")
+        ref = {"nativeTaskRef": {"nativeId": "call_1", "strength": "strong"}}
+        self.add("subagents", "boss", "boss1", "job", None, None, "provider_native", "interrupted",
+                 None, iso(START), END, json.dumps(ref))
+        self.add("turn_items", "boss", "boss1", "boss1", "subagent", "job", "interrupted", "{}")
+        self.trace(thread="boss")
+        call, = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                 and attrs(s)["judgment.agent_id"] == child]
+        self.assertIn("run_command", call["judgment.output"])
+
+    def test_antigravity_launch_without_a_t3_session_binding_respects_child_settings(self):
+        child = self.unbound_antigravity_child()
         self.antigravity_log(child, [notice("boss", "Count"), response("17")])
         (self.box.state / "sessions").mkdir(parents=True)
         (self.box.state / "sessions" / child).write_text("off")

@@ -13,6 +13,15 @@ from judgment_core.rows import records
 from t3.store import SEND_TOOLS, Link, NativeAgent, Turn, Unavailable, milliseconds
 
 
+def _steps(path: Path) -> dict[int, dict]:
+    # A later message can reach the log before an earlier tool result.
+    rows = {row["step_index"]: row for row in records(path)}
+    try:
+        return {i: rows[i] for i in range(len(rows))}
+    except KeyError:
+        raise Unavailable("The Antigravity transcript has a missing step.") from None
+
+
 def _children(output: str, cwd: Path) -> list[str]:
     # The launch JSON can have a trailing note. Never follow a file URI from a tool result.
     match = re.match(r"Created the following subagents?:\s*", output)
@@ -61,6 +70,7 @@ def _take_call_id(call: dict, output: str, step: int, links: list[Link]) -> str:
 
 def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Turn | NativeAgent | None = None):
     tools = {tool.call_id: tool for tool in turn.tools} if isinstance(turn, Turn) else {}
+    results = {i for i, row in steps.items() if row.get("type") == "GENERIC" and row.get("source") == "MODEL"}
     ready = seed["ts"]
     for i, row in steps.items():
         if (row.get("type"), row.get("source")) not in (("PLANNER_RESPONSE", "MODEL"), ("ERROR_MESSAGE", "SYSTEM")):
@@ -85,8 +95,9 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Tu
                 yield dict(seed, event="tool_start", message_id=str(number), tool_call_id=f"step-{number}",
                            tool_name=call["name"], tool_input=call.get("args", {}), ts=end)
                 continue
-            if result.get("type") != "GENERIC" or result.get("source") != "MODEL":
+            if number not in results:
                 raise Unavailable("Antigravity has no matching result at the tool step.")
+            results.remove(number)
             output = ag._GENERIC_META.sub("", result.get("content") or "")
             body = output.partition("\n")[2] if output.startswith("Duration: ") else output
             failed = result.get("status") in ("FAILED", "ERROR", "CANCELED")
@@ -102,6 +113,9 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Tu
                 tool["bind_agent"] = _children(body, Path(seed["cwd"]))
             yield dict(tool, event="tool", ts=step_start, tool_output=output, is_error=failed)
         yield dict(seed, event="model", ts=max(when, end), message_id=str(first))
+    if results:
+        # A delivery can separate a result from its request. ACP has no call ID to verify that pair.
+        raise Unavailable("Antigravity has a result without a matching tool step.")
 
 
 @dataclass
@@ -116,8 +130,8 @@ def _launch(brain: Path, child: str, parent: str) -> Child:
     log = brain / child / ".system_generated/logs/transcript_full.jsonl"
     if log.resolve() != log or not log.is_file():
         raise Unavailable("Antigravity has no verified child transcript.")
-    steps = {row["step_index"]: row for row in records(log)}
-    if next(iter(steps), None) != 0 or ag._step0_sender(steps) != parent or any(row.get("type") == "USER_INPUT" for row in steps.values()):
+    steps = _steps(log)
+    if ag._step0_sender(steps) != parent or any(row.get("type") == "USER_INPUT" for row in steps.values()):
         raise Unavailable("Antigravity could not verify the sender of a child task.")
     # Verify each delivery separately. The next model request sees all messages since the previous call.
     requests = deque()
@@ -203,7 +217,7 @@ def _inline_messages(steps, inline, events, policy):
 
 
 def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], children: dict[str, Child], task_tools: dict) -> list[dict]:
-    rows = records(path)
+    rows = list(_steps(path).values())
     match = re.fullmatch(re.escape(turn.session) + r":turn:([1-9][0-9]*)", turn.native_turn)
     inputs = [i for i, row in enumerate(rows) if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT"]
     if not match:

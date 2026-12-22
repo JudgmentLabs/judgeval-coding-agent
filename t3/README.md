@@ -77,6 +77,7 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 
 - We tested the local SQLite projections in T3 Code Beta 0.1.17. The adapter opens `$T3CODE_HOME/userdata/statev2.sqlite` in read-only mode. The default home is `~/.t3`.
 - The adapter reads Codex rollouts, Claude project logs, and T3 Antigravity ACP logs. A provider can omit context, output, or precise times. A call with no end time can show the minimum duration of 1 ms.
+- Antigravity tool results have step numbers. The adapter uses those numbers to restore the order. A missing step or an unmatched result defers the export.
 - The command uses Python 3.9 or later and SQLite with JSON support. T3 can change its local schema.
 - The adapter uses the existing capture modes. Sanitized capture can include prompts, instructions, definitions, and tool results. Environment rules can only see variables available to the exporter. Use metadata mode to omit text.
 - Every provider session must permit capture. Each separate worktree needs its own matching `.judgment/tracing.json`. A missing transcript, uncertain link, or conflicting token total blocks the tree.
