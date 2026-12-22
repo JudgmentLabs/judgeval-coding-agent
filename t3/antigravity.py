@@ -148,7 +148,8 @@ def _launch(brain: Path, child: str, parent: str) -> Child:
         request.update(notices)
         notices.clear()
         request[index] = row
-    return Child(log, parent, requests)
+    # Several deliveries can share a reply. Only the notices after the final call remain here.
+    return Child(log, parent, requests, awaiting_reply=any(ag._trusted_message(row) for row in notices.values()))
 
 
 def _child_calls(group, brain, seed, links, children, tasks):
@@ -181,8 +182,6 @@ def _child_calls(group, brain, seed, links, children, tasks):
                     break
                 task.requests.popleft()
                 delivery = matches.popleft()
-                # Several messages can share a reply. Only the last delivery needs a later step.
-                task.awaiting_reply = not steps and not task.requests
                 timing = tasks.get(child)
                 start = milliseconds(timing.start) if timing else delivery["ts"]
                 agent = dict(seed, agent_id=child, parent_agent_id=task.parent, transcript_path=str(task.path), ts=start)
@@ -259,6 +258,6 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], childre
             if child.name:
                 event["agent_name"] = child.name
     _inline_messages(steps, inline, prepared, policies.get(""))
-    if inline and turn.status not in STOPPED:
+    if turn.status not in STOPPED and (inline or ag._trusted_message(rows[end - 1])):
         raise Unavailable("Antigravity has no reply to an in-turn message yet.")
     return prepared

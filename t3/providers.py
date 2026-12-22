@@ -361,8 +361,11 @@ def _check_responses(turn: Turn, events: list[dict], session: Session) -> None:
         raise Unavailable("Claude could not verify a native task.")
     if children - last.keys() - stopped:
         raise Unavailable("A native child has no complete model records.")
-    if turn.driver == "antigravity" and any(session.children[child].awaiting_reply for child in children - stopped):
-        raise Unavailable("An Antigravity child has no reply to its last message yet.")
+    if turn.driver == "antigravity":
+        for child in children - stopped:
+            task = session.children[child]
+            if not task.requests and task.awaiting_reply:
+                raise Unavailable("An Antigravity child has no reply to its last message yet.")
     if "" not in last and "" not in stopped:
         raise Unavailable("The native turn has no complete model records.")
     if turn.driver != "codex":

@@ -904,19 +904,32 @@ class T3Test(unittest.TestCase):
         self.assertEqual(history[-2]["parts"][0]["response"], "Counted 17")
         self.assertEqual(history[-1]["parts"][0]["content"], "Resume")
 
-    def unbound_antigravity_child(self):
+    def unbound_antigravity_child(self, *follow_up):
         self.thread("boss", "antigravity")
         self.turn("boss", "antigravity", "boss:turn:1")
         child = "11111111-1111-1111-1111-111111111111"
         launch = {"conversationId": child, "workspaceUris": [self.box.project.as_uri()]}
-        self.antigravity_log("boss", [
+        log = self.antigravity_log("boss", [
             request("Start"), response("", {"name": "invoke_subagent", "args": {"Prompt": "Count"}}),
-            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(launch)}, response("Done"),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(launch)}, response("Done"), *follow_up,
         ])
-        return child
+        return child, log
+
+    def test_antigravity_waits_for_a_reply_after_a_system_notice(self):
+        child, parent = self.unbound_antigravity_child(notice("system", "Check the count"))
+        rows = [notice("boss", "Count"), response("17"), notice("system", "Confirm the count")]
+        self.antigravity_log(child, rows)
+        self.assertIn("in-turn message", self.trace(thread="boss", success=False))
+        main = [json.loads(line) for line in parent.read_text().splitlines()]
+        self.antigravity_log("boss", main + [response("Checked")])
+        self.assertIn("child has no reply", self.trace(thread="boss", success=False))
+        self.assertFalse(self.sink.requests)
+        self.antigravity_log(child, rows + [response("Confirmed")])
+        self.assertIn("model calls 5", self.trace(thread="boss"))
+        self.assertIn("Confirm the count", self.sink.text())
 
     def test_stopped_antigravity_child_without_a_provider_binding_keeps_its_request(self):
-        child = self.unbound_antigravity_child()
+        child, _ = self.unbound_antigravity_child()
         self.antigravity_log(child, [notice("boss", "Count"), response("", {"name": "run_command", "args": {}})])
         self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='boss1'")
         ref = {"nativeTaskRef": {"nativeId": "call_1", "strength": "strong"}}
@@ -929,7 +942,7 @@ class T3Test(unittest.TestCase):
         self.assertIn("run_command", call["judgment.output"])
 
     def test_antigravity_launch_without_a_t3_session_binding_respects_child_settings(self):
-        child = self.unbound_antigravity_child()
+        child, _ = self.unbound_antigravity_child()
         self.antigravity_log(child, [notice("boss", "Count"), response("17")])
         (self.box.state / "sessions").mkdir(parents=True)
         (self.box.state / "sessions" / child).write_text("off")
