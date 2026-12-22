@@ -20,6 +20,7 @@ _EMPTY = {
     "open": {},  # session -> open main turn
     "binds": {},  # "session\tagent" -> parent turn
     "pending": {},  # "session\tagent" -> parent turn, while that child runs
+    "ended": {},  # "session\tagent" -> parent turn once that child stopped on it
     "spawn": {},  # "session\ttask path" -> spawning turn (Codex v2)
     "child": {},  # Cursor child conversation -> [parent session, parent turn, agent type]
     "task_open": {},  # Cursor session -> [turn, call id] while a Task runs
@@ -62,12 +63,32 @@ def _task_route(value: str) -> str:
     return value if re.fullmatch(r"task:[0-9a-f]{32}", value) else "task:" + text_id(value)
 
 
-def _agent_path(transcript: str) -> str:
+def _child_transcript(event: dict) -> tuple[str, bool]:
+    explicit = str(event.get("agent_transcript_path") or "")
+    if explicit:
+        return explicit, True
+    return str(event.get("transcript_path") or ""), False
+
+
+def _agent_path(transcript: str, *, agent: str = "", explicit: bool = True) -> str:
+    if not transcript:
+        return ""
     try:
         with open(transcript, "rb") as handle:
             head = handle.read(65536).decode("utf-8", "replace")
     except OSError:
         return ""
+    if not explicit and agent and head:
+        first = head.splitlines()[0]
+        if re.search(r'"type":\s*"session_meta"', first):
+            meta = re.search(r'"id":\s*("(?:[^"\\]|\\.)*")', first)
+            if meta:
+                try:
+                    owner = json.loads(meta.group(1))
+                    if owner and str(owner) != agent:
+                        return ""
+                except ValueError:
+                    pass
     found = re.search(r'"agent_path":\s*("(?:[^"\\]|\\.)*")', head)
     if found:
         try:
@@ -100,7 +121,7 @@ class Fold:
         old = {session for session, seen in self.s["seen"].items() if now_ms - int(seen) > _KEEP_MS}
         turns = {tuple(key.split("\t")[1:]) for key in live}
         self.s["closed"] = {key: value for key, value in self.s["closed"].items() if key in live}
-        for name in ("binds", "pending", "spawn"):
+        for name in ("binds", "pending", "ended", "spawn"):
             self.s[name] = {key: turn for key, turn in self.s[name].items() if (key.split("\t")[0], turn) in turns}
         if old:
             for name, table in self.s.items():
@@ -115,7 +136,7 @@ class Fold:
     def step(self, event: dict) -> tuple[dict | None, list[str], list[dict]]:
         """Return (event to store or None, keys of turns now ready, extra events to store first)."""
         event = dict(event)
-        for field in ("harness", "session_id", "turn_id", "agent_id", "bind_agent", "bind_task"):
+        for field in ("harness", "session_id", "turn_id", "agent_id", "parent_agent_id", "bind_agent", "bind_task"):
             # Ids join routing keys with tabs. A tab or newline inside one would split a key.
             if isinstance(event.get(field), str) and ("\t" in event[field] or "\n" in event[field]):
                 event[field] = event[field].replace("\t", " ").replace("\n", " ")
@@ -143,7 +164,10 @@ class Fold:
 
         if kind == "session_end" and event.get("session_id") != session:
             kind = event["event"] = "subagent_end"
-            self.s["pending"].pop(_key(str(event["session_id"]), str(event.get("agent_id") or "")), None)
+            ended_key = _key(str(event["session_id"]), str(event.get("agent_id") or ""))
+            self.s["pending"].pop(ended_key, None)
+            if event.get("turn_id"):
+                self.s["ended"][ended_key] = str(event["turn_id"])
         session = str(event.get("session_id") or session)
         turn = str(event.get("turn_id") or "")
         ready: list[str] = []
@@ -153,6 +177,10 @@ class Fold:
                 extra = self._close_interrupted(event, turn)
             self.s["open"][session] = turn
             self.s["bg"].pop(session, None)
+        elif not routed and turn and turn != session and kind in ("model_start", "model", "tool_start", "tool", "thought"):
+            previous = self.s["open"].get(session, "")
+            if (not previous or self.s["closed"].get(_key(harness, session, previous))) and not self.s["closed"].get(_key(harness, session, turn)):
+                self.s["open"][session] = turn
         elif harness == "claude-code" and kind == "session_end":
             extra = self._close_interrupted(event, "")
         ready += [turn_key(item) for item in extra]
@@ -177,6 +205,7 @@ class Fold:
                 # A second stop on one turn is a Cursor background wake ending: its children are done.
                 for name in [name for name, owner in self.s["pending"].items() if owner == turn and name.startswith(session + "\t")]:
                     self.s["pending"].pop(name)
+                    self.s["ended"][name] = turn
             self.s["closed"][key] = True
         if kind in ("turn_end", "subagent_end") and self.s["closed"].get(key):
             ready.append(key)
@@ -252,50 +281,19 @@ class Fold:
         turn = str(event.get("turn_id") or "")
         session = str(event.get("session_id") or "")
         agent = str(event.get("agent_id") or "")
+        parent_agent = str(event.get("parent_agent_id") or "")
         bind_agent = str(event.get("bind_agent") or "")
         bind_task = str(event.get("bind_task") or "")
         if bind_task:
             bind_task = event["bind_task"] = _task_route(bind_task)
         background = event.get("background") is True
 
-        if kind == "turn_start" and turn:
+        if kind == "turn_start" and turn and not agent and session not in s["child"] and not _cursor_parent_of(event):
             s["open"][session] = turn
             s["bg"].pop(session, None)
-        if bind_agent and turn:
-            s["binds"][_key(session, bind_agent)] = turn
-            s["pending"][_key(session, bind_agent)] = turn
-            if harness == "cursor":
-                s["child"][bind_agent] = [session, turn, str(event.get("agent_type") or "")]
-                s["task_open"].pop(session, None)
-                if background:
-                    s["bg"][session] = turn
-        if bind_task and turn:
-            s["spawn"][_key(session, bind_task)] = turn
-        if harness == "cursor" and kind == "tool" and not bind_agent and event.get("tool_name") == "Task":
-            s["task_open"].pop(session, None)  # a failed Task reports no agentId
-        if harness == "cursor" and kind == "tool_start" and event.get("task_pending") is True:
-            s["task_open"][session] = [turn, str(event.get("tool_call_id") or "")]
 
         parent_turn = ""
         parent_session = ""
-        bound = _key(session, agent)
-        # A start with no spawn waiting on it belongs to the open turn, even when the id was bound before.
-        if agent and bound in s["binds"] and (kind != "subagent_start" or bound in s["pending"]):
-            parent_turn = s["binds"][bound]
-        if not parent_turn and kind == "subagent_start" and agent:
-            path = _agent_path(str(event.get("transcript_path") or ""))
-            spawn = _key(session, path)
-            if path and spawn in s["spawn"]:
-                parent_turn = s["spawn"].pop(spawn)
-                s["binds"][bound] = parent_turn
-                s["pending"][bound] = parent_turn
-        if not parent_turn and kind == "subagent_start" and agent and s["open"].get(session):
-            parent_turn = s["open"][session]
-            s["binds"][bound] = parent_turn
-            s["pending"][bound] = parent_turn
-        if kind == "subagent_end" and agent and not background:
-            s["pending"].pop(bound, None)
-
         if harness == "cursor" and session in s["child"]:
             parent_session, parent_turn = s["child"][session][0], s["child"][session][1]
         elif harness == "cursor" and _cursor_parent_of(event):
@@ -305,12 +303,108 @@ class Fold:
                 parent_session, parent_turn = owner, owner_turn
                 s["child"][session] = [owner, owner_turn, "subagent"]
                 agent = session
+
+        effective_session = parent_session or session
+        open_turn = s["open"].get(effective_session, "")
+        bound = _key(effective_session, agent)
+        parent_bound = _key(effective_session, parent_agent) if parent_agent else ""
+
+        # A start with no spawn waiting on it belongs to the open turn, even when the id was bound before.
+        if not parent_turn and agent and bound in s["binds"]:
+            old_turn = s["binds"][bound]
+            if bound in s["pending"]:
+                parent_turn = old_turn
+            elif kind != "subagent_start":
+                rebind = (
+                    harness != "cursor"
+                    and bool(open_turn)
+                    and open_turn != old_turn
+                    and (
+                        (turn == open_turn and turn != effective_session)
+                        or (bool(parent_bound) and s["binds"].get(parent_bound) == open_turn)
+                    )
+                )
+                if rebind:
+                    parent_turn = open_turn
+                    s["binds"][bound] = open_turn
+                    s["ended"].pop(bound, None)
+                else:
+                    parent_turn = old_turn
+
+        if not parent_turn and kind == "subagent_start" and agent:
+            transcript, explicit = _child_transcript(event)
+            path = _agent_path(transcript, agent=agent, explicit=explicit)
+            spawn = _key(effective_session, path)
+            if path and spawn in s["spawn"]:
+                parent_turn = s["spawn"].pop(spawn)
+                s["binds"][bound] = parent_turn
+                if s["ended"].get(bound) != parent_turn:
+                    s["ended"].pop(bound, None)
+                    s["pending"][bound] = parent_turn
+            elif bound in s["binds"] and turn and turn == s["binds"][bound] and turn != effective_session and s["ended"].get(bound) == turn:
+                parent_turn = turn
+            elif parent_bound and parent_bound in s["binds"]:
+                parent_turn = s["binds"][parent_bound]
+                s["binds"][bound] = parent_turn
+                if s["ended"].get(bound) != parent_turn:
+                    s["ended"].pop(bound, None)
+                    s["pending"][bound] = parent_turn
+            elif open_turn:
+                parent_turn = open_turn
+                s["binds"][bound] = parent_turn
+                if s["ended"].get(bound) != parent_turn:
+                    s["ended"].pop(bound, None)
+                    s["pending"][bound] = parent_turn
+
+        if kind == "subagent_prompt" and agent:
+            call_id = str(event.get("tool_call_id") or "")
+            if not (call_id and agent == call_id):
+                can_bind = harness == "claude-code" or bool(call_id) or not any(key.startswith(effective_session + "\t") for key in s["spawn"])
+                if not parent_turn and can_bind:
+                    if parent_bound and parent_bound in s["binds"]:
+                        parent_turn = s["binds"][parent_bound]
+                    elif turn and turn != effective_session and (not open_turn or turn == open_turn or harness == "claude-code"):
+                        parent_turn = turn
+                    elif open_turn:
+                        parent_turn = open_turn
+                    if parent_turn:
+                        s["binds"][bound] = parent_turn
+                if parent_turn and s["ended"].get(bound) != parent_turn:
+                    s["ended"].pop(bound, None)
+                    s["pending"][bound] = parent_turn
+
         if harness == "cursor" and not parent_turn and kind != "turn_start" and s["bg"].get(session):
             parent_turn = s["bg"][session]
+
+        effective_turn = parent_turn or turn
+        if bind_agent and effective_turn:
+            target = _key(effective_session, bind_agent)
+            s["binds"][target] = effective_turn
+            if s["ended"].get(target) != effective_turn:
+                s["ended"].pop(target, None)
+                s["pending"][target] = effective_turn
+            if harness == "cursor":
+                s["child"][bind_agent] = [effective_session, effective_turn, str(event.get("agent_type") or "")]
+                s["task_open"].pop(effective_session, None)
+                if background:
+                    s["bg"][effective_session] = effective_turn
+        if bind_task and effective_turn:
+            s["spawn"][_key(effective_session, bind_task)] = effective_turn
+        if harness == "cursor" and kind == "tool" and not bind_agent and event.get("tool_name") == "Task":
+            s["task_open"].pop(effective_session, None)  # a failed Task reports no agentId
+        if harness == "cursor" and kind == "tool_start" and event.get("task_pending") is True:
+            s["task_open"][effective_session] = [effective_turn, str(event.get("tool_call_id") or "")]
+
+        if kind == "subagent_end" and agent and not background:
+            s["pending"].pop(bound, None)
+            ended_turn = parent_turn or (turn if turn and turn == open_turn else "")
+            if ended_turn:
+                s["binds"].setdefault(bound, ended_turn)
+                s["ended"][bound] = ended_turn
 
         if parent_session and parent_session != session:
             event["session_id"] = parent_session
             event.setdefault("agent_id", agent or session)
-        if parent_turn and turn and parent_turn != turn:
+        if parent_turn and parent_turn != turn:
             event["turn_id"] = parent_turn
         return event
