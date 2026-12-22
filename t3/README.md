@@ -44,6 +44,8 @@ Suppose Codex delegates to Claude and Antigravity. Claude then sends Antigravity
 
 The adapter checks the sender, message, recipient, and run before it links a delivery. It uses a separate T3 span when it cannot match a native tool ID.
 
+T3 can shorten a tool result to a set of IDs. The adapter checks those IDs against the task and the message on the recipient thread. A rejected tool request has no delivery link, even if the MCP call completed.
+
 If T3 records only the incoming message, the adapter keeps the sender when the source thread has one verified session. It adds no tool link.
 
 The conversation selector lists histories by ID. The first history can belong to a child. A tree link selects a span. Use the selector again to change the visible conversation. In **Conversation attributes**, `agent.t3.parent_conversation_id` identifies the parent history when the adapter can verify it.

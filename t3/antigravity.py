@@ -10,7 +10,7 @@ from pathlib import Path
 
 from judgment_core import antigravity_transcript as ag
 from judgment_core.rows import records
-from t3.store import SEND_TOOLS, STOPPED, Link, NativeAgent, Turn, Unavailable, milliseconds
+from t3.store import SEND_TOOLS, STOPPED, Link, NativeAgent, Turn, Unavailable, milliseconds, tool_receipt
 
 
 def _steps(path: Path) -> dict[int, dict]:
@@ -51,16 +51,18 @@ def _take_call_id(call: dict, output: str, step: int, links: list[Link]) -> str:
     name = call["name"].removeprefix("mcp_t3-code_")
     if name == "tool_call" and isinstance(call.get("args"), dict):
         name = call["args"].get("name")
-    if name in ("delegate_task", *SEND_TOOLS) and output.startswith("{"):
-        result = json.loads(output)
+    if name in ("delegate_task", *SEND_TOOLS):
+        result = tool_receipt(output)
         for link in links:
             if not link.call_id:
                 continue
             if link.message:
                 matches = (name in SEND_TOOLS and result.get("messageId") == link.message
-                           and result.get("threadId") == link.child and result.get("runId") == link.child_run)
+                           and result.get("threadId") == link.child
+                           and (not link.child_run or result.get("runId", link.child_run) == link.child_run))
             else:
-                matches = name == "delegate_task" and result.get("taskId") == link.task and result.get("childThreadId") == link.child
+                matches = (name == "delegate_task" and result.get("taskId") == link.task
+                           and result.get("childThreadId", link.child) == link.child)
             if matches:
                 # A retry can return the same delivery. Only the first tool owns the link.
                 links.remove(link)

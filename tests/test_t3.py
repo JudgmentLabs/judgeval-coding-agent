@@ -332,7 +332,6 @@ class T3Test(unittest.TestCase):
         }))
 
     def check_steer_during_peer_task(self, sender):
-        self.steer_peer_task(sender)
         self.trace()
         spans = self.sink.spans()
         sent = {attrs(s)["agent.t3.delivery"]: attrs(s) for s in spans if attrs(s).get("agent.t3.delivery")}
@@ -347,10 +346,69 @@ class T3Test(unittest.TestCase):
         self.assertNotEqual(attrs(delivery)["agent.t3.message_id"], attrs(turn)["agent.t3.message_id"])
 
     def test_peer_steers_its_own_task(self):
+        self.steer_peer_task("review")
         self.check_steer_during_peer_task("review")
 
     def test_steer_before_the_peer_in_thread_order_keeps_both_deliveries(self):
+        self.steer_peer_task("main")
         self.check_steer_during_peer_task("main")
+
+    def encode_receipts(self, thread, encode):
+        rows = self.db.execute(f"SELECT rowid, payload_json FROM {PREFIX}turn_items "
+                               "WHERE thread_id=? AND type='dynamic_tool'", (thread,)).fetchall()
+        for row, payload in rows:
+            item = json.loads(payload)
+            output = item["output"]
+            item["output"] = encode(output.get("structuredContent", output))
+            self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=? WHERE rowid=?", (json.dumps(item), row))
+
+    def test_claude_text_blocks_keep_both_peer_deliveries(self):
+        self.steer_peer_task("review")
+        self.encode_receipts("review", lambda result: [{"type": "text", "text": json.dumps(result)}])
+        self.check_steer_during_peer_task("review")
+
+    def test_conflicting_message_receipts_block_the_export(self):
+        self.peer()
+        self.encode_receipts("review", lambda result: [{"type": "text", "text": json.dumps(item)}
+                                                       for item in [result, dict(result, messageId="another")]])
+        self.assertIn("conflicting receipts", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_compact_receipts_use_the_verified_task_and_message(self):
+        self.steer_peer_task("review")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.inputIntent','turn_start') "
+                        "WHERE json_extract(payload_json,'$.messageId')='note'")
+        self.encode_receipts("main", lambda result: {"taskId": result["taskId"]})
+        self.encode_receipts("review", lambda result: {k: result[k] for k in ("taskId", "threadId", "messageId")})
+        self.check_steer_during_peer_task("review")
+        launch, = [attrs(s) for s in self.sink.spans() if s["name"] == "delegate_task"]
+        self.assertIn("judgment.link.target_span_id", launch)
+
+    def test_completed_mcp_call_can_reject_a_delegation(self):
+        self.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "mcp__t3-code__delegate_task", "nativeItemRef": {"nativeId": "send", "strength": "strong"},
+            "output": {"isError": True, "structuredContent": {"_tag": "OrchestratorMcpFailure", "code": "invalid_request"}},
+        }))
+        self.trace()
+        tool, = [s for s in self.sink.spans() if attrs(s).get("gen_ai.tool.call.id") == "send"]
+        self.assertEqual(tool["status"]["code"], 2)
+        self.assertNotIn("judgment.link.target_span_id", attrs(tool))
+
+    def test_compact_attachment_receipt_uses_the_verified_start_task(self):
+        self.peer()
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','note','delegatedTaskId','resume') "
+                        "WHERE run_id='counter2'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.inputIntent','turn_start') "
+                        "WHERE type='user_message'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.toolName', "
+                        "'t3-code.t3_thread_send_attachments') WHERE type='dynamic_tool' AND thread_id='review'")
+        self.encode_receipts("review", lambda result: {k: result[k] for k in ("threadId", "messageId")})
+        self.trace()
+        spans = self.sink.spans()
+        send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery")]
+        target = next(s for s in spans if s["spanId"] == send["judgment.link.target_span_id"])
+        self.assertEqual(send["agent.t3.task_id"], attrs(target)["agent.t3.task_id"])
+        self.assertEqual(send["agent.t3.task_status"], "completed")
 
     def test_host_spans_use_the_tool_times_when_native_ids_are_missing(self):
         self.steer_peer_task("review")
@@ -2000,6 +2058,25 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(sender)["gen_ai.tool.call.id"], "steer")
         self.assertEqual(attrs(delivery)["judgment.link.source_span_id"], sender["spanId"])
         self.assertEqual(attrs(delivery)["agent.t3.sender_agent_id"], "sender")
+
+    def test_compact_antigravity_send_keeps_the_native_call_id(self):
+        self.thread("sender", "antigravity", "main")
+        self.turn("sender", "antigravity", "sender:turn:1")
+        self.launch("main", "sender", "start")
+        self.steer_review("sender")
+        receipt = {"threadId": "review", "messageId": "note"}
+        self.encode_receipts("sender", lambda result: receipt)
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.inputIntent','steer') "
+                        "WHERE thread_id='review' AND type='user_message'")
+        call = {"name": "mcp_t3-code_t3_thread_send", "args": {"threadId": "review"}}
+        self.antigravity_log("sender", [
+            request("Send the note"), response("", call),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(receipt)}, response("Delivered"),
+        ])
+        self.trace()
+        send, = [attrs(s) for s in self.sink.spans() if attrs(s).get("agent.t3.delivery")]
+        self.assertEqual(send["gen_ai.tool.call.id"], "steer")
+        self.assertEqual(send["agent.t3.delivery"], "steered")
 
     def test_codex_preserves_billed_attempt_without_a_reply_before_steering(self):
         log = [json.loads(row) for row in self.codex.read_text().splitlines()]
