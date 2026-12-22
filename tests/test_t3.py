@@ -316,6 +316,69 @@ class T3Test(unittest.TestCase):
         self.assertIn("different tasks", self.trace(success=False))
         self.assertFalse(self.sink.requests)
 
+    def steer_peer_task(self, sender):
+        self.peer()
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('delegatedTaskId','resume','userMessageId','note') "
+                        "WHERE run_id='counter2'")
+        self.add("turn_items", sender, sender + "1", sender + "1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "startedAt": iso(START + 3500), "completedAt": iso(START + 3600),
+            "output": {"threadId": "counter", "runId": "counter2", "taskId": "resume",
+                       "messageId": "correction", "delivery": "steered"},
+        }))
+        self.add("turn_items", "counter", "counter2", "counter2", "user_message", None, "completed", json.dumps({
+            "messageId": "correction", "senderThreadId": sender, "startedAt": iso(START + 3600),
+            "inputIntent": "steer", "text": "Add two",
+        }))
+
+    def check_steer_during_peer_task(self, sender):
+        self.steer_peer_task(sender)
+        self.trace()
+        spans = self.sink.spans()
+        sent = {attrs(s)["agent.t3.delivery"]: attrs(s) for s in spans if attrs(s).get("agent.t3.delivery")}
+        turn = next(s for s in spans if s["spanId"] == sent["started"]["judgment.link.target_span_id"])
+        delivery, = [s for s in spans if s["name"] == "T3 message"]
+        self.assertEqual(sent["steered"]["judgment.link.target_span_id"], delivery["spanId"])
+        self.assertEqual(delivery["parentSpanId"], turn["spanId"])
+        self.assertEqual(attrs(delivery)["agent.t3.sender_agent_id"], sender)
+        self.assertEqual(attrs(delivery)["agent.t3.task_id"], attrs(turn)["agent.t3.task_id"])
+        self.assertEqual(attrs(turn)["agent.t3.sender_agent_id"], "review")
+        self.assertEqual(attrs(turn)["agent.t3.message_id"], sent["started"]["agent.t3.message_id"])
+        self.assertNotEqual(attrs(delivery)["agent.t3.message_id"], attrs(turn)["agent.t3.message_id"])
+
+    def test_peer_steers_its_own_task(self):
+        self.check_steer_during_peer_task("review")
+
+    def test_steer_before_the_peer_in_thread_order_keeps_both_deliveries(self):
+        self.check_steer_during_peer_task("main")
+
+    def test_steer_that_restarts_an_attempt_keeps_the_task_and_changes_the_sender(self):
+        self.steer_peer_task("main")
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId','correction') "
+                        "WHERE run_id='counter2'")
+        self.db.execute(f"UPDATE {PREFIX}run_attempts SET payload_json=json_set(payload_json,'$.rootNodeId','first'), "
+                        "status='superseded' WHERE run_id='counter2'")
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='counter2'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET node_id='first', "
+                        "payload_json=json_set(payload_json,'$.inputIntent','turn_start','$.text','Add four') "
+                        "WHERE json_extract(payload_json,'$.messageId')='note'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET node_id='next', provider_turn_id=NULL "
+                        "WHERE json_extract(payload_json,'$.messageId')='correction'")
+        self.add("run_attempts", "counter", "counter2", "restart", 2,
+                 '{"nativeThreadId":"counter","rootNodeId":"next","reason":"steering_restart"}', "completed")
+        self.add("provider_turns", "counter", "counter", "restart", "next-turn", 3, "completed", iso(START + 3600), END,
+                 json.dumps({"nativeTurnRef": {"nativeId": "counter:turn:3", "driver": "antigravity", "strength": "weak"}}))
+        self.trace()
+        spans = self.sink.spans()
+        _, first, second = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
+        self.assertNotIn("Add two", first["judgment.input"])
+        self.assertIn("Add two", second["judgment.input"])
+        self.assertEqual(first["agent.t3.sender_agent_id"], "review")
+        self.assertEqual(second["agent.t3.sender_agent_id"], "main")
+        self.assertEqual(first["agent.t3.task_id"], second["agent.t3.task_id"])
+        self.assertNotEqual(first["agent.t3.message_id"], second["agent.t3.message_id"])
+        sends = {attrs(s)["agent.t3.delivery"]: attrs(s) for s in spans if attrs(s).get("agent.t3.delivery")}
+        self.assertEqual(sends["restarted"]["agent.t3.message_id"], second["agent.t3.message_id"])
+
     def test_peer_run_without_tool_records_keeps_the_sender_without_a_false_link(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('delegatedTaskId','resume','userMessageId','note') "

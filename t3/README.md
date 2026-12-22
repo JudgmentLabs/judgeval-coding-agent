@@ -67,9 +67,9 @@ GROUP BY conversation_id, harness, agent, parent, parent_history, sender
 ORDER BY conversation_id, sender
 ```
 
-Count distinct conversation IDs. The same conversation can have rows with different senders. The sender identifies the agent whose message started a run. All attempts in the run keep the sender. Only the turn that received the message has a delivery link.
+Count distinct conversation IDs. The same conversation can have rows with different senders. Retries keep the sender of the original message. If T3 restarts an attempt with a new message, that attempt gets the new sender. Only the turn that received the message has a delivery link.
 
-Use `agent.t3.task_id` to match a task to its run. A follow-up can start a new task in the same conversation. Retries keep the task ID. A run without a task has no task ID. Use `agent.t3.message_id` to match a send to its delivery.
+Use `agent.t3.task_id` to match a task to its run. A follow-up can start a new task in the same conversation. Several messages can share a task. Use `agent.t3.message_id` to match a send to its delivery. The conversation summary shows the latest call. Query individual calls to see earlier senders and tasks.
 
 A message that arrives during a turn has a separate delivery span. Check the recipient's later model input for the message or the result of a thread read. The original parent can be idle when a native child resumes. The child keeps its parent conversation ID.
 

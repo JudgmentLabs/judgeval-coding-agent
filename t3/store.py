@@ -145,7 +145,8 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
     """, (thread,))
 
 
-def _delivery(db: sqlite3.Connection, sender: str, link: Link, provider_runs: set[tuple[str, str]]) -> Link | None:
+def _delivery(db: sqlite3.Connection, sender: str, link: Link,
+              provider_runs: dict[tuple[str, str], list[Turn]]) -> Link | None:
     # T3 moves a queued input to the active run if the user promotes it to a steer.
     targets = db.execute("""
         SELECT run_id, provider_turn_id, json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.inputIntent')
@@ -166,7 +167,11 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link, provider_runs: se
     if len(targets) != 1:
         raise Unavailable("T3 could not confirm the message recipient.")
     run, turn, received, intent = targets[0]
+    turns = provider_runs.get((link.child, run), [])
     delivery = "steered" if intent == "promoted_queued_to_steer" else link.transport
+    # T3 can restart a provider attempt when it cannot steer the active turn.
+    if delivery == "steered" and any(t.opening_message == link.message for t in turns):
+        delivery = "restarted"
     if delivery not in ("started", "queued", "steered", "restarted"):
         raise Unavailable("T3 did not confirm the delivery type.")
     if delivery == "steered" and not (turn and received):
@@ -178,7 +183,10 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
     # A peer can start a new task under the original parent. Only the actual send owns this link.
     links = []
     seen = set()
-    provider_runs = {(turn.thread, turn.run) for turn in turns}
+    matched_tasks = set()
+    provider_runs = {}
+    for turn in turns:
+        provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
     tools = {prefix + name: name for prefix in ("t3-code.", "t3-code-direct.", "mcp__t3-code__", "mcp_t3-code_")
              for name in ("delegate_task", *SEND_TOOLS, "tool_call")}
     for thread in sorted(threads):
@@ -212,17 +220,23 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
             if identity in seen:
                 continue
             seen.add(identity)
+            attempts = provider_runs.get((child, run), [])
+            if task and any(t.delegated_task and t.delegated_task != task for t in attempts):
+                raise Unavailable("The T3 run and its delivery refer to different tasks.")
             if name == "delegate_task":
-                link = tasks.pop(task, None)
+                link = tasks.get(task)
                 if not link or child != link.child or turn != link.provider_turn:
                     raise Unavailable("The T3 launch does not match the child task.")
+                matched_tasks.add(task)
                 links.append(replace(link, call_id=call, child_run=run))
                 continue
             if child not in threads:
                 continue
-            link = tasks.pop(task, None) if task else Link(turn, "", child, "completed", None, start, end)
+            # Several messages can share the active run's task ID. Only the message identifies a delivery.
+            link = tasks.get(task) if task else Link(turn, "", child, "completed", None, start, end)
             if not link or link.child != child:
                 raise Unavailable("The T3 message does not match the child task.")
+            matched_tasks.add(task)
             sent = replace(link, provider_turn=turn, call_id=call, child_run=run, message=message, transport=result.get("delivery"))
             confirmed = _delivery(db, thread, sent, provider_runs)
             if confirmed:
@@ -231,7 +245,7 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
     launched = {link.child for link in links if not link.message}
     resumed = {(turn.thread, turn.delegated_task) for turn in turns if turn.delegated_task}
     for link in tasks.values():
-        if link.child in launched or (link.child, link.task) in resumed:
+        if link.task in matched_tasks or link.child in launched or (link.child, link.task) in resumed:
             continue
         # A canceled launch can have no provider turn. Never use the next peer run as its target.
         first = db.execute("""
@@ -241,7 +255,42 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
     return links
 
 
-def _turn_inputs(db: sqlite3.Connection, turn: Turn) -> tuple[str | None, tuple[str, ...]]:
+def _message_id(kind: str, item: str | None, message: str | None) -> str | None:
+    # A task notification can open a run. Its turn item encodes the message ID.
+    if kind == "notification" and item and item.startswith("turn-item:message:"):
+        return unquote(item.removeprefix("turn-item:message:"))
+    return message
+
+
+def _restart_inputs(db: sqlite3.Connection, thread: str) -> dict:
+    # A restart overwrites the run's opening message. Each attempt keeps its original root node.
+    rows = db.execute("""
+        SELECT a.run_id, a.attempt_ordinal, i.type, json_extract(i.payload_json, '$.id'), json_extract(i.payload_json, '$.messageId'),
+               json_extract(i.payload_json, '$.senderThreadId'), json_extract(i.payload_json, '$.text')
+        FROM orchestration_v2_projection_run_attempts a
+        JOIN orchestration_v2_projection_runs r ON r.thread_id = a.thread_id AND r.run_id = a.run_id
+        LEFT JOIN orchestration_v2_projection_turn_items i ON i.thread_id = a.thread_id AND i.run_id = a.run_id
+          AND i.node_id = json_extract(a.payload_json, '$.rootNodeId')
+          AND i.type IN ('user_message', 'notification') AND i.status = 'completed'
+          AND (i.provider_turn_id IS NULL OR json_extract(i.payload_json, '$.inputIntent') IN ('turn_start', 'queued_turn')
+               OR json_extract(i.payload_json, '$.messageId') = json_extract(r.payload_json, '$.userMessageId'))
+        WHERE a.thread_id = ? AND (a.attempt_ordinal = 1 OR json_extract(a.payload_json, '$.reason') = 'steering_restart')
+          AND a.run_id IN (
+              SELECT run_id FROM orchestration_v2_projection_run_attempts
+              WHERE thread_id = ? AND json_extract(payload_json, '$.reason') = 'steering_restart'
+          )
+    """, (thread, thread))
+    starts = {}
+    for run, attempt, kind, item, raw_message, sender, prompt in rows:
+        message = _message_id(kind, item, raw_message)
+        attempts = starts.setdefault(run, {})
+        if attempt in attempts or not message:
+            raise Unavailable("T3 could not identify the input for a restarted attempt.")
+        attempts[attempt] = (message, sender, prompt)
+    return starts
+
+
+def _turn_inputs(db: sqlite3.Connection, turn: Turn, openings: set[str]) -> tuple[str | None, tuple[str, ...]]:
     rows = db.execute("""
         SELECT type, json_extract(payload_json, '$.inputIntent'), json_extract(payload_json, '$.messageId'),
                json_extract(payload_json, '$.id'), CASE type
@@ -256,10 +305,10 @@ def _turn_inputs(db: sqlite3.Connection, turn: Turn) -> tuple[str | None, tuple[
     """, (turn.thread, turn.run, turn.provider_turn))
     prompt = None
     inline = []
-    for kind, intent, message, item, text in rows:
-        # A task notification can open a run. Its turn item encodes the message ID.
-        if kind == "notification" and item and item.startswith("turn-item:message:"):
-            message = unquote(item.removeprefix("turn-item:message:"))
+    for kind, intent, raw_message, item, text in rows:
+        message = _message_id(kind, item, raw_message)
+        if message in openings and message != turn.opening_message:
+            continue
         if intent in ("turn_start", "queued_turn") or (message and message == turn.opening_message):
             prompt = text
         elif kind == "notification" or intent in ("steer", "promoted_queued_to_steer"):
@@ -311,6 +360,7 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
     """, (thread,))}
     turns = []
     prior_inputs = {}
+    restarts = _restart_inputs(db, thread)
     for *fields, completed, run_status, attempt_status, reported, opening in rows:
         if not completed:
             raise Pending("A T3 run is still active.")
@@ -320,14 +370,22 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
             continue
         if not (turn.driver and turn.session and turn.native_turn and turn.start and turn.end):
             raise Unavailable("A T3 run has no complete native binding.")
+        attempts = restarts.get(turn.run, {})
+        if attempts:
+            index = max((i for i in attempts if i <= turn.attempt), default=None)
+            if index is None:
+                raise Unavailable("T3 could not verify the original message before a restart.")
+            message, sender, opening = attempts[index]
+            turn = replace(turn, opening_message=message, sender_thread=sender)
+        openings = {row[0] for row in attempts.values()}
         if turn.driver == "antigravity":
             # ACP records every delivery as USER_INPUT. T3 increments the ordinal only for new turns.
-            prompt, inline = _turn_inputs(db, turn)
+            prompt, inline = _turn_inputs(db, turn, openings)
             prior = prior_inputs.get(turn.session, 0)
             turn = replace(turn, opening_prompt=prompt, prior_inline_inputs=prior, inline_inputs=inline)
             prior_inputs[turn.session] = prior + len(inline)
         elif turn.driver == "claudeAgent" or turn.provider_turn in compactions:
-            inline = _turn_inputs(db, turn)[1] if turn.status in STOPPED else ()
+            inline = _turn_inputs(db, turn, openings)[1] if turn.status in STOPPED else ()
             turn = replace(turn, opening_prompt=opening, inline_inputs=inline, compacted=turn.provider_turn in compactions)
         usage = json.loads(reported) if reported else {}
         tokens = None
