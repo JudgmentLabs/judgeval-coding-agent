@@ -144,7 +144,7 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
     """, (thread,))
 
 
-def _delivery(db: sqlite3.Connection, sender: str, link: Link) -> Link | None:
+def _delivery(db: sqlite3.Connection, sender: str, link: Link, provider_runs: set[tuple[str, str]]) -> Link | None:
     # T3 moves a queued input to the active run if the user promotes it to a steer.
     targets = db.execute("""
         SELECT run_id, provider_turn_id, json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.inputIntent')
@@ -154,12 +154,13 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link) -> Link | None:
           AND json_extract(payload_json, '$.messageId') = ?
           AND json_extract(payload_json, '$.senderThreadId') = ?
     """, (link.child, link.child_run, link.transport, link.message, sender)).fetchall()
-    if link.transport == "queued" and not any(row[3] == "promoted_queued_to_steer" for row in targets):
-        canceled = db.execute("""
-            SELECT 1 FROM orchestration_v2_projection_runs
-            WHERE thread_id = ? AND run_id = ? AND status = 'cancelled'
+    # T3 can accept a message and then stop the run before the provider starts.
+    promoted = any(row[3] == "promoted_queued_to_steer" for row in targets)
+    if (link.child, link.child_run) not in provider_runs and not promoted:
+        state = db.execute("""
+            SELECT status FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?
         """, (link.child, link.child_run)).fetchone()
-        if canceled:
+        if state and state[0] in STOPPED:
             return None
     if len(targets) != 1:
         raise Unavailable("T3 could not confirm the message recipient.")
@@ -176,6 +177,7 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
     # A peer can start a new task under the original parent. Only the actual send owns this link.
     links = []
     seen = set()
+    provider_runs = {(turn.thread, turn.run) for turn in turns}
     tools = {prefix + name: name for prefix in ("t3-code.", "t3-code-direct.", "mcp__t3-code__", "mcp_t3-code_")
              for name in ("delegate_task", *SEND_TOOLS, "tool_call")}
     for thread in sorted(threads):
@@ -221,13 +223,21 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
             if not link or link.child != child:
                 raise Unavailable("The T3 message does not match the child task.")
             sent = replace(link, provider_turn=turn, call_id=call, child_run=run, message=message, transport=result.get("delivery"))
-            confirmed = _delivery(db, thread, sent)
+            confirmed = _delivery(db, thread, sent, provider_runs)
             if confirmed:
                 links.append(confirmed)
     # T3 can record a follow-up task under the original parent without a matching tool.
     launched = {link.child for link in links if not link.message}
     resumed = {(turn.thread, turn.delegated_task) for turn in turns if turn.delegated_task}
-    return links + [link for link in tasks.values() if link.child not in launched and (link.child, link.task) not in resumed]
+    for link in tasks.values():
+        if link.child in launched or (link.child, link.task) in resumed:
+            continue
+        # A canceled launch can have no provider turn. Never use the next peer run as its target.
+        first = db.execute("""
+            SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal LIMIT 1
+        """, (link.child,)).fetchone()
+        links.append(replace(link, child_run=first[0]) if first else link)
+    return links
 
 
 def _antigravity_inputs(db: sqlite3.Connection, turn: Turn) -> tuple[str | None, tuple[str, ...]]:

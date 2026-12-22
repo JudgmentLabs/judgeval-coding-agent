@@ -355,6 +355,10 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(child)["agent.t3.sender_agent_id"], "review")
         canceled, = [attrs(s) for s in spans if attrs(s).get("agent.t3.task_status") == "cancelled"]
         self.assertNotIn("judgment.link.target_span_id", canceled)
+        # The task alone must not claim the peer run if T3 omitted the launch tool.
+        self.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE type='dynamic_tool' "
+                        "AND json_extract(payload_json,'$.output.taskId')='other-launch'")
+        self.assertIn("Preview", self.trace("--dry-run"))
 
     def test_wrapped_peer_send_starts_a_turn_even_with_a_bound_provider_turn(self):
         self.peer()
@@ -393,6 +397,19 @@ class T3Test(unittest.TestCase):
         self.trace()
         self.assertEqual(len(agents(self.sink.spans())), 2)
         self.assertNotIn("agent.t3.message_id", self.sink.text())
+
+    def test_peer_run_that_failed_before_the_provider_started_has_no_delivery(self):
+        self.add("runs", "main", "failed", 2, END, "failed", '{"userMessageId":"note"}')
+        self.add("turn_items", "main", "failed", None, "user_message", None, "completed",
+                 json.dumps({"messageId": "note", "senderThreadId": "review"}))
+        self.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code-direct.t3_thread_send", "nativeItemRef": {"nativeId": "send", "strength": "strong"},
+            "output": {"threadId": "main", "runId": "failed", "messageId": "note", "delivery": "started"},
+        }))
+        self.trace()
+        self.assertEqual(len(agents(self.sink.spans())), 2)
+        send, = [s for s in self.sink.spans() if attrs(s).get("gen_ai.tool.call.id") == "send"]
+        self.assertNotIn("judgment.link.target_span_id", attrs(send))
 
     def test_antigravity_notification_can_start_a_turn(self):
         self.thread("planner", "antigravity")
