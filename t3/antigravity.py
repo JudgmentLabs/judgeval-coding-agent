@@ -72,6 +72,7 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Tu
     tools = {tool.call_id: tool for tool in turn.tools} if isinstance(turn, Turn) else {}
     results = {i for i, row in steps.items() if row.get("type") == "GENERIC" and row.get("source") == "MODEL"}
     ready = seed["ts"]
+    closed = milliseconds(turn.end) if turn else None
     for i, row in steps.items():
         if (row.get("type"), row.get("source")) not in (("PLANNER_RESPONSE", "MODEL"), ("ERROR_MESSAGE", "SYSTEM")):
             continue
@@ -82,8 +83,13 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Tu
             continue
         # ACP timestamps mark step starts and can round down to the previous second.
         when = max(ready, milliseconds(row["created_at"]))
-        following = steps.get(i + 1, {}).get("created_at")
-        end = milliseconds(following) if following else milliseconds(turn.end) if turn else when
+        following = steps.get(i + 1, {})
+        end = milliseconds(following["created_at"]) if following else closed or when
+        # A notice can arrive long after the last request. An idle child can have no T3 end time.
+        if closed is not None and when <= closed:
+            end = min(end, closed)
+        elif following.get("type") == "SYSTEM_MESSAGE":
+            end = when
         first = i
         while first > first_step and steps.get(first - 1, {}).get("type") == "SYSTEM_MESSAGE":
             first -= 1
@@ -124,7 +130,7 @@ class Child:
     parent: str
     requests: deque[tuple[str, str | None, dict]]
     name: str | None = None
-    awaiting_reply: bool = False
+    unanswered: tuple[dict, ...] = ()
 
 
 def _launch(brain: Path, child: str, parent: str) -> Child:
@@ -149,7 +155,7 @@ def _launch(brain: Path, child: str, parent: str) -> Child:
         notices.clear()
         request[index] = row
     # Several deliveries can share a reply. Only the notices after the final call remain here.
-    return Child(log, parent, requests, awaiting_reply=any(ag._trusted_message(row) for row in notices.values()))
+    return Child(log, parent, requests, unanswered=tuple(notices.values()))
 
 
 def _child_calls(group, brain, seed, links, children, tasks):
@@ -196,14 +202,21 @@ def _child_calls(group, brain, seed, links, children, tasks):
     return active
 
 
-def _notices_before(rows, index, policy):
-    notices = []
-    while index and rows[index - 1].get("type") == "SYSTEM_MESSAGE":
-        index -= 1
-        if ag._trusted_message(rows[index]):
-            text = rows[index]["content"]
-            notices.append(ag._task_message(text, policy)[0] if policy else text)
-    return notices[::-1]
+def _notices_before(rows, end):
+    start = end
+    while start and rows[start - 1].get("type") == "SYSTEM_MESSAGE":
+        start -= 1
+    return rows[start:end]
+
+
+def awaiting_reply(notices, end: str) -> bool:
+    # Only an active task must answer its notices. A later wake can add a new call.
+    return any(ag._trusted_message(row) and milliseconds(row["created_at"]) <= milliseconds(end) for row in notices)
+
+
+def _messages_before(rows, index, policy):
+    texts = [row["content"] for row in _notices_before(rows, index) if ag._trusted_message(row)]
+    return [ag._task_message(text, policy)[0] for text in texts] if policy else texts
 
 
 def _inline_messages(rows, inline, events, policy):
@@ -216,7 +229,7 @@ def _inline_messages(rows, inline, events, policy):
         received = []
         while inline and inline[0]["step_index"] < int(event["message_id"]):
             notice = inline.pop(0)
-            received.extend(_notices_before(rows, notice["step_index"], policy))
+            received.extend(_messages_before(rows, notice["step_index"], policy))
             received.append(notice["content"])
         if received:
             event["received"] = received + event.get("received", [])
@@ -255,6 +268,10 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], childre
 
     prepared, policies = ag.enrich_antigravity_events(group, rules=rules, prior=prior)
     for event in prepared:
+        if event.get("received") and not event.get("agent_id"):
+            first = rows[int(event["message_id"])]
+            if milliseconds(first["created_at"]) > milliseconds(turn.end):
+                event["post_turn_wake"] = True
         if event["event"] == "subagent_start":
             child = children[event["agent_id"]]
             child.name = event.get("agent_name") or child.name
@@ -262,8 +279,8 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], childre
                 event["agent_name"] = child.name
     # A notice between turns belongs to the request after the next prompt.
     policy = policies.get("")
-    prepared[0]["received"] = _notices_before(rows, start, policy)
+    prepared[0]["received"] = _messages_before(rows, start, policy)
     _inline_messages(rows, inline, prepared, policy)
-    if turn.status not in STOPPED and (inline or (end == len(rows) and _notices_before(rows, end, None))):
+    if turn.status not in STOPPED and (inline or (end == len(rows) and awaiting_reply(_notices_before(rows, end), turn.end))):
         raise Unavailable("Antigravity has no reply to an in-turn message yet.")
     return prepared

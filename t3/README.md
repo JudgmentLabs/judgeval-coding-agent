@@ -82,14 +82,15 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - Sanitized capture can include prompts, instructions, definitions, and tool results. Environment rules can only see variables available to the exporter.
 - Metadata mode omits the text that Conversation View needs. The exporter can omit a text-only call if the provider supplies no token counts.
 - Every provider session must permit capture. Each separate worktree needs its own matching `.judgment/tracing.json`. A missing transcript, uncertain link, or conflicting token total blocks the tree.
-- The adapter checks token totals when T3 reports complete usage for the main agent. Codex can include compaction in its totals. A compaction does not add a conversation message.
+- The adapter checks token totals when T3 reports complete usage for the main agent. Codex can include compaction in its totals. A compaction does not add a conversation message. An unmatched Claude prompt between turns defers export.
 - A stopped child without model calls adds no conversation. The watcher checks for a completion record in each completed Codex turn. For Claude and Antigravity, it checks the last request of each agent across turns. A later turn can resume a child after a tool request.
 - The watcher also waits for a reply to a delivered child message or an Antigravity input within an active turn. Several messages can share one reply. A stopped agent can leave a message unanswered.
 - Antigravity can deliver a notice between turns. The next model input includes the notice before the new prompt. Task results use the project rules for the original command.
+- A notice after an Antigravity turn closes does not block the tree. The watcher checks the native logs for later replies. T3 can exclude those replies from its token totals. The export keeps their native usage.
 - For reconstructed input, the adapter keeps up to 1 MiB of earlier messages per agent. It removes the oldest whole turns first. If the latest turn alone exceeds this limit, it keeps the last complete messages that fit. Each retained tool result stays with its request. The original calls stay in the trace.
 - `agent.t3.earlier_turns_omitted` counts the whole turns outside that window. `agent.t3.earlier_messages_omitted` counts the messages removed from a partially retained turn. If the last reply alone exceeds the limit, the next input can start without earlier context.
 - A billed Codex attempt without a reply keeps its usage and has error status with `error.type=IncompleteResponse`. The adapter adds no assistant message. Encrypted task text appears as `[encrypted]`.
 - The watcher retries deferred exports. After a restart, select an older thread explicitly to resume it. The default receipt directory is `~/.local/state/judgment/t3/`.
 - The exporter splits a batch if Judgment returns HTTP 413. If one span still exceeds the limit, the watcher stops exports for that thread. Other threads continue. Check the request size before you retry with `--thread`.
-- A receipt prevents a second upload of the same turn. A follow-up updates the T3 root and adds only new turns. The first sanitized user label stays with the session.
+- A receipt prevents a second upload of the same call. An Antigravity receipt also stores span IDs. A late reply updates the agent and T3 root spans. The first sanitized user label stays with the session.
 - A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.

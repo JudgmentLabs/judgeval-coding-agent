@@ -197,12 +197,16 @@ def _codex_events(seed: dict, path: Path, turn: Turn, cwd: Path) -> list[dict]:
 
 
 def _usage_matches(turn: Turn, models: list[dict], path: Path) -> bool:
-    usage = [model.get("usage") or {} for model in models]
-    inputs = sum(item.get("input_tokens", 0) for item in usage)
-    if turn.driver != "codex":
-        inputs += sum(item.get("cache_read_input_tokens", 0) + item.get("cache_creation_input_tokens", 0)
-                      for item in usage)
-    outputs = sum(item.get("output_tokens", 0) for item in usage)
+    inputs = outputs = 0
+    for index, model in enumerate(models):
+        # A native notice after the T3 turn closed can start a new request outside its token totals.
+        if index and model.get("post_turn_wake") and turn.tokens == (inputs, outputs):
+            return True
+        usage = model.get("usage") or {}
+        inputs += usage.get("input_tokens", 0)
+        if turn.driver != "codex":
+            inputs += usage.get("cache_read_input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
+        outputs += usage.get("output_tokens", 0)
     if turn.tokens == (inputs, outputs):
         return True
     if turn.driver != "codex":
@@ -232,7 +236,11 @@ def _claude_prompts(path: Path, turn: Turn, stops: dict) -> list[dict]:
         if row.get("sessionId") != turn.session:
             break
         if claude._is_prompt(row) and row.get("promptId") and not row.get("queueTranscriptOnly") and not row.get("isMeta"):
-            if row["promptId"] in stops or (prompts and (claude._timestamp_ms(row) or 0) < milliseconds(turn.start)):
+            if row["promptId"] in stops:
+                break
+            if prompts and (claude._timestamp_ms(row) or 0) < milliseconds(turn.start):
+                if stops:
+                    raise Unavailable("Claude has an unmatched prompt between T3 turns.")
                 break
             prompts[row["promptId"]] = row
         current = row.get("parentUuid")
@@ -362,9 +370,10 @@ def _check_responses(turn: Turn, events: list[dict], session: Session) -> None:
     if children - last.keys() - stopped:
         raise Unavailable("A native child has no complete model records.")
     if turn.driver == "antigravity":
+        ends = {agent.session: agent.end for agent in turn.agents}
         for child in children - stopped:
             task = session.children[child]
-            if not task.requests and task.awaiting_reply:
+            if not task.requests and antigravity.awaiting_reply(task.unanswered, ends.get(child, turn.end)):
                 raise Unavailable("An Antigravity child has no reply to its last message yet.")
     if "" not in last and "" not in stopped:
         raise Unavailable("The native turn has no complete model records.")

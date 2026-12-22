@@ -94,7 +94,35 @@ def _check_sessions(cwd: Path, turns: list[store.Turn], options: dict, sessions:
         raise store.Unavailable("A native plugin already owns a session in this tree.")
 
 
-def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -> int:
+def _sent_turns(receipts: dict[store.Turn, Path], policy: str) -> dict[store.Turn, set[str]]:
+    sent = {}
+    for turn, path in receipts.items():
+        if path.exists():
+            destination, _, identifiers = path.read_text().partition("\n")
+            if destination != policy or (turn.driver == "antigravity" and not identifiers):
+                raise store.Unavailable("A turn uses another T3 session, destination, capture policy, or trace format.")
+            sent[turn] = set(identifiers.splitlines())
+    return sent
+
+
+def _new_receipts(groups: dict, sent: dict, policy: str) -> dict[store.Turn, str]:
+    # Antigravity can append calls after the T3 turn closes. Keep span IDs, never transcript text.
+    pending = {}
+    for turn, body in groups.items():
+        if turn.driver != "antigravity":
+            if turn not in sent:
+                pending[turn] = policy
+            continue
+        ids = {s["spanId"] for s in export.trace_spans(body)}
+        previous = sent.get(turn, set())
+        if not previous <= ids:
+            raise store.Unavailable("An exported Antigravity turn lost a recorded span.")
+        if ids != previous:
+            pending[turn] = "\n".join([policy, *sorted(ids)])
+    return pending
+
+
+def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, watched: dict | None = None) -> int:
     options, creds = _settings(cwd, preview)
     environment = (home / "userdata/environment-id").read_text().strip()
     if not environment:
@@ -116,29 +144,36 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -
     folder = optin.state_dir() / "t3"
     with contextlib.nullcontext() if preview else _lock(folder):
         # Key receipts by native identity so an overlapping subtree cannot claim the same turn.
-        pending = {}
-        for turn in turns:
-            receipt = folder / spans._ident(32, turn.driver, turn.session, turn.native_turn)
-            if receipt.exists():
-                if receipt.read_text() != policy:
-                    raise store.Unavailable("A turn uses another T3 session, destination, capture policy, or trace format.")
-                if not preview:
-                    continue
-            pending[turn] = receipt
-        if not pending:
-            return 0
+        receipts = {turn: folder / spans._ident(32, turn.driver, turn.session, turn.native_turn) for turn in turns}
+        sent = _sent_turns(receipts, policy)
+        if preview:
+            sent.clear()
+        if len(sent) == len(turns):
+            if not any(sent.values()):
+                return 0
+            # Antigravity can wake after T3 closes a turn. Rebuild only if a verified log changed.
+            if watched and root in watched:
+                checked, paths = watched[root]
+                if all(path.stat().st_mtime_ns < checked for path in paths):
+                    return 0
+        started = time.time_ns()
         sessions = store.session_ids(turns)
         _check_sessions(cwd, turns, options, sessions)
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
-        groups, children = export.build(home, cwd, session, turns, links, options, creds, user)
-        sessions.update(children)
+        groups, logs = export.build(home, cwd, session, turns, links, options, creds, user)
+        sessions.update(logs)
+        pending = _new_receipts(groups, sent, policy)
+        if not pending:
+            if watched is not None:
+                watched[root] = started, tuple(logs.values())
+            return 0
         conversations = {
             export.field(s, "gen_ai.conversation.id")
             for body in groups.values() for s in export.trace_spans(body)
             if export.field(s, "judgment.span_kind") == "llm"
         }
-        payload = export.thread_trace(groups, set(pending))
+        payload = export.thread_trace(groups, set(pending), set().union(*sent.values()))
         group = export.trace_spans(payload)
         calls = sum(export.field(s, "judgment.span_kind") == "llm" for s in group)
         if _settings(cwd, preview) != (options, creds):
@@ -148,8 +183,10 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -
             if not label.exists():
                 flush._private_write(label, export.field(group[-1], "judgment.customer_user_id"))
             _send(folder, payload, creds)
-            for receipt in pending.values():
-                flush._private_write(receipt, policy)
+            for turn, record in pending.items():
+                flush._private_write(receipts[turn], record)
+            if watched is not None and logs:
+                watched[root] = started, tuple(logs.values())
         verb = "Preview" if preview else "Sent"
         drivers = ", ".join(sorted({turn.driver for turn in pending}))
         print(f"{verb} {drivers} · model calls {calls} · conversations in trace {len(conversations)} · "
@@ -180,6 +217,7 @@ def main() -> int:
         print("Watching T3 Code. Press Ctrl+C to stop.", flush=True)
         warnings = {}
         oversized = set()
+        watched = {}
         while True:
             if _settings(cwd, False) != settings:
                 raise store.Unavailable("The Judgment settings changed. Restart the T3 command.")
@@ -188,7 +226,7 @@ def main() -> int:
                 if thread in oversized:
                     continue
                 try:
-                    collect(db, home, cwd, project, thread, False)
+                    collect(db, home, cwd, project, thread, False, watched)
                     warnings.pop(thread, None)
                 except store.Pending:
                     continue

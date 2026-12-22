@@ -530,6 +530,58 @@ class T3Test(unittest.TestCase):
         self.assertIn("Ready", self.sink.text())
         self.assertNotIn("Internal metadata", self.sink.text())
 
+    def test_idle_notice_does_not_extend_the_last_call_or_block_other_agents(self):
+        self.peer()
+        log = self.antigravity_log("counter", [
+            request("Remember 17"), response("17"), request("Add four"), response("21"),
+            notice("system", "Check the count"),
+        ])
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        rows[-1]["created_at"] = iso(START + 60_000)
+        write_log(log, rows)
+        self.assertIn("conversations in trace 3", self.trace())
+        _, last = [s for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(last["endTimeUnixNano"], str((START + 6000) * 1_000_000))
+        self.assertNotIn("Check the count", self.sink.text())
+
+    def test_antigravity_late_reply_after_a_receipt_adds_only_the_new_call(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        usage = {"usageStatus": "complete", "usageScope": "main_agent", "inputTokens": 20, "outputTokens": 2}
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET payload_json=json_set(payload_json, '$.turnTokenUsage', json(?)) "
+                        "WHERE thread_id='planner'", (json.dumps(usage),))
+        rows = [request("Count"), dict(response("17"), input_tokens=20, output_tokens=2)]
+        log = self.antigravity_log("planner", rows)
+        self.trace(thread="planner")
+        first = self.sink.spans()
+        saved = [json.loads(line) for line in log.read_text().splitlines()]
+        saved.append(dict(notice("system", "Add four"), step_index=2, created_at=iso(START + 7000)))
+        write_log(log, saved)
+        self.assertIn("No new turns", self.trace(thread="planner"))
+        saved.append(dict(response("21"), step_index=3, created_at=iso(START + 8000), input_tokens=32, output_tokens=2))
+        write_log(log, saved)
+        self.assertIn("model calls 1", self.trace(thread="planner"))
+        self.assertIn("No new turns", self.trace(thread="planner"))
+        added = self.sink.spans()[len(first):]
+        call, = [s for s in added if s["name"] == "gemini-4-carbon-high"]
+        self.assertNotIn(call["spanId"], {s["spanId"] for s in first})
+        self.assertEqual(call["parentSpanId"], agents(first)[0]["spanId"])
+        self.assertIn("Add four", attrs(call)["judgment.input"])
+        self.assertIn("21", attrs(call)["judgment.output"])
+        self.assertNotIn("Add four", self.box.state_text())
+
+    def test_antigravity_cannot_replace_a_call_after_a_receipt(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        rows = [request("Start"), response("Waiting"), notice("system", "Check again"), response("Done")]
+        self.antigravity_log("planner", rows)
+        self.trace(thread="planner")
+        self.antigravity_log("planner", rows[:2])
+        self.assertIn("lost a recorded span", self.trace(thread="planner", success=False))
+        self.antigravity_log("planner", rows)
+        self.assertIn("No new turns", self.trace(thread="planner"))
+        self.assertEqual(len(self.sink.requests), 1)
+
     def background_task(self):
         self.thread("job", "antigravity")
         self.turn("job", "antigravity", "job:turn:1")
@@ -732,6 +784,21 @@ class T3Test(unittest.TestCase):
         history = json.loads(calls[2]["judgment.input"])
         self.assertEqual([m["parts"][0]["content"] for m in history[-2:]], ["17", "Add four"])
         self.assertIn("21", calls[-1]["judgment.output"])
+
+    def test_claude_cannot_skip_a_prompt_between_t3_turns(self):
+        self.turn("review", "claudeAgent", "next", ordinal=2)
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET started_at=?, completed_at=? WHERE provider_turn_id='review2'",
+                        (iso(START + 12000), iso(START + 16000)))
+        claude_transcript(self.claude, "review", "wake", "Add four", START + 7000, "plus", "add", "ok", "21")
+        claude_transcript(self.claude, "review", "more", "Double it", START + 12500, "mul", "times", "ok", "42")
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        rows[4].update(cwd=str(self.box.project), parentUuid="final")
+        rows[7].update(uuid="wake-end", parentUuid=rows[4]["uuid"])
+        rows[8].update(cwd=str(self.box.project), parentUuid="wake-end")
+        rows[-1].update(uuid="next", parentUuid=rows[8]["uuid"])
+        write_log(self.claude, rows)
+        self.assertIn("unmatched prompt", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
 
     def test_claude_task_notice_belongs_to_the_original_prompt(self):
         rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
@@ -964,6 +1031,23 @@ class T3Test(unittest.TestCase):
         self.antigravity_log(child, rows + [response("Confirmed")])
         self.assertIn("model calls 5", self.trace(thread="boss"))
         self.assertIn("Confirm the count", self.sink.text())
+
+    def test_antigravity_idle_child_can_reply_after_the_first_export(self):
+        child, _ = self.unbound_antigravity_child()
+        log = self.antigravity_log(child, [notice("boss", "Count"), response("17")])
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        rows.append(dict(notice("system", "Check again"), step_index=2, created_at=iso(START + 8000)))
+        write_log(log, rows)
+        self.assertIn("model calls 3", self.trace(thread="boss"))
+        rows.append(dict(response("Confirmed"), step_index=3, created_at=iso(START + 10000)))
+        write_log(log, rows)
+        self.assertIn("model calls 1", self.trace(thread="boss"))
+        self.assertIn("No new turns", self.trace(thread="boss"))
+        first, last = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"
+                       and attrs(s)["judgment.agent_id"] == child]
+        self.assertEqual(first["gen_ai.conversation.id"], last["gen_ai.conversation.id"])
+        self.assertEqual(last["agent.t3.parent_conversation_id"], "boss")
+        self.assertIn("Check again", last["judgment.input"])
 
     def test_stopped_antigravity_child_without_a_provider_binding_keeps_its_request(self):
         child, _ = self.unbound_antigravity_child()

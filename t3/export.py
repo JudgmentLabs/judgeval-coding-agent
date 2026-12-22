@@ -164,8 +164,8 @@ def _attribute_calls(group: list[dict]) -> None:
             span["attributes"].extend(a for a in owner["attributes"] if a["key"] in agent_keys)
 
 
-def thread_trace(turns: dict[Turn, dict], pending: set[Turn]) -> dict:
-    """Send new turns and refresh only the host span when a thread resumes."""
+def thread_trace(turns: dict[Turn, dict], pending: set[Turn], sent: set[str] | None = None) -> dict:
+    """Send new calls and refresh the spans that contain them."""
     first = next(iter(turns))
     payload = turns[first]
     groups = {turn: trace_spans(body) for turn, body in turns.items()}
@@ -174,6 +174,7 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn]) -> dict:
     coordinator = [group[-1] for turn, group in groups.items() if turn.thread == first.thread]
     root = coordinator[0]
     trace_id = root["traceId"]
+    revision = sum(len(group) for group in groups.values())
     host = spans._span(
         trace_id=trace_id, span_id=spans._ident(16, trace_id, "host"), parent=None, name="T3 Code",
         start_ms=min(milliseconds(turn.start) for turn in turns),
@@ -183,19 +184,26 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn]) -> dict:
             ("judgment.customer_user_id", field(root, "judgment.customer_user_id")),
             ("judgment.input", field(root, "judgment.input")),
             ("judgment.output", field(coordinator[-1], "judgment.output")),
-            ("judgment.update_id", len(turns)),
+            ("judgment.update_id", revision),
         ]),
     )
     # T3 can finish a launch before the child returns. Keep the actual tool and agent intervals.
+    additions = []
     for turn, group in groups.items():
         group[-1]["parentSpanId"] = host["spanId"]
         if turn in pending:
             _attribute_calls(group)
+            for span in group:
+                if sent and span["spanId"] in sent:
+                    if field(span, "judgment.span_kind") != "agent":
+                        continue
+                    span["attributes"].append(spans._attr("judgment.update_id", revision))
+                additions.append(span)
     spans._contain([group[-1] for group in groups.values()] + [host])
     for attr in payload["resourceSpans"][0]["resource"]["attributes"]:
         if attr["key"] in ("service.name", "agent.harness"):
             attr["value"]["stringValue"] = "t3-code"
-    trace_spans(payload)[:] = [s for turn, group in groups.items() if turn in pending for s in group] + [host]
+    trace_spans(payload)[:] = additions + [host]
     return payload
 
 
@@ -223,7 +231,7 @@ def _failed_calls(events: list[dict], group: list[dict]) -> None:
 
 
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
-          config: dict, creds: dict, user: str) -> tuple[dict[Turn, dict], set[str]]:
+          config: dict, creds: dict, user: str) -> tuple[dict[Turn, dict], dict[str, Path]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
     trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
@@ -235,6 +243,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     secrets = redact.env_secrets(api_key=creds.get("JUDGMENT_API_KEY", ""))
     index = {}
     result = {}
+    logs = {}
     children = providers.codex_children(turns, cwd)
     sessions = defaultdict(providers.Session)
     for turn in turns:
@@ -245,6 +254,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         session_state = sessions[turn.driver, turn.session]
         events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
                                   links, session_state)
+        if turn.driver == "antigravity":
+            logs[turn.session] = Path(events[0]["transcript_path"])
         keys = {turn_key(e) for e in events if e["event"] == "turn_start"}
         if not keys.isdisjoint(index):
             raise Unavailable("More than one T3 turn refers to the same native turn.")
@@ -303,4 +314,6 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         raise Unavailable("Antigravity has an unmatched child request.")
     _connect(result, links)
     # ACP can identify a native child before T3 records its provider thread.
-    return result, {child for state in sessions.values() for child in state.children}
+    for state in sessions.values():
+        logs.update((child, task.path) for child, task in state.children.items())
+    return result, logs
