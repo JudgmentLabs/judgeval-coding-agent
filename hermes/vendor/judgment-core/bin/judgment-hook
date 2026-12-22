@@ -2,7 +2,7 @@
 # Record one agent event and return. Routing and export happen later, in the flusher.
 # Always exits 0. A failure here must not stop the agent.
 #
-#   judgment-hook --map FILE --event NAME --block claude|codex|cursor
+#   judgment-hook --map FILE --event NAME --block claude|codex|cursor|antigravity
 #                                  map the agent's payload with one jq
 #   judgment-hook --raw            an event the extension already prepared (Pi)
 
@@ -31,9 +31,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-# Cursor blocks the action when a permission hook prints nothing or invalid JSON.
-# Answer allow on every exit, even when tracing is off or this script fails.
-if [ "$BLOCK" = "cursor" ]; then
+if [ "$BLOCK" = "antigravity" ]; then
+  # A native plugin hook must return a JSON object even if the project does not trace.
+  trap 'printf "%s\n" "{}"; exit 0' EXIT
+elif [ "$BLOCK" = "cursor" ]; then
+  # Cursor blocks an action when its permission hook prints nothing or invalid JSON.
   case $EVENT_NAME in
     preToolUse|subagentStart) trap 'printf "%s\n" "{\"permission\":\"allow\"}"; exit 0' EXIT INT TERM ;;
     sessionStart)
@@ -54,8 +56,11 @@ payload=$(cat) || exit 0
 if command -v jq >/dev/null 2>&1; then
   route=$(jq -ers --arg block "$BLOCK" '
     select(length == 1) | .[0] | select(type == "object")
-    | (if $block == "cursor" then [.cwd // .workspace_roots[0] // "", .parent_conversation_id // .conversation_id // .session_id]
+    | (if $block == "antigravity" then [.cwd, .rootConversationId // .conversationId]
+       elif $block == "cursor" then [.cwd // .workspace_roots[0] // "", .parent_conversation_id // .conversation_id // .session_id]
        else [.cwd // "", .session_id] end)
+    # A workspace-free Antigravity hook runs in the plugin directory.
+    | select($block != "antigravity" or .[0] != "")
     | select(all(.[]; type == "string" and (test("[[:cntrl:]]") | not)) and .[1] != "")
     | .[]' <<JUDGMENT_ROUTE
 $payload

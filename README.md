@@ -11,7 +11,7 @@
 
 ## Trace your coding agents in Judgment
 
-Claude Code, Codex, Cursor, Pi and Hermes Agent sessions, one trace per turn.
+Trace Antigravity, Claude Code, Codex, Cursor, Pi, and Hermes Agent sessions. Each turn has one trace.
 
 [![Docs](https://img.shields.io/badge/Documentation-orange)](https://docs.judgmentlabs.ai/documentation)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue)](LICENSE.md)
@@ -44,6 +44,7 @@ The Pi plugin requires Pi >= 0.80.5, installed with `npm install -g @earendil-wo
 
    | Agent | Install | Update | Setup page |
    | --- | --- | --- | --- |
+   | Antigravity CLI | Clone this repository. Run `agy plugin install ./antigravity` from the clone. | Update the clone and repeat the install command. | [antigravity/README.md](antigravity/README.md) |
    | Claude Code | `claude plugin marketplace add JudgmentLabs/judgeval-coding-agent`, then `claude plugin install judgment-tracing@judgment-tracing` | `claude plugin marketplace update judgment-tracing && claude plugin update judgment-tracing@judgment-tracing` | [claude-code/README.md](claude-code/README.md) |
    | Codex | `codex plugin marketplace add https://github.com/JudgmentLabs/judgeval-coding-agent.git`, then `codex plugin add judgment-tracing@judgment-tracing`, then trust the hooks when Codex starts | Automatic when a session starts | [codex/README.md](codex/README.md) |
    | Cursor | One copy command into `~/.cursor/plugins/local` | Run the copy command again | [cursor/README.md](cursor/README.md) |
@@ -76,6 +77,7 @@ Tracing is on in a directory when `.judgment/tracing.json` is in it or in a pare
 | Field | Values | What it does |
 | --- | --- | --- |
 | `enabled` | `true`, `false` | `false` turns the file off without deleting it. |
+| `environment` | string | The label in Judgment. The default is `production`. This label does not change the API URL or the project. |
 | `capture` | `sanitized`, `full`, `metadata` | `sanitized`, the default, sends prompt, response, and tool text with secrets redacted. `full` sends the text raw. `metadata` sends only names, models, token counts, cost, timing, and ids. [What gets sent](#what-gets-sent) has the details. |
 | `sessionDefault` | `on`, `off` | `off` leaves each new session untraced until you turn that session on. |
 | `redactPatterns` | regexes | More text to redact. A match becomes `[REDACTED:custom]`. When the regex starts with a group named `p`, as in `(?<p>ticket=)[0-9]+`, the text `p` matched stays before the placeholder. |
@@ -175,6 +177,7 @@ Inside an opted-in project, turn tracing on or off for the current conversation 
 
 | Agent | Command |
 | --- | --- |
+| Antigravity CLI | Use [the session command](antigravity/README.md#capture-and-limits) in a terminal with the root conversation ID. |
 | Claude Code | `/judgment:on`, `/judgment:off`, `/judgment:status` |
 | Codex | `$judgment on`, `$judgment off`, `$judgment status` |
 | Cursor | `/judgment on`, `/judgment off`, `/judgment status` |
@@ -185,11 +188,12 @@ Other conversations in the project keep the project default.
 
 ## What gets sent
 
-Each trace carries the following:
+The available fields depend on the agent and the capture mode.
 
-- The agent's name and version, the model names, token counts, cost, timing, and session and turn ids.
-- The tool names, and the name of the folder the agent runs in. The full path stays on your machine, because it holds your account name. The name is left out when the agent runs in your home folder.
-- With `capture` set to `sanitized` or `full`, the text: prompts, answers, reasoning, every model call's messages, system prompt, and tool list, tool arguments and results, and subagent tasks.
+- Traces can include agent and model names, version, token counts, cost, time, tool names, and session and turn IDs.
+- The workspace attribute uses the folder name. The sender omits this name for the home folder and in metadata mode.
+- The `sanitized` and `full` modes can include prompts, answers, reasoning, messages, tool arguments, results, and child tasks. Some agents also record system instructions and tool definitions.
+- File paths and account names can appear in messages and tool data. Add project rules for private text. See [List what to hide](#list-what-to-hide).
 
 ### Secrets are redacted by default
 

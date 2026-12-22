@@ -82,6 +82,15 @@ class AgentConversations(unittest.TestCase):
         self.assertEqual(agents["child"]["parentSpanId"], agents["parent"]["spanId"])
         self.assertEqual(attrs(agents["child"])["judgment.parent_agent_id"], "parent")
 
+    def test_a_failed_child_does_not_mark_its_parent_as_failed(self):
+        for harness in ("claude-code", "hermes"):
+            with self.subTest(harness=harness):
+                rows = [model(), model("child"), {"event": "subagent_end", "agent_id": "child", "is_error": True}]
+                spans = spans_for([{**row, "harness": harness} for row in rows])
+                [child] = [s for s in spans if attrs(s).get("judgment.agent_id") == "child"]
+                self.assertEqual(child["status"]["code"], 2)
+                self.assertNotIn("status", spans[-1])
+
     def test_missing_or_cyclic_parent_cannot_disconnect_an_agent(self):
         spans = spans_for([{"event": "subagent_start", "agent_id": a, "parent_agent_id": b}
                            for a, b in (("a", "b"), ("b", "a"), ("c", "missing"), ("d", "d"))])

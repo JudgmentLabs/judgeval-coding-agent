@@ -582,6 +582,21 @@ class HiddenCallTests(unittest.TestCase):
         py, _ = assert_parity(self, events, self.CFG)
         self.assertEqual([event["tool_input"] == self.BLANK for event in py], [True, False, True, True, False])
 
+    def test_pascal_case_path_key_aliases_match_in_both_layers(self):
+        events = [
+            tool_event("out", tool_name="view_file", tool_input={"AbsolutePath": "app/.env"}),
+            tool_event("out", tool_name="write_to_file", tool_input={"TargetFile": "app/.env.local"}),
+            tool_event("out", tool_name="grep_search", tool_input={"SearchPath": "secrets.yaml"}),
+            tool_event("out", tool_name="edit_notebook", tool_input={"NotebookPath": "app/.env"}),
+            tool_event("out", tool_name="list_dir", tool_input={"DirectoryPath": "app/.env.d"}),
+            tool_event("out", tool_name="run_command", tool_input={"CommandLine": "ls", "Cwd": "app/.env.d"}),
+        ]
+        py, _ = assert_parity(self, events, self.CFG)
+        self.assertEqual([(event["tool_input"], event["tool_output"]) for event in py], [(self.BLANK, self.BLANK)] * len(events))
+        public, _ = assert_parity(self, events, {})
+        self.assertEqual([e["tool_input"] for e in public], [e["tool_input"] for e in events])
+        self.assertTrue(all(e["tool_output"] == "out" for e in public))
+
     def test_only_the_call_is_blanked_and_it_is_recorded(self):
         secret = "Qx7Lm2Tz9Rk4" + "Wp8Hn3Vb6Yc1"
         py, _ = assert_parity(self, [

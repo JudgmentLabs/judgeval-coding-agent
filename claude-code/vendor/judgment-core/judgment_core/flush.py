@@ -49,6 +49,7 @@ from typing import Iterable
 from pathlib import Path
 
 from judgment_core import redact
+from judgment_core.antigravity_transcript import PriorTools, enrich_antigravity_events, redact_task_history
 from judgment_core.assemble import Fold, turn_key
 from judgment_core.claude_transcript import enrich_claude_events
 from judgment_core.codex_transcript import enrich_codex_events
@@ -217,7 +218,7 @@ def _messages_file(state: Path, key: str) -> Path:
     return _turn_file(state, key).with_suffix(".messages.json")
 
 
-def _set_replay(state: Path, key: str, item: dict, replay: bool, messages: list[dict] | None = None) -> None:
+def _set_replay(state: Path, key: str, item: dict, replay: bool, messages: list[dict] | dict[str, list[dict]] | None = None) -> None:
     """Record what later turns may replay of this one (REPLAY), and keep or remove its messages file to match."""
     item["replay"] = "none" if not replay else "transcript" if messages is None else "kept"
     if item["replay"] == "kept":
@@ -644,19 +645,45 @@ def _replayable(index: dict, key: str, dest: str, prepared: list[dict]) -> list[
     return redact.blank_calls(out, redact.Ruleset(()), prior=prior) if prior else out
 
 
-def _history(state: Path, index: dict, key: str, dest: str) -> list[list[dict]]:
-    """The messages each earlier turn of the same session, sent to the same project, added to the thread. Oldest first."""
+def _earlier_kept(index: dict, key: str, dest: str) -> list[tuple[int, str]]:
+    """Eligible turns in this session, oldest first."""
     harness, session, _turn = key.split("\t")
     prefix = f"{harness}\t{session}\t"
     start = int(index[key].get("start") or index[key].get("first") or 0)
-    earlier = sorted(
+    return sorted(
         (int(item.get("start") or 0), other)
         for other, item in index.items()
         if other != key and other.startswith(prefix) and item.get("replay") == "kept" and item.get("dest") == dest and int(item.get("start") or 0) < start
     )
-    turns: list[list[dict]] = []
-    budget = HISTORY_BYTES
-    skipped = 0
+
+
+def _task_lookup(state: Path, index: dict, key: str, dest: str) -> PriorTools:
+    """Read earlier tool hooks at most once per agent. Keep only the inputs needed to check task launches."""
+    def lookup(agent: str, steps: set[int]) -> dict[int, list[dict]]:
+        wanted = {str(step): step for step in steps}
+        found: dict[int, list[dict]] = {}
+        for _start, other in reversed(_earlier_kept(index, key, dest)):
+            for event in _read_jsonl(_turn_file(state, other)):
+                if event.get("event") not in ("tool_start", "tool") or (event.get("agent_id") or "") != agent:
+                    continue
+                step = wanted.get(event.get("message_id"))
+                if step is not None:
+                    event.pop("tool_output", None)
+                    found.setdefault(step, []).append(event)
+            if len(found) == len(wanted):
+                break
+        return found
+
+    return lookup
+
+
+def _history(state: Path, index: dict, key: str, dest: str, agents: set[str]) -> dict[str, list[list[dict]]]:
+    """Read earlier turns sent to this project. Each participating agent has its own history budget."""
+    harness = key.split("\t", 1)[0]
+    earlier = _earlier_kept(index, key, dest)
+    turns = {agent: [] for agent in agents}
+    budget = {agent: HISTORY_BYTES for agent in agents}
+    skipped = {agent: 0 for agent in agents}
     # Newest first: a long session keeps its latest turns whole and leaves out the oldest.
     for _start, other in reversed(earlier):
         try:
@@ -664,17 +691,21 @@ def _history(state: Path, index: dict, key: str, dest: str) -> list[list[dict]]:
             messages = json.loads(text)
         except (OSError, ValueError):
             continue
-        if not isinstance(messages, list):
-            continue
-        size = len(text)
-        if skipped or size > budget:
-            skipped += 1
-            continue
-        budget -= size
-        turns.append(messages)
-    turns.reverse()
-    if skipped:
-        turns.insert(0, [text_message("system", f"[{skipped} earlier turns omitted]")])
+        # A list is the original main-thread format. A map keeps each resumed child separate.
+        groups = messages if harness == "antigravity" and isinstance(messages, dict) else {"": messages}
+        for agent, group in groups.items():
+            if agent not in agents or not isinstance(group, list):
+                continue
+            size = len((text if group is messages else json.dumps(group, ensure_ascii=False)).encode("utf-8"))
+            if skipped[agent] or size > budget[agent]:
+                skipped[agent] += 1
+                continue
+            budget[agent] -= size
+            turns[agent].append(group)
+    for agent, groups in turns.items():
+        groups.reverse()
+        if skipped[agent]:
+            groups.insert(0, [text_message("system", f"[{skipped[agent]} earlier turns omitted]")])
     return turns
 
 
@@ -687,7 +718,8 @@ def _waiting(state: Path, index: dict) -> set[str]:
         if not item.get("ready"):
             continue
         arrived = max(int(item.get("stored_at") or 0), int(item.get("ready_at") or 0))
-        if item.get("update_id") is None and now - arrived < GRACE_MS:
+        # A resumed Antigravity invocation reports its tools before it reports the model response.
+        if (item.get("update_id") is None or key.startswith("antigravity\t")) and now - arrived < GRACE_MS:
             waiting.add(key)
         elif fold.running(key) and now - int(item.get("ready_at") or now) < HOLD_MS:
             waiting.add(key)
@@ -751,7 +783,6 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
                 _log(state, "drop a turn: no export stamp names one project for every event")
             continue
         try:
-            prepared = _enrich(events, index, key)
             # Transcript events carry no stamp. The hook's events say how the turn was recorded.
             capture = turn_capture(events)
             # Whether the environment the hook redacted with is the one here. Full capture redacted with none.
@@ -760,6 +791,12 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
             rs = redactor.rules(events)
             assert creds is not None
             dest = f"{creds['JUDGMENT_API_URL']} {creds['JUDGMENT_ORG_ID']} {creds['JUDGMENT_PROJECT_ID']}"
+            task_rules = {}
+            if key.startswith("antigravity\t"):
+                prior = _task_lookup(state, index, key, dest)
+                prepared, task_rules = enrich_antigravity_events(events, rules=None if capture == "full" else rs, prior=prior)
+            else:
+                prepared = _enrich(events, index, key)
             if capture != "full":
                 prepared = carry_records(events, prepared, redactor.names)
             # A request keeps its transcript input only when every earlier turn it replays may be replayed here.
@@ -782,13 +819,24 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
                 item["start"] = started
             update_id = None if item.get("update_id") is None else int(item["update_id"]) + 1
             # Rules that failed drop every text in the request, the earlier turns' included.
-            history = [] if quiet else _history(state, index, key, dest)
+            agents = {""}
+            if key.startswith("antigravity\t"):
+                agents.update(str(event["agent_id"]) for event in prepared if event.get("agent_id"))
+            histories = {} if quiet else _history(state, index, key, dest, agents)
+            context = {}
+            extra = []
+            for agent, history in histories.items():
+                # Apply today's rules to earlier messages, including turns sent in full.
+                if capture != "full":
+                    if agent in task_rules:
+                        extra.extend(redact_task_history(history, task_rules[agent]))
+                    history, found = _redact_history(history, rs, redactor)
+                    extra.extend(found)
+                context[agent] = [message for messages in history for message in messages]
             if capture != "full":
-                # Earlier turns may have been captured in full, or stored by an older build. What is replaced in them now
-                # is this request's redaction, so it joins the root's audit as field history.
-                history, extra = _redact_history(history, rs, redactor)
                 redaction = redact.turn_redaction(prepared, extra)
-            turn = build_request(prepared, update_id=update_id, history=[message for messages in history for message in messages], redaction=redaction)
+            main_history = context.pop("", [])
+            turn = build_request(prepared, update_id=update_id, history=main_history, agent_history=context, redaction=redaction)
         except (OSError, ValueError) as exc:
             # A ValueError's message can quote the transcript value it choked on.
             _log(state, f"skip a turn: {type(exc).__name__}")

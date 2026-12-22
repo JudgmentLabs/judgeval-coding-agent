@@ -365,12 +365,19 @@ def _thread_io(
             by_id[call_id] = tool
     claimed = {call["id"] for model in models for call in _calls_of(model) if call["id"]}
     # A tool run inside a claimed call, such as a Codex code-mode command, is already in that call's result.
-    pending = [tool for tool in tools if str(tool.get("tool_call_id") or "") not in claimed and str(tool.get("parent_call_id") or "") not in claimed]
+    # Antigravity reports tools before PostInvocation. A late tool must never change the previous response.
+    pending = [
+        tool for tool in tools
+        if tool.get("harness") != "antigravity"
+        and str(tool.get("tool_call_id") or "") not in claimed
+        and str(tool.get("parent_call_id") or "") not in claimed
+    ]
     pending.sort(key=lambda tool: _ms(tool, 0))
     used: set[int] = set()
     seen_calls: set[str] = set()
     history = [_user(prompt or "")]
     rendered: list[_Rendered] = []
+    deferred_results = []
 
     def _fresh(call_id: str) -> bool:
         if call_id and call_id in seen_calls:
@@ -428,9 +435,23 @@ def _thread_io(
             if tool is not None:
                 used.add(id(tool))
             response = _response(model, call["id"])
+            if response is None and model.get("harness") == "antigravity":
+                # A late result must not rewrite the input of a request that already started.
+                if tool is not None:
+                    deferred_results.append(tool)
+                continue
             if response is None:
                 response = _text(tool.get("tool_output")) if tool is not None and tool.get("tool_output") is not None else ""
             history.append(tool_message(call["id"], response))
+        if deferred_results:
+            cutoff = _stamp_start(models[index + 1], nxt) if index + 1 < len(models) else nxt
+            waiting = []
+            for tool in deferred_results:
+                if _ms(tool, 0) <= cutoff:
+                    history.append(tool_message(tool["tool_call_id"], _text(tool.get("tool_output"))))
+                else:
+                    waiting.append(tool)
+            deferred_results = waiting
     if not models:
         for tool in pending:
             call = _call_from_tool(tool)
@@ -556,14 +577,14 @@ def turn_start(events: list[dict]) -> int | None:
 
 
 class Turn(NamedTuple):
-    """One turn's trace, and the messages it added to the main thread.
+    """One trace and the messages it added. A map stores separate histories for resumable children.
 
     ``messages`` is None when the turn's llm inputs came from a transcript:
     the next turn reads its history from the transcript as well.
     """
 
     payload: dict
-    messages: list[dict] | None
+    messages: list[dict] | dict[str, list[dict]] | None
 
 
 def _conversation(role: str, text: str) -> str:
@@ -595,12 +616,12 @@ def _apply_redaction(spans: list[dict], root: dict, redaction: dict) -> None:
     root["attributes"].extend(_attrs(pairs))
 
 
-def _agent_parents(agents: dict[str, list[dict]]) -> dict[str, str]:
-    """Keep explicit parent links only when they form a tree inside this turn."""
+def _agent_parents(agents: dict[str, list[dict]], harness: str) -> dict[str, str]:
+    """Keep parent IDs without cycles. Antigravity can resume a child before its parent has a span."""
     parents: dict[str, str] = {}
     for agent, events in agents.items():
         parent = next((str(e["parent_agent_id"]) for e in events if e.get("parent_agent_id")), "")
-        if parent not in agents:
+        if not parent or (harness != "antigravity" and parent not in agents):
             continue
         ancestor = parent
         while ancestor in parents:
@@ -615,6 +636,7 @@ def build_request(
     *,
     update_id: int | None = None,
     history: list[dict] | None = None,
+    agent_history: dict[str, list[dict]] | None = None,
     redaction: dict | None = None,
 ) -> Turn | None:
     """``history`` is the messages the session's earlier turns added to the main thread, oldest first.
@@ -705,7 +727,7 @@ def build_request(
     # The session groups traces. Each independent model history needs its own stable conversation ID.
     conversations = {agent: _ident(32, "conversation", harness, session_id, agent) for agent in by_agent}
     conversations[""] = session_id
-    parents = _agent_parents(by_agent)
+    parents = _agent_parents(by_agent, harness)
     agent_spans = {agent: _ident(16, trace_id, "sub", agent) for agent in by_agent}
     starts = [_stamp_start(event, 0) for event in usable]
     ends = [_stamp_end(event, 0) for event in usable]
@@ -759,6 +781,12 @@ def build_request(
         model = _catalog_model(str(event.get("model") or ""))
         if model.lower() in _UNPRICED_MODELS and concrete_model:
             model = _catalog_model(concrete_model)
+        # Antigravity adds the effort level to the Gemini model ID. Judgment prices the base model.
+        catalog = model
+        if harness == "antigravity":
+            gemini = re.fullmatch(r"(gemini-[a-z0-9.-]+)-(?:low|medium|high|xhigh|max)", model)
+            if gemini:
+                catalog = "gemini/" + gemini.group(1)
         provider = _provider(model, harness, str(event.get("provider") or ""))
         own_prompt = _text(event.get("prompt"))
         own_output = _text(event.get("output"))
@@ -767,7 +795,7 @@ def build_request(
             ("judgment.span_kind", "llm"),
             ("judgment.session_id", session_id),
             ("gen_ai.conversation.id", conversations[agent_id]),
-            ("judgment.llm.model", model),
+            ("judgment.llm.model", catalog),
             ("judgment.llm.provider", provider),
             ("gen_ai.operation.name", "chat"),
             ("gen_ai.request.model", model),
@@ -878,13 +906,26 @@ def build_request(
             )
         )
 
+    child_messages = {}
     for agent_id, agent_events in by_agent.items():
         info = meta[agent_id]
         child_parent = agent_spans[agent_id]
         parent_agent = parents.get(agent_id, "")
         agent_models = [timed(event, "model") for event in agent_events if event.get("event") == "model"]
         agent_tools = [event for event in agent_events if event.get("event") == "tool"]
-        agent_io, _ = _thread_io(agent_models, agent_tools, info["prompt"])
+        agent_io, additions = _thread_io(agent_models, agent_tools, info["prompt"], context=(agent_history or {}).get(agent_id))
+        if harness == "antigravity":
+            if additions and agent_models:
+                child_messages[agent_id] = additions
+            # A message can reach the parent before the child reports a final answer.
+            if not info["output"]:
+                for tool in reversed(agent_tools):
+                    args = tool.get("tool_input")
+                    if tool.get("tool_name") != "send_message" or tool.get("is_error") or not isinstance(args, dict):
+                        continue
+                    if args.get("Recipient") == (parent_agent or session_id) and args.get("Message"):
+                        info["output"] = _text(args["Message"])
+                        break
         model_queue = list(agent_models)
         io_at = 0
         for index, event in enumerate(agent_events):
@@ -921,6 +962,7 @@ def build_request(
                 name=label,
                 start_ms=agent_start,
                 end_ms=agent_end,
+                error=any(event.get("is_error") for event in agent_events if event.get("event") == "subagent_end"),
                 attributes=_attrs(
                     [
                         ("judgment.span_kind", "agent"),
@@ -979,7 +1021,8 @@ def build_request(
                 }
             )
             begin = stamp
-    elif not failed and not model_events and (prompt or final or tokenized) and ((harness == "cursor" and tokenized) or (harness != "cursor" and (named or found_usage))):
+    elif (not failed and not model_events and (prompt or final or tokenized)
+          and ((harness == "cursor" and tokenized) or (harness not in ("cursor", "antigravity") and (named or found_usage)))):
         model_events = [
             {
                 "event": "model",
@@ -1091,4 +1134,6 @@ def build_request(
             }
         ]
     }
+    if child_messages and turn_messages is not None:
+        return Turn(payload, {"": turn_messages, **child_messages})
     return Turn(payload, turn_messages)

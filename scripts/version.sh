@@ -13,6 +13,7 @@ from pathlib import Path
 
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 MANIFESTS = {
+    "antigravity/plugin.json": ("version",),
     ".claude-plugin/marketplace.json": ("plugins", 0, "version"),
     "claude-code/.claude-plugin/plugin.json": ("version",),
     "codex/.codex-plugin/plugin.json": ("version",),

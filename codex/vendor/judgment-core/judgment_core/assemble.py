@@ -13,6 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from judgment_core.antigravity_transcript import bound_agents, launch_specs, wake_kind, wake_sender
 from judgment_core.codex_transcript import child_root_turn, rollout_metadata
 from judgment_core.identity import text_id
 
@@ -25,7 +26,7 @@ _EMPTY = {
     "spawn": {},  # "session\ttask path" -> spawning turn (Codex v2)
     "child": {},  # Cursor child conversation -> [parent session, parent turn, agent type]
     "task_open": {},  # Cursor session -> [turn, call id] while a Task runs
-    "bg": {},  # Cursor session -> turn a background wake belongs to
+    "bg": {},  # session -> turn that can resume after a background message
     "active": {},  # Cursor session -> current run
     "seq": {},  # Cursor session -> last minted run number
     "done": {},  # Cursor session -> last finished turn
@@ -34,6 +35,8 @@ _EMPTY = {
     "hidden": {},  # session -> true for a thread the agent app started on its own
     "seen": {},  # session -> last event time, for pruning
     "inbox": {},  # "done" -> ids (name.mtime_ns) of the inbox files the last run folded
+    "ag_calls": {},  # "session\tagent\tcall_id" -> turn (Antigravity tool call owner)
+    "ag_agents": {},  # "session\tagent" -> original launch metadata (Antigravity)
 }
 
 _KEEP_MS = 7 * 24 * 3600 * 1000
@@ -78,6 +81,10 @@ def _agent_path(event: dict) -> str:
     return "task:" + text_id(path) if isinstance(path, str) and path else ""
 
 
+def _destination(event: dict) -> list:
+    return [event.get(field) for field in ("export_url", "export_org", "export_project", "capture")]
+
+
 class Fold:
     """Route one event at a time. ``step`` returns the routed event and the turns to send."""
 
@@ -100,7 +107,7 @@ class Fold:
         old = {session for session, seen in self.s["seen"].items() if now_ms - int(seen) > _KEEP_MS}
         turns = {tuple(key.split("\t")[1:]) for key in live}
         self.s["closed"] = {key: value for key, value in self.s["closed"].items() if key in live}
-        for name in ("binds", "pending", "ended", "spawn", "codex_turns"):
+        for name in ("binds", "pending", "ended", "spawn", "codex_turns", "ag_calls"):
             self.s[name] = {key: turn for key, turn in self.s[name].items() if (key.split("\t")[0], turn) in turns}
         if old:
             for name, table in self.s.items():
@@ -138,7 +145,9 @@ class Fold:
         if harness == "cursor":
             event = self._cursor_turn(event)
         routed = bool(event.get("agent_id") or event.get("bind_agent") or event.get("bind_task") or harness == "cursor" or kind == "subagent_start")
-        if routed:
+        if harness == "antigravity":
+            self._antigravity_turn(event)
+        elif routed:
             event = self._route_child(event)
 
         if kind == "session_end" and event.get("session_id") != session:
@@ -177,7 +186,7 @@ class Fold:
             return None, ready, extra
 
         key = turn_key(event)
-        if key in self.sent:
+        if key in self.sent and (harness != "antigravity" or kind in ("tool", "model", "subagent_end", "turn_end")):
             ready.append(key)  # a late line for a turn already sent: send it again
         if kind == "turn_end":
             if self.s["closed"].get(key):
@@ -213,6 +222,76 @@ class Fold:
             if event.get(field):
                 end[field] = event[field]
         return [end]
+
+    def _antigravity_bg_wake(self, event: dict, session: str, previous: str) -> bool:
+        kind, sender = wake_kind(event, previous)
+        if kind == "agent":
+            return bool(sender and self.s["binds"].get(_key(session, sender)) == previous)
+        return kind in ("system", "task")
+
+    def _antigravity_turn(self, event: dict) -> None:
+        """Only the first invocation names the turn. A child can still report after the parent stops."""
+        session = event["session_id"]
+        if event["event"] == "turn_start":
+            # The CLI can restart the parent at invocation zero with the previous user prompt.
+            previous = self.s["bg"].get(session)
+            if previous and self._antigravity_bg_wake(event, session, previous):
+                event["turn_id"] = previous
+                event.pop("prompt", None)
+            return
+        agent = event.get("agent_id")
+        call_id = str(event.get("tool_call_id") or "")
+        call_key = _key(session, str(agent or ""), call_id) if call_id else ""
+        turn = self.s["open"].get(session)
+        if agent:
+            key = _key(session, agent)
+            if event["event"] == "subagent_start":
+                # The recipient can resume before the sender reports the delivery.
+                sender = wake_sender(event)
+                parent_turn = turn or self.s["bg"].get(session)
+                source_turn = parent_turn if sender == session else self.s["binds"].get(_key(session, sender))
+                if source_turn:
+                    self.s["binds"][key] = source_turn
+                elif parent_turn and key not in self.s["binds"]:
+                    self.s["binds"][key] = parent_turn
+                saved = self.s["ag_agents"].get(key)
+                if isinstance(saved, dict):
+                    parent = saved.get("parent")
+                    if isinstance(parent, str) and parent and parent not in (session, agent):
+                        event.setdefault("parent_agent_id", parent)
+                    if event.get("capture") != "metadata" and not event.get("redaction_error") and saved.get("destination") == _destination(event):
+                        if saved.get("name"):
+                            event.setdefault("agent_name", saved["name"])
+                        if saved.get("type"):
+                            event.setdefault("agent_type", saved["type"])
+            turn = self.s["binds"].get(key)
+        if event["event"] == "tool" and call_key and call_key in self.s["ag_calls"]:
+            turn = self.s["ag_calls"][call_key]
+        elif not agent and not turn and event["event"] == "tool":
+            turn = self.s["bg"].get(session)
+        if not turn:
+            return
+        event["turn_id"] = turn
+        if event["event"] == "tool_start" and call_key:
+            self.s["ag_calls"][call_key] = turn
+        targets = bound_agents(event)
+        specs = launch_specs(event, targets)
+        launcher = agent or session
+        for target in targets:
+            if target != session:
+                self.s["binds"][_key(session, target)] = turn
+            if target in specs and target != session and target != launcher:
+                spec = specs[target]["args"]
+                meta = {"parent": launcher, "destination": _destination(event)}
+                if isinstance(spec.get("Role"), str) and spec["Role"]:
+                    meta["name"] = spec["Role"]
+                if isinstance(spec.get("TypeName"), str) and spec["TypeName"]:
+                    meta["type"] = spec["TypeName"]
+                self.s["ag_agents"].setdefault(_key(session, target), meta)
+        if event["event"] == "turn_end":
+            self.s["open"].pop(session, None)
+            if event.get("background"):
+                self.s["bg"][session] = turn
 
     def _cursor_turn(self, event: dict) -> dict:
         """One Cursor request is one turn.

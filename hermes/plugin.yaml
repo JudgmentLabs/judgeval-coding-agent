@@ -1,5 +1,5 @@
 name: judgment-tracing
-version: 0.3.1
+version: 0.4.0
 description: Send Hermes Agent turns to Judgment. Read-only observer hooks; a project opts in with .judgment/tracing.json.
 author: Judgment Labs
 kind: standalone
