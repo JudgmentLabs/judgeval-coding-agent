@@ -296,6 +296,25 @@ class Antigravity(unittest.TestCase):
         self.assertEqual(agents[child]["parentSpanId"], agents["middle"]["spanId"])
         self.assertEqual(attrs(agents[child])["judgment.parent_agent_id"], "middle")
 
+    def test_a_tool_that_finishes_during_the_next_request_has_one_owner(self):
+        self.write(planner(1), planner(3, "waiting"), planner(4, "done"))
+        timer = {"name": "schedule", "id": "timer", "args": {"DurationSeconds": 120}}
+        self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="wait")
+        self.hook("PreToolUse", toolCall=timer)
+        self.hook("PostInvocation", initialNumSteps=1, invocationNum=0)
+        self.hook("PreInvocation", initialNumSteps=3, invocationNum=1)
+        self.hook("PostToolUse", toolCall=timer, result="cancelled by message")
+        self.hook("PostInvocation", initialNumSteps=3, invocationNum=1)
+        self.request(4, number=2)
+        self.hook("Stop")
+        spans = self.flush()
+        first, second, last = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertIn("schedule", first["judgment.output"])
+        self.assertNotIn("schedule", second["judgment.output"])
+        self.assertEqual(last["judgment.input"].count('"id": "timer"'), 2)
+        self.assertEqual(last["judgment.input"].count("cancelled by message"), 1)
+        self.assertEqual(len([s for s in spans if s["name"] == "schedule"]), 1)
+
     def test_a_late_tool_never_changes_a_completed_response(self):
         self.write(planner(1, "waiting"))
         self.write(message(0, "parent", "wait for a peer"), planner(1, "ready"),

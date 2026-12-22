@@ -88,6 +88,7 @@ def _enrich_agent(events: list[dict], launch: dict) -> None:
     rows = _steps(events)
     child = None
     calls = {}
+    claimed = set()
     start = None
     first_tool = None
     first_request = True
@@ -107,6 +108,9 @@ def _enrich_agent(events: list[dict], launch: dict) -> None:
         elif kind in ("tool_start", "tool") and event.get("tool_call_id"):
             # The transcript lacks call IDs. Use the hook arguments, which already passed the capture policy.
             call_id = event["tool_call_id"]
+            # A background tool can finish after the next invocation starts.
+            if call_id in claimed:
+                continue
             first_tool = first_tool or event.get("ts")
             calls[call_id] = {"id": call_id, "name": event.get("tool_name"), "arguments": event.get("tool_input")}
         elif kind == "model":
@@ -116,6 +120,7 @@ def _enrich_agent(events: list[dict], launch: dict) -> None:
             start = None
             if calls:
                 event["tool_calls"] = list(calls.values())
+                claimed.update(calls)
                 calls = {}
             step = _step_index(event)
             if step is None:
