@@ -276,11 +276,16 @@ def _native_events(turn: Turn, seed: dict, path: Path, cwd: Path) -> list[dict]:
             log = _codex_child(agent, turn, cwd)
         else:
             log = _one_path(path.parent / turn.session, f"subagents/agent-{child}.jsonl")
-            prompts = [row for row in records(log) if claude._is_prompt(row)]
+            rows = records(log)
+            prompts = [row for row in rows if claude._is_prompt(row)]
             if not prompts or any(row.get("agentId") != child or row.get("sessionId") != turn.session for row in prompts):
                 raise Unavailable("Claude could not verify a native task.")
             for folder in {row["cwd"] for row in prompts if row.get("cwd")}:
                 _check_claude_workspace(Path(folder), cwd)
+            last = next((r for r in reversed(rows) if not r.get("queueTranscriptOnly")
+                         and (claude._is_prompt(r) or claude._role(r) == "assistant")), {})
+            if agent.status not in STOPPED and claude._is_prompt(last):
+                raise Unavailable("A Claude native task has no reply to its last message yet.")
         event = dict(seed, agent_id=child, parent_agent_id=parent, agent_transcript_path=str(log))
         start = dict(event, event="subagent_start", ts=milliseconds(agent.start))
         events.append(start)
@@ -332,13 +337,15 @@ def _check_responses(turn: Turn, events: list[dict], session: Session) -> None:
     stopped = {a.session or a.ref.rsplit(":", 1)[-1] for a in turn.agents if a.status in STOPPED}
     if turn.status in STOPPED:
         stopped.add("")
-        if turn.driver == "antigravity" and all(a.status in STOPPED for a in turn.agents):
-            # A stop can precede the T3 task record or its provider binding.
-            stopped.update(children)
+        if turn.driver == "antigravity" and all(a.session or a.status in STOPPED for a in turn.agents):
+            # A stop can precede a provider binding. A bound sibling can still need its final reply.
+            stopped.update(children - {a.session for a in turn.agents})
     if turn.driver == "claudeAgent" and any(a.ref not in children and a.status not in STOPPED for a in turn.agents):
         raise Unavailable("Claude could not verify a native task.")
     if children - last.keys() - stopped:
         raise Unavailable("A native child has no complete model records.")
+    if turn.driver == "antigravity" and any(session.children[child].awaiting_reply for child in children - stopped):
+        raise Unavailable("An Antigravity child has no reply to its last message yet.")
     if "" not in last and "" not in stopped:
         raise Unavailable("The native turn has no complete model records.")
     if turn.driver != "codex":

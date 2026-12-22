@@ -483,6 +483,19 @@ class T3Test(unittest.TestCase):
         self.assertIn("Add four", attrs(steered)["judgment.input"])
         self.assertIn("Add two", attrs(later)["judgment.input"])
 
+    def test_antigravity_waits_for_the_reply_to_an_inline_message(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.add("turn_items", "planner", "planner1", "planner1", "user_message", None, "completed",
+                 json.dumps({"inputIntent": "steer", "text": "Add four"}))
+        rows = [request("Count"), response("17"), request("Add four")]
+        self.antigravity_log("planner", rows)
+        self.assertIn("reply", self.trace(thread="planner", success=False))
+        self.assertFalse(self.sink.requests)
+        self.antigravity_log("planner", rows + [response("21")])
+        self.assertIn("model calls 2", self.trace(thread="planner"))
+        self.assertIn("No new turns", self.trace(thread="planner"))
+
     def background_task(self):
         self.thread("job", "antigravity")
         self.turn("job", "antigravity", "job:turn:1")
@@ -625,6 +638,24 @@ class T3Test(unittest.TestCase):
         self.trace()
         self.assertEqual(sum(attrs(s).get("judgment.agent_id") == "inspector" and attrs(s)["judgment.span_kind"] == "llm"
                              for s in self.sink.spans()), 2)
+
+    def test_claude_waits_for_the_child_to_answer_a_second_message(self):
+        self.claude_child(self.box.project)
+        child = self.claude.parent / "review/subagents/agent-inspector.jsonl"
+        prompt, answer = [json.loads(line) for line in child.read_text().splitlines()]
+        follow_up = dict(prompt, uuid="more", isMeta=True, origin={"kind": "coordinator"},
+                         message={"role": "user", "content": "Add four"}, timestamp=iso(START + 4000))
+        write_log(child, [prompt, answer, follow_up])
+        self.assertIn("reply", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+        reply = dict(answer, uuid="sum", requestId="next", timestamp=iso(START + 5000),
+                     message=dict(answer["message"], id="sum", content=[{"type": "text", "text": "21"}]))
+        write_log(child, [prompt, answer, follow_up, reply])
+        self.trace()
+        _, last = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                   and attrs(s)["judgment.agent_id"] == "inspector"]
+        self.assertIn("Add four", last["judgment.input"])
+        self.assertIn("21", last["judgment.output"])
 
     def test_native_agent_has_its_own_history_in_the_provider_trace(self):
         self.claude_child(self.box.project)
@@ -904,7 +935,7 @@ class T3Test(unittest.TestCase):
         self.assertIn("native plugin", self.trace("--dry-run", thread="boss", success=False))
         self.assertFalse(self.sink.requests)
 
-    def test_antigravity_preserves_sibling_and_queued_parent_messages_in_recipient_order(self):
+    def antigravity_sibling_messages(self):
         self.thread("boss", "antigravity")
         self.turn("boss", "antigravity", "boss:turn:1")
         sender = "11111111-1111-1111-1111-111111111111"
@@ -921,10 +952,34 @@ class T3Test(unittest.TestCase):
             response("", send("First"), send("Second")), success, success, response("Done"),
         ])
         self.antigravity_log(sender, [notice("boss", "Send"), response("", send("Sibling")), success, response("OK")])
-        self.antigravity_log(receiver, [
+        messages = [
             notice("boss", "Wait"), response("Ready"), notice(sender, "Sibling"), response("Received"),
-            notice("system", "Task finished"), notice("boss", "First"), notice("boss", "Second"), response("Both"),
-        ])
+            notice("system", "Task finished"), notice("boss", "First"), notice("boss", "Second"),
+        ]
+        return sender, receiver, messages
+
+    def test_stopped_antigravity_child_does_not_need_a_reply_when_its_sibling_completed(self):
+        sender, receiver, messages = self.antigravity_sibling_messages()
+        self.antigravity_log(receiver, messages)
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='boss1'")
+        self.thread(sender, "antigravity", "boss")
+        ref = {"nativeTaskRef": {"nativeId": "call_1", "strength": "strong"},
+               "driver": "antigravity", "providerThreadId": sender}
+        self.add("subagents", "boss", "boss1", "sent", sender, None, "provider_native", "completed",
+                 None, iso(START), END, json.dumps(ref))
+        self.add("turn_items", "boss", "boss1", "boss1", "subagent", "sent", "completed", "{}")
+        self.trace(thread="boss")
+        replies = [attrs(s)["judgment.output"] for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                   and attrs(s)["judgment.agent_id"] == receiver]
+        self.assertEqual(len(replies), 2)
+        self.assertIn("Received", replies[-1])
+
+    def test_antigravity_preserves_sibling_and_queued_parent_messages_in_recipient_order(self):
+        _, receiver, messages = self.antigravity_sibling_messages()
+        self.antigravity_log(receiver, messages)
+        self.assertIn("reply", self.trace(thread="boss", success=False))
+        self.assertFalse(self.sink.requests)
+        self.antigravity_log(receiver, messages + [response("Both")])
         self.trace(thread="boss")
         calls = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
                  and attrs(s)["judgment.agent_id"] == receiver]

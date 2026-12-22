@@ -10,7 +10,7 @@ from pathlib import Path
 
 from judgment_core import antigravity_transcript as ag
 from judgment_core.rows import records
-from t3.store import SEND_TOOLS, Link, NativeAgent, Turn, Unavailable, milliseconds
+from t3.store import SEND_TOOLS, STOPPED, Link, NativeAgent, Turn, Unavailable, milliseconds
 
 
 def _steps(path: Path) -> dict[int, dict]:
@@ -124,6 +124,7 @@ class Child:
     parent: str
     requests: deque[tuple[str, str | None, dict]]
     name: str | None = None
+    awaiting_reply: bool = False
 
 
 def _launch(brain: Path, child: str, parent: str) -> Child:
@@ -180,6 +181,8 @@ def _child_calls(group, brain, seed, links, children, tasks):
                     break
                 task.requests.popleft()
                 delivery = matches.popleft()
+                # Several messages can share a reply. Only the last delivery needs a later step.
+                task.awaiting_reply = not steps and not task.requests
                 timing = tasks.get(child)
                 start = milliseconds(timing.start) if timing else delivery["ts"]
                 agent = dict(seed, agent_id=child, parent_agent_id=task.parent, transcript_path=str(task.path), ts=start)
@@ -255,4 +258,6 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], childre
             if child.name:
                 event["agent_name"] = child.name
     _inline_messages(steps, inline, prepared, policies.get(""))
+    if inline and turn.status not in STOPPED:
+        raise Unavailable("Antigravity has no reply to an in-turn message yet.")
     return prepared
