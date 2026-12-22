@@ -492,6 +492,25 @@ class CodexTest(Shared):
         blocked = flush._replayable({}, "codex\ts\tt2", "project", calls)
         self.assertNotIn("earlier reply", json.dumps(blocked))
 
+    def test_only_the_identified_child_rollout_can_supply_history(self) -> None:
+        from judgment_core.codex_transcript import _child_path
+
+        directory = self.tmpdir()
+        parent = _jsonl(directory / "rollout-main.jsonl", [META])
+        foreign = _jsonl(directory / "rollout-other-child.jsonl", [META])
+        for agent in ("*", "../*", "child", "[a-z]*", "main"):
+            self.assertIsNone(_child_path([{"session_id": "s1", "agent_id": agent}], agent, parent))
+        mismatch = {"session_id": "s1", "agent_id": "child", "agent_transcript_path": str(foreign)}
+        self.assertIsNone(_child_path([mismatch], "child", parent))
+        own = _row("session_meta", {"id": "child", "session_id": "s1"}, 0)
+        path = _jsonl(directory / "rollout-today-child.jsonl", [own])
+        hook = {"session_id": "s1", "agent_id": "child"}
+        self.assertEqual(_child_path([hook], "child", parent), path)
+        self.assertIsNone(_child_path([{**hook, "session_id": "unrelated"}], "child", parent))
+        _jsonl(directory / "rollout-duplicate-child.jsonl", [own])
+        self.assertIsNone(_child_path([hook], "child", parent))
+        self.assertEqual(_child_path([{**hook, "transcript_path": str(path)}], "child", parent), path)
+
     def test_an_unrelated_child_turn_never_falls_back_to_another_root(self) -> None:
         rows = [META, _row("event_msg", {"type": "task_started", "turn_id": "child", "root_turn_id": "other"}, 1),
                 _item(_text("user", "private task"), 1), _item(_text("assistant", "private reply"), 2),

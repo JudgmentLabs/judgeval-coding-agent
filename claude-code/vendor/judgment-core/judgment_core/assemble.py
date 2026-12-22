@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from judgment_core.codex_transcript import rollout_metadata
+from judgment_core.codex_transcript import child_root_turn, rollout_metadata
 from judgment_core.identity import text_id
 
 _EMPTY = {
@@ -21,6 +21,7 @@ _EMPTY = {
     "binds": {},  # "session\tagent" -> parent turn
     "pending": {},  # "session\tagent" -> parent turn, while that child runs
     "ended": {},  # "session\tagent" -> parent turn once that child stopped on it
+    "codex_turns": {},  # "session\tagent\tchild turn" -> root turn, including earlier runs of the same child
     "spawn": {},  # "session\ttask path" -> spawning turn (Codex v2)
     "child": {},  # Cursor child conversation -> [parent session, parent turn, agent type]
     "task_open": {},  # Cursor session -> [turn, call id] while a Task runs
@@ -99,7 +100,7 @@ class Fold:
         old = {session for session, seen in self.s["seen"].items() if now_ms - int(seen) > _KEEP_MS}
         turns = {tuple(key.split("\t")[1:]) for key in live}
         self.s["closed"] = {key: value for key, value in self.s["closed"].items() if key in live}
-        for name in ("binds", "pending", "ended", "spawn"):
+        for name in ("binds", "pending", "ended", "spawn", "codex_turns"):
             self.s[name] = {key: turn for key, turn in self.s[name].items() if (key.split("\t")[0], turn) in turns}
         if old:
             for name, table in self.s.items():
@@ -294,6 +295,19 @@ class Fold:
         bound = _key(effective_session, agent)
         parent_bound = _key(effective_session, parent_agent) if parent_agent else ""
 
+        child_key = ""
+        if harness == "codex" and agent and turn and turn != session:
+            child_key = _key(session, agent, turn)
+            parent_turn = s["codex_turns"].get(child_key, "")
+            if not parent_turn and kind != "subagent_start" and turn != open_turn:
+                root = child_root_turn(event)
+                if root and (root == open_turn or _key(harness, session, root) in s["closed"]):
+                    parent_turn = root
+                    if root == open_turn:
+                        # A fresh native turn can resume an idle agent in the same parent turn.
+                        s["ended"].pop(bound, None)
+                        self._bind_child(bound, root)
+
         # A start with no spawn waiting on it belongs to the open turn, even when the id was bound before.
         if not parent_turn and agent and bound in s["binds"]:
             old_turn = s["binds"][bound]
@@ -359,7 +373,9 @@ class Fold:
         if harness == "cursor" and kind == "tool_start" and event.get("task_pending") is True:
             s["task_open"][effective_session] = [effective_turn, str(event.get("tool_call_id") or "")]
 
-        if kind == "subagent_end" and agent and not background:
+        if child_key and parent_turn and parent_turn != turn:
+            s["codex_turns"][child_key] = parent_turn
+        if kind == "subagent_end" and agent and not background and s["binds"].get(bound, parent_turn) == parent_turn:
             s["pending"].pop(bound, None)
             ended_turn = parent_turn or (turn if turn and turn == open_turn else "")
             if ended_turn:

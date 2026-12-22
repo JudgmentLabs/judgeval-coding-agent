@@ -642,16 +642,45 @@ def _model_events(thread: dict, seed: dict, agent_id: str, model: str) -> list[d
     return events
 
 
+def _belongs_to_child(meta: dict, agent: str, session: str) -> bool:
+    return meta.get("id") == agent and (not meta.get("session_id") or meta["session_id"] == session)
+
+
+def child_root_turn(event: dict) -> str:
+    """A follow-up can start a new child turn without another SubagentStart."""
+    transcript = event.get("agent_transcript_path") or event.get("transcript_path")
+    if not isinstance(transcript, str) or not transcript:
+        return ""
+    path = Path(transcript)
+    if not _belongs_to_child(rollout_metadata(path), event["agent_id"], event["session_id"]):
+        return ""
+    rows = _records(path, event.get("ts") if isinstance(event.get("ts"), int) else None)
+    roots = {_root_turn(_payload(row)) for row in rows if _turn_marker(row) == event["turn_id"]}
+    roots.discard("")
+    return roots.pop() if len(roots) == 1 else ""
+
+
 def _child_path(source: list[dict], agent_id: str, parent: Path | None) -> Path | None:
-    for event in source:
-        if str(event.get("agent_id") or "") == agent_id and event.get("agent_transcript_path"):
-            return Path(str(event["agent_transcript_path"]))
-    # SubagentStart carries no path, and a background child may not have stopped yet.
-    if parent is not None and parent.parent.is_dir():
-        found = sorted(parent.parent.glob(f"*{agent_id}.jsonl"))
-        if found:
-            return found[0]
-    return None
+    mine = [e for e in source if e.get("agent_id") == agent_id]
+    session = next((e["session_id"] for e in mine if e.get("session_id")), "")
+
+    def verified(path: Path) -> bool:
+        return path != parent and _belongs_to_child(rollout_metadata(path), agent_id, session)
+
+    # A start can carry the child's file in transcript_path. A stop can put the parent's file there.
+    for key in ("agent_transcript_path", "transcript_path"):
+        for value in dict.fromkeys(e[key] for e in mine if isinstance(e.get(key), str) and e[key]):
+            path = Path(value)
+            if verified(path):
+                return path
+    if not parent or not re.fullmatch(r"[A-Za-z0-9_-]+", agent_id):
+        return None
+    try:
+        matches = [path for path in parent.parent.glob("rollout-*.jsonl")
+                   if path.name.endswith(f"-{agent_id}.jsonl") and not path.is_symlink() and verified(path)]
+    except OSError:
+        return None
+    return matches[0] if len(matches) == 1 else None
 
 
 def _set_hook_context(event: dict, thread: dict) -> None:
