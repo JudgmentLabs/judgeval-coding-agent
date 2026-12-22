@@ -566,7 +566,7 @@ class ClaudeTest(Shared):
             self.assertNotIn("input_messages", flush._replayable(partial, "claude-code\ts\tp3", "project", [model])[0])
 
     def test_queue_flag_alone_cannot_authorize_a_prompt(self) -> None:
-        for change in ({"promptSource": "sdk"}, {"origin": None}, {"queueTranscriptOnly": False},
+        for change in ({"promptSource": "sdk"}, {"origin": None}, {"rowSource": "local"}, {"queueTranscriptOnly": False},
                        {"turnPromptId": "queue-id"}, {"turnOrigin": "task_notification"}, self._notice("other")):
             with self.subTest(change=change):
                 rows = [*self._launch(), {**self._notice(), **change}, {**_prompt("a", "now", "next", 4), "turnPromptId": "now"}]
@@ -774,6 +774,10 @@ class ClaudeTest(Shared):
                                                         "agent_transcript_path": str(sub)}], attempts=1)
                 [model] = [e for e in events if e["event"] == "model" and e.get("agent_id") == "child"]
                 self.assertEqual(model["response_id"], "msg_r3")
+                if allowed:
+                    [parent] = [e for e in events if e["event"] == "model" and not e.get("agent_id")]
+                    prefix = parent["input_messages"]
+                    self.assertEqual(model["input_messages"][:len(prefix)], prefix)
                 self.assertNotIn("parent result", json.dumps(model))
                 for earlier in (None, {"dest": "other", "replay": "transcript"}, {"dest": "p", "replay": "none"},
                                 {"dest": "p", "replay": "transcript"}):
