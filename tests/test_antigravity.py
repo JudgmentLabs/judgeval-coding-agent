@@ -58,6 +58,27 @@ class Antigravity(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return self.sink.spans()
 
+    def test_nested_tool_fields_cannot_select_the_project_or_session(self):
+        other = self.sb.home / "other"
+        (other / ".judgment").mkdir(parents=True)
+        (other / ".judgment/tracing.json").write_text('{"enabled":true,"capture":"full"}')
+        tool = {"name": "read_file", "id": "one",
+                "args": {"cwd": str(other), "rootConversationId": "wrong", "conversationId": "wrong"}}
+        event = {"toolCall": tool, "hookEventName": "PostToolUse", "conversationId": "actual",
+                 "result": "private output", "cwd": str(self.sb.project)}
+        handler = HOOKS["PostToolUse"][0]["hooks"][0]
+        for config in ({"enabled": False}, {"enabled": True, "capture": "metadata"}):
+            self.sb.set_tracing(config)
+            result = subprocess.run(["sh", "-c", handler["command"]], cwd=PLUGIN, env=self.sb.env,
+                                    input=json.dumps(event), text=True, capture_output=True, timeout=10)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "{}\n", ""))
+            if not config["enabled"]:
+                self.assertEqual(self.sb.inbox(), [])
+        [stored] = self.sb.inbox()
+        self.assertEqual((stored["session_id"], stored["capture"]), ("actual", "metadata"))
+        self.assertNotIn("private output", self.sb.state_text())
+        self.assertFalse((self.sb.state / "users/wrong").exists())
+
     def test_tools_and_resumed_calls_have_one_history(self):
         self.write(planner(1, thinking="check", tool_calls=[{"name": "read_file", "args": {"Path": "note"}}]),
                    planner(3, "Maple"), {"step_index": 4, "type": "USER_INPUT", "content": "next"},
