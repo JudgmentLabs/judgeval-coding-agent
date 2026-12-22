@@ -686,6 +686,22 @@ def _waiting(state: Path, index: dict) -> set[str]:
     return waiting
 
 
+def _ready_turns(index: dict, waiting: set[str]) -> list[str]:
+    """Send each session in order so later requests can replay the earlier turns."""
+    pending = [key for key, item in index.items() if item.get("ready")]
+    blocked = set()
+    ready = []
+    for key in sorted(pending, key=lambda key: index[key].get("first") or 0):
+        session = key.rsplit("\t", 1)[0]
+        if key in waiting:
+            # A late child can extend the grace period. An update already has a replay decision.
+            if index[key].get("update_id") is None and key.startswith(("claude-code\t", "codex\t", "antigravity\t")):
+                blocked.add(session)
+        elif session not in blocked:
+            ready.append(key)
+    return ready
+
+
 def export_once(state: Path | None = None, env: dict | None = None) -> int:
     """Fold new events, then post ready turns that match this process's key.
 
@@ -707,8 +723,7 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
         if not item.get("ready") and item.get("update_id") is None and now - int(item.get("stored_at") or now) > STALE_MS:
             item["ready"] = True
             item["ready_at"] = int(item.get("stored_at") or 0)
-    waiting = _waiting(state, index)
-    ready = sorted((key for key, item in index.items() if item.get("ready") and key not in waiting), key=lambda key: index[key].get("first") or 0)
+    ready = _ready_turns(index, _waiting(state, index))
     if not ready:
         _prune(state, index)
         return 0

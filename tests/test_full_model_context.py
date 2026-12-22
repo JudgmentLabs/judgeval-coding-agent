@@ -706,6 +706,40 @@ class ClaudeTest(Shared):
                 fields = {a["key"]: a["value"]["stringValue"] for a in root["attributes"] if "stringValue" in a["value"]}
                 self.assertEqual(fields.get("agent.turn_origin"), origin if origin == "task_notification" else None)
 
+    def test_queued_task_notice_is_input_without_a_separate_turn(self) -> None:
+        notice = {**_prompt("q", "queue-id", "sender resumed", 3), "queueTranscriptOnly": True,
+                  "promptSource": "system", "origin": {"kind": "task-notification"}, "rowSource": "recorded"}
+        path = _jsonl(self.tmpdir() / "session.jsonl", [
+            _prompt("a", "p1", "launch peers", 1),
+            _assistant("b", "r1", {"type": "text", "text": "waiting"}, "end_turn", 2),
+            notice,
+            {**_prompt("c", "p2", "receiver sent 31", 4), "turnOrigin": "task_notification"},
+            {**_prompt("d", "p3", "sender done", 5), "turnOrigin": "task_notification"},
+            _assistant("e", "r2", {"type": "text", "text": "31"}, "end_turn", 6),
+        ])
+        start = {"harness": "claude-code", "session_id": "s", "turn_id": "p3", "event": "turn_start",
+                 "transcript_path": str(path), "prompt": "sender done"}
+        events = enrich_claude_events([start], attempts=1)
+        model = next(e for e in events if e["event"] == "model")
+        self.assertEqual(model["replay_turns"], ["p1", "p2"])
+        sent = {"replay": "transcript", "dest": "project"}
+        index = {"claude-code\ts\tp1": sent, "claude-code\ts\tp2": sent}
+        kept = flush._replayable(index, "claude-code\ts\tp3", "project", [model])[0]
+        self.assertEqual([m["parts"][0]["content"] for m in kept["input_messages"]],
+                         ["launch peers", "waiting", "sender resumed", "receiver sent 31", "sender done"])
+        del index["claude-code\ts\tp2"]
+        self.assertNotIn("input_messages", flush._replayable(index, "claude-code\ts\tp3", "project", [model])[0])
+
+    def test_queue_flag_alone_cannot_authorize_a_prompt(self) -> None:
+        notice = {**_prompt("q", "off", "<task-notification>private</task-notification>", 1),
+                  "queueTranscriptOnly": True, "promptSource": "system", "rowSource": "recorded",
+                  "origin": {"kind": "task-notification"}}
+        for change in ({"promptSource": "sdk"}, {"origin": None}, {"queueTranscriptOnly": False},
+                       {"turnPromptId": "off"}, {"turnOrigin": "task_notification"}):
+            with self.subTest(change=change):
+                rows = [{**notice, **change}]
+                self.assertEqual(claude_transcript._earlier_turns(rows, 1, "now", main=True), ["off"])
+
     def test_an_agent_reply_matches_its_launch_even_when_the_prompts_match(self) -> None:
         calls = [{"id": name, "name": "Agent", "arguments": {"prompt": "check"}} for name in ("a", "b")]
         events = [{"event": "subagent_end", "prompt": "check", "tool_call_id": name, "output": name} for name in ("b", "a")]
@@ -893,6 +927,21 @@ class ReplayTest(HookCase):
         spans = [span for body in Collector.bodies for span in llm_spans(body)]
         self.assertEqual(len(spans), 1)
         return spans[0]
+
+    def test_late_child_cannot_make_the_next_turn_lose_its_history(self) -> None:
+        path = self.claude(reads_env=False)
+        self.turn("claude-code", path, "p1", "turn one plan", "done first", T0 + 1_000)
+        self.turn("claude-code", path, "p2", "turn two ask", "done second", T0 + 5_000)
+        self.hook({"v": 1, "harness": "claude-code", "session_id": "s2", "turn_id": "other",
+                   "cwd": str(self.project), "event": "turn_end", "output": "independent", "ts": T0 + 6_000})
+        # A late child extended the first turn's grace period past the second turn's deadline.
+        with mock.patch.object(flush, "_waiting", return_value={"claude-code\ts1\tp1"}):
+            self.assertEqual(self.export(), 1)
+        self.assertEqual(set(self.spans()), {"s2"})
+        self.assertEqual(self.export(), 2)
+        first, second = [span for body in Collector.bodies for span in llm_spans(body)]
+        self.assertIn("turn one plan", first["judgment.input"])
+        self.assertIn("done first", second["judgment.input"])
 
     def test_a_turn_not_sent_with_its_text_is_not_replayed(self) -> None:
         for harness in ("claude-code", "codex"):
