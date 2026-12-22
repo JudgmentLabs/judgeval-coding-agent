@@ -144,6 +144,41 @@ class Antigravity(unittest.TestCase):
         self.assertEqual(len(prompts), 2)
         self.assertIn("sender=child", prompts[1])
 
+    def test_an_idle_notice_and_a_later_reply_resume_the_same_background_turn(self):
+        sender = "317cc8b5-032b-4ee5-b082-a2b8b3117d3b"
+        notice = f"Subagent {sender} has gone idle. This was the subagent's most recent response: Done."
+        self.write(planner(1, "waiting"), message(2, "system", notice), planner(3, "still waiting"),
+                   message(4, "receiver", "22"), planner(5, "22"))
+        self.request(1)
+        self.hook("PreInvocation", sender, initialNumSteps=0, invocationNum=0)
+        self.hook("PreInvocation", "receiver", initialNumSteps=0, invocationNum=0)
+        self.hook("Stop", fullyIdle=False)
+        self.hook("Stop", sender)
+        self.request(2)
+        self.hook("Stop", fullyIdle=False)
+        self.request(4)
+        self.hook("Stop", fullyIdle=True)
+        spans = self.flush()
+        [root] = roots(spans)
+        self.assertEqual(attrs(root)["judgment.output"], "22")
+        last = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"][-1]
+        self.assertEqual(last["judgment.input"].count("has gone idle"), 1)
+        self.assertIn("sender=receiver", last["judgment.input"])
+
+    def test_a_model_output_error_marks_the_attempt_and_keeps_its_usage(self):
+        self.write(planner(1), {"step_index": 2, "type": "ERROR_MESSAGE", "source": "SYSTEM",
+                               "error": "model output error: empty response"}, planner(3, "retry succeeded"))
+        self.request(1)
+        self.request(3, number=1)
+        self.hook("Stop")
+        spans = self.flush()
+        failed, retry = [s for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(failed["status"]["code"], 2)
+        self.assertEqual(int(attrs(failed)["judgment.usage.output_tokens"]), 5)
+        self.assertNotIn("status", retry)
+        self.assertEqual(attrs(failed)["judgment.input"], attrs(retry)["judgment.input"])
+        self.assertEqual(attrs(roots(spans)[0])["judgment.output"], "retry succeeded")
+
     def test_new_user_prompt_after_a_background_stop_starts_a_trace(self):
         self.write(planner(1, "first"), {"step_index": 2, "type": "USER_INPUT", "content": "go"}, planner(3, "second"))
         self.request(1)

@@ -8,6 +8,7 @@ from pathlib import Path
 from judgment_core.rows import records
 
 _MESSAGE = re.compile(r"<SYSTEM_MESSAGE>\s*\[Message\] timestamp=\S+ sender=([A-Za-z0-9_-]+) priority=\S+ content=(.*?)</SYSTEM_MESSAGE>", re.S)
+_IDLE = re.compile(r"Subagent ([0-9a-fA-F-]{36}) has gone idle\.(?:\s|$)")
 
 
 def _steps(events: list[dict]) -> dict[int, dict]:
@@ -38,6 +39,10 @@ def wake_sender(event: dict) -> str:
     if row.get("type") != "SYSTEM_MESSAGE" or row.get("source") != "SYSTEM":
         return ""
     match = _MESSAGE.search(str(row.get("content") or ""))
+    if match and match.group(1) == "system":
+        # The host names the idle child in the notice. The caller also checks the child's turn.
+        idle = _IDLE.match(match.group(2))
+        return idle.group(1) if idle else ""
     return match.group(1) if match else ""
 
 
@@ -117,6 +122,12 @@ def _enrich_agent(events: list[dict], launch: dict) -> None:
                 continue
             row, messages = _response(rows, step)
             event.update(_model_fields(row))
+            if row and not event.get("output") and not event.get("tool_calls"):
+                # The CLI can report DONE for an empty response and reject it in the next step.
+                following = rows.get(row["step_index"] + 1, {})
+                if (following.get("source") == "SYSTEM" and following.get("type") == "ERROR_MESSAGE"
+                        and str(following.get("error") or "").startswith("model output error:")):
+                    event["is_error"] = True
             if child is not None and messages and first_request:
                 initial = _MESSAGE.search(messages[0])
                 if initial and initial.group(1) == (child.get("parent_agent_id") or child["session_id"]):

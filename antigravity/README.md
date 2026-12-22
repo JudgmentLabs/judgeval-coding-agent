@@ -70,6 +70,10 @@ The original model ID stays on the model span. For Gemini effort variants, Judgm
 
 Each child has its own conversation in the root session. A peer message stays on the sender's tool call and in the recipient's input. A background reply can update the original trace. A new user prompt starts a new trace, even when it resumes an existing child.
 
+An idle notice can resume a background turn. The sender checks the child ID in the notice against that turn. The CLI can reject an empty model response and retry. The failed attempt keeps its usage. The next request omits the failed response.
+
+If the CLI stops before the final hook, the queue can hold a partial turn. A tool result that says a message was sent cannot confirm that the recipient ran. Check the recipient's next model input. For a test across turns, use [streamed prompts](https://antigravity.google/docs/cli/headless/) to keep one CLI process open.
+
 The plugin uses the project default for new sessions. It has no in-chat toggle. Use the shared command from the project directory for a specific root conversation ID.
 
 ```bash
