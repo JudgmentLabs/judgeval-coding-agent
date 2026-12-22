@@ -351,6 +351,19 @@ class T3Test(unittest.TestCase):
     def test_steer_before_the_peer_in_thread_order_keeps_both_deliveries(self):
         self.check_steer_during_peer_task("main")
 
+    def test_host_spans_use_the_tool_times_when_native_ids_are_missing(self):
+        self.steer_peer_task("review")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json, "
+                        "'$.startedAt', ?, '$.completedAt', ?) WHERE type='dynamic_tool' "
+                        "AND json_extract(payload_json,'$.output.taskId')='other-launch'",
+                        (iso(START + 300), iso(START + 400)))
+        self.trace()
+        spans = self.sink.spans()
+        for name, offset in (("T3 delegation", 300), ("T3 send", 3500)):
+            span, = [s for s in spans if s["name"] == name]
+            self.assertEqual(int(span["startTimeUnixNano"]) // 1_000_000, START + offset)
+            self.assertEqual(int(span["endTimeUnixNano"]) // 1_000_000, START + offset + 100)
+
     def restart_peer_task(self):
         self.steer_peer_task("main")
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId','correction') "
@@ -435,6 +448,8 @@ class T3Test(unittest.TestCase):
         spans = self.sink.spans()
         _, first, last = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
         send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery") == "restarted"]
+        self.assertEqual(send["judgment.output"], "restarted")
+        self.assertEqual(send["agent.t3.task_status"], "cancelled")
         self.assertEqual(first["agent.t3.task_id"], last["agent.t3.task_id"])
         self.assertNotEqual(send["agent.t3.task_id"], last["agent.t3.task_id"])
         self.assertEqual(send["agent.t3.message_id"], last["agent.t3.message_id"])

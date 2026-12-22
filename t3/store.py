@@ -238,12 +238,14 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
             attempts = provider_runs.get((child, run), [])
             if task and any(t.delegated_task and t.delegated_task != task for t in attempts):
                 raise Unavailable("The T3 run and its delivery refer to different tasks.")
+            # A host span represents the tool call. Its task can last much longer.
+            tool_times = {"start": start, "end": end} if start and end else {}
             if name == "delegate_task":
                 link = tasks.get(task)
                 if not link or child != link.child or turn != link.provider_turn:
                     raise Unavailable("The T3 launch does not match the child task.")
                 matched_tasks.add(task)
-                links.append(replace(link, call_id=call, child_run=run))
+                links.append(replace(link, call_id=call, child_run=run, **tool_times))
                 continue
             if child not in threads:
                 continue
@@ -252,7 +254,8 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
             if not link or link.child != child:
                 raise Unavailable("The T3 message does not match the child task.")
             matched_tasks.add(task)
-            sent = replace(link, provider_turn=turn, call_id=call, child_run=run, message=message, transport=result.get("delivery"))
+            sent = replace(link, provider_turn=turn, call_id=call, child_run=run,
+                           message=message, transport=result.get("delivery"), **tool_times)
             confirmed = _delivery(db, thread, sent, provider_runs)
             if confirmed:
                 links.append(confirmed)

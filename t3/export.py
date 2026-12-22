@@ -60,7 +60,8 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
         invocation = matches[0]
     else:
         name = "T3 send" if message else "T3 delegation"
-        invocation = _host_span(parent, name, message or task, link.start, link.end, link.status)
+        outcome = link.transport if arrival and link.transport else link.status
+        invocation = _host_span(parent, name, message or task, link.start, link.end, outcome)
     source = next(s for s in parent if s["spanId"] == invocation["parentSpanId"])
     if not message:
         # A later run in the same child thread keeps the parent even if the launch was canceled.
