@@ -120,35 +120,38 @@ class ChildRoutingTests(unittest.TestCase):
                 self.assertEqual(routed_bad["turn_id"], "t2")
 
     def test_codex_followup_without_a_start_uses_the_recorded_root_turn(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "rollout-child.jsonl"
-            rows = [{"type": "session_meta", "payload": {"id": "child", "session_id": "s", "agent_path": "/root/station"}}]
-            for child, root in (("local-1", "first"), ("local-2", "next")):
-                rows.append({"type": "event_msg", "payload": {"type": "task_started", "turn_id": child,
-                                                             "turn_attribution": {"root_turn_id": root}}})
-                rows.append({"type": "turn_context", "payload": {"turn_id": child}})
-            path.write_text("".join(json.dumps(row) + "\n" for row in rows))
-
-            base = {"harness": "codex", "session_id": "s"}
-            child = {**base, "agent_id": "child", "turn_id": "local-1", "transcript_path": str(path)}
-            fold = Fold()
-            fold.step({**base, "event": "turn_start", "turn_id": "first"})
-            fold.step({**child, "event": "subagent_start"})
-            fold.step({**child, "event": "subagent_end"})
-            fold.step({**base, "event": "turn_end", "turn_id": "first"})
-            fold.step({**base, "event": "turn_start", "turn_id": "next"})
-            # The native client emits no second SubagentStart for a follow-up.
-            resumed = {**child, "turn_id": "local-2"}
-            for kind in ("model_start", "model"):
-                event, _, _ = fold.step({**resumed, "event": kind})
-                self.assertEqual(event["turn_id"], "next")
-            self.assertTrue(fold.running("codex\ts\tnext"))
-            late, _, _ = fold.step({**child, "event": "subagent_end"})
-            self.assertEqual(late["turn_id"], "first")
-            self.assertTrue(fold.running("codex\ts\tnext"))
-            end, _, _ = fold.step({**resumed, "event": "subagent_end", "agent_transcript_path": str(path)})
-            self.assertEqual(end["turn_id"], "next")
-            self.assertFalse(fold.running("codex\ts\tnext"))
+        for delayed in (False, True):
+            with self.subTest(delayed=delayed), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "rollout-child.jsonl"
+                meta = {"type": "session_meta", "payload": {"id": "child", "session_id": "s"}}
+                path.write_text(json.dumps(meta) + "\n")
+                child = {"agent_id": "child", "transcript_path": str(path)}
+                fold = Fold()
+                fold.step(hook("codex", "turn_start", "first"))
+                fold.step(hook("codex", "subagent_start", "local-1", **child))
+                fold.step(hook("codex", "subagent_end", "local-1", **child))
+                fold.step(hook("codex", "turn_end", "first"))
+                fold.step(hook("codex", "turn_start", "next"))
+                # The follow-up has no SubagentStart. Its first hook can precede the rollout.
+                if delayed:
+                    fold.step(hook("codex", "model_start", "local-2", **child))
+                with path.open("a") as log:
+                    for turn, root in (("local-1", "first"), ("local-2", "next")):
+                        start = {"type": "task_started", "turn_id": turn, "turn_attribution": {"root_turn_id": root}}
+                        print(json.dumps({"type": "event_msg", "payload": start}), file=log)
+                        print(json.dumps({"type": "turn_context", "payload": {"turn_id": turn}}), file=log)
+                if not delayed:
+                    request, _, _ = fold.step(hook("codex", "model_start", "local-2", **child))
+                    self.assertEqual(request["turn_id"], "next")
+                reply, _, _ = fold.step(hook("codex", "model", "local-2", **child))
+                self.assertEqual(reply["turn_id"], "next")
+                self.assertTrue(fold.running("codex\ts\tnext"))
+                late, _, _ = fold.step(hook("codex", "subagent_end", "local-1", **child))
+                self.assertEqual(late["turn_id"], "first")
+                self.assertTrue(fold.running("codex\ts\tnext"))
+                end, _, _ = fold.step(hook("codex", "subagent_end", "local-2", **child))
+                self.assertEqual(end["turn_id"], "next")
+                self.assertFalse(fold.running("codex\ts\tnext"))
 
     def test_only_child_metadata_can_supply_a_task_path(self):
         with tempfile.TemporaryDirectory() as tmp:

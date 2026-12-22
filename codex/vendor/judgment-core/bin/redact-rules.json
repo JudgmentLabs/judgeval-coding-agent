@@ -443,6 +443,8 @@
       "tool_name": "label",
       "tool_call_id": "keep",
       "parent_call_id": "keep",
+      "exec_call_id": "keep",
+      "possible_exec_ids": "keep",
       "is_error": "keep",
       "export_fp": "keep",
       "export_project": "keep",

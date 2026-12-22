@@ -1252,7 +1252,8 @@ class ReplayTest(HookCase):
                     {**base, "event": "tool", "tool_name": "Bash", "tool_call_id": "inner",
                      "tool_input": "[REDACTED:custom_command]", "ts": T0 + 1000 * second},
                 ], attempts=1)
-                clean = redact.redact_events(events, redact.ruleset(), [])
+                clean = redact.redact_events(events, redact.ruleset({"redactPatterns": ["script"]}), [])
+                self.assertEqual({e["exec_call_id"] for e in clean if "exec_call_id" in e}, {"script"})
                 self.assertNotIn("private part", json.dumps(clean))
                 self.assertNotIn("private end", json.dumps(clean))
                 self.assertNotIn("dynamic()", json.dumps(clean))
@@ -1279,11 +1280,11 @@ class ReplayTest(HookCase):
                     {**shell, "event": "tool_start", "ts": T0 + (5500 if overlap else 2200)},
                     {**shell, "event": "tool", "ts": T0 + 6000, "tool_output": "[REDACTED:custom_path]"},
                 ], attempts=1)
-                clean = redact.redact_events(events, redact.ruleset(), [])
+                clean = redact.redact_events(events, redact.ruleset({"redactPatterns": ["first|second"]}), [])
                 self.assertNotIn("protected output", json.dumps(clean))
                 self.assertNotIn("dynamic()", json.dumps(clean))
                 self.assertIn("public result", json.dumps(clean))
-                self.assertTrue({"first", "second"}.issubset(redact.hidden_calls(clean)[""]))
+                self.assertEqual(set(redact.hidden_calls(clean)[""]), {"first", "second"})
 
     def test_codex_wait_in_a_later_turn_obeys_the_original_command_rule(self) -> None:
         rows = [META, *_opens("first", 1), _item(_text("user", "run"), 1),
