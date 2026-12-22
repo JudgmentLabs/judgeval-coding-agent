@@ -3,11 +3,21 @@ include "prepare";
 def is_uuid:
   type == "string" and test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
 
+# CLI 1.6.1 puts the launch record between a header and a note. Parse only the record under that header.
+def launch_record:
+  if type != "string" then .
+  else
+    (if startswith("Created the following subagent:") or startswith("Created the following subagents:") then
+       (capture("\\ACreated the following subagents?:\\s*(?<record>\\{.*\\}|\\[.*\\])"; "m").record // "")
+     else . end)
+    | try fromjson catch null
+  end;
+
 # The launch result identifies new children. A later message can resume a child.
 def target_agents:
   if (.error // "") != "" then []
   elif .toolCall.name == "invoke_subagent" then
-    (if (.result | type) == "string" then (try (.result | fromjson) catch null) else .result end) as $r
+    (.result | launch_record) as $r
     | if ($r | type) == "object" then
         if ($r.conversationId | is_uuid) then [$r.conversationId]
         elif ($r.conversationIds | type) == "array" then [$r.conversationIds[] | select(is_uuid)]

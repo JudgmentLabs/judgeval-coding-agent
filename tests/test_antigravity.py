@@ -711,6 +711,18 @@ class Antigravity(unittest.TestCase):
                   result=json.dumps({"conversationIds": [child3, child4]}))
         self.assertEqual([e["bind_agent"] for e in self.sb.inbox()], [[child3, child4], [child3, child4]])
 
+    def test_native_launch_envelope_preserves_the_child_id(self):
+        child = "717cc8b5-032b-4ee5-b082-a2b8b3117d3f"
+        record = {"conversationId": child, "logAbsoluteUri": "file:///log", "workspaceUris": ["file:///project"]}
+        result = ("Created the following subagent:\n" + json.dumps(record, indent=2)
+                  + "\nThe subagent will send you a message when it has completed its task or requires guidance."
+                    " There is no need to poll for its response.")
+        call = {"name": "invoke_subagent", "id": "launch", "args": {"Role": "Reviewer"}}
+        self.hook("PostToolUse", toolCall=call, result=result)
+        [event] = self.sb.inbox()
+        self.assertEqual(event["bind_agent"], child)
+        self.assertEqual(event["tool_output"], result)
+
     def test_arbitrary_text_with_conversation_id_does_not_bind_ownership(self):
         fake = "517cc8b5-032b-4ee5-b082-a2b8b3117d3d"
         self.hook("PostToolUse", "middle", toolCall={"name": "invoke_subagent", "id": "bad1", "args": {"Prompt": "x"}},
