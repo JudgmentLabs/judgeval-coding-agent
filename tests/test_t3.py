@@ -64,6 +64,7 @@ class T3Test(unittest.TestCase):
         self.db.executescript("""
             CREATE TABLE projection_projects(project_id, workspace_root, deleted_at);
             CREATE TABLE @threads(thread_id, project_id, created_at, deleted_at, payload_json);
+            CREATE TABLE @context_transfers(source_thread_id, target_thread_id, target_run_id, type);
             CREATE TABLE @runs(thread_id, run_id, ordinal, completed_at, status, payload_json);
             CREATE TABLE @run_attempts(thread_id, run_id, attempt_id, attempt_ordinal, payload_json, status);
             CREATE TABLE @provider_threads(thread_id, provider_thread_id, driver, owner_node_id, payload_json);
@@ -567,10 +568,46 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(child)["agent.t3.task_id"], sender["agent.t3.task_id"])
         canceled, = [attrs(s) for s in spans if attrs(s).get("agent.t3.task_status") == "cancelled"]
         self.assertNotIn("judgment.link.target_span_id", canceled)
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,'$.output.childRunId') "
+                        "WHERE json_extract(payload_json,'$.output.taskId')='other-launch'")
+        self.assertIn("Preview", self.trace("--dry-run"))
         # The task alone must not claim the peer run if T3 omitted the launch tool.
         self.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE type='dynamic_tool' "
                         "AND json_extract(payload_json,'$.output.taskId')='other-launch'")
         self.assertIn("Preview", self.trace("--dry-run"))
+
+    def test_canceled_spawn_without_a_target_cannot_claim_a_later_manual_turn(self):
+        self.add("context_transfers", "main", "review", None, "subagent_spawn")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled' WHERE subagent_id='launch'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,'$.output.childRunId') "
+                        "WHERE type='dynamic_tool'")
+        self.trace()
+        spans = self.sink.spans()
+        launch, = [attrs(s) for s in spans if s["name"] == "delegate_task"]
+        self.assertNotIn("judgment.link.target_span_id", launch)
+        self.assertEqual(launch["agent.t3.task_status"], "cancelled")
+        _, child = agents(spans)
+        self.assertEqual(attrs(child)["judgment.parent_agent_id"], "main")
+        self.assertNotIn("agent.t3.task_id", attrs(child))
+
+    def test_missing_launch_run_id_cannot_mask_a_task_conflict(self):
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('delegatedTaskId','another') "
+                        "WHERE run_id='review1'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,'$.output.childRunId') "
+                        "WHERE type='dynamic_tool'")
+        self.assertIn("different tasks", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_stopped_follow_up_without_tool_records_is_not_a_second_launch(self):
+        self.peer()
+        self.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE type='dynamic_tool'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='failed', payload_json=json_object('delegatedTaskId','resume') "
+                        "WHERE run_id='counter2'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='failed' WHERE subagent_id='resume'")
+        self.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE provider_turn_id='counter2'")
+        self.trace()
+        targets = [attrs(s)["judgment.link.target_span_id"] for s in self.sink.spans() if s["name"] == "T3 delegation"]
+        self.assertEqual(len(set(targets)), 2)
 
     def test_wrapped_peer_send_starts_a_turn_even_with_a_bound_provider_turn(self):
         self.peer()

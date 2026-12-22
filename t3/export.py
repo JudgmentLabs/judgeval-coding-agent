@@ -100,7 +100,8 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
 
 
 def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
-    by_turn = {turn.provider_turn: trace_spans(payload) for turn, payload in turns.items()}
+    by_turn = {turn.provider_turn: turn for turn in turns}
+    groups = {turn: trace_spans(payload) for turn, payload in turns.items()}
     tasks = {}
     openings = set()
     for link in links:
@@ -111,22 +112,26 @@ def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
             children = [t for t in children if t.run == run]
             if link.transport != "steered":
                 children = [t for t in children if not t.opening_message or t.opening_message == link.message]
-        arrival = next((t for t in children if (not run or t.run == run)
+        arrival = next((t for t in children if t.run == run
                         and (not link.target_turn or t.provider_turn == link.target_turn)), None)
         if not parent or (not arrival and link.status not in STOPPED):
             raise Unavailable("T3 could not verify both ends of a link.")
-        if not link.message and arrival and arrival != children[0]:
+        if not link.message and arrival and (arrival != children[0] or arrival.sender_thread not in (None, parent.thread)):
             raise Unavailable("T3 could not verify the child run.")
-        if arrival and link.transport != "steered":
-            key = (arrival.thread, arrival.run)
-            if run == link.child_run and link.task and tasks.setdefault(key, link.task) != link.task:
+        # A moved message keeps its source task. The destination run has its own task.
+        if link.task and link.child_run:
+            key = (link.child, link.child_run)
+            if tasks.setdefault(key, link.task) != link.task:
                 raise Unavailable("Two T3 tasks claim the same run.")
+        if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
-        _link(link, parent, [by_turn[t.provider_turn] for t in children], by_turn[arrival.provider_turn] if arrival else None)
-    for turn in turns:
-        root = by_turn[turn.provider_turn][-1]
+        _link(link, groups[parent], [groups[t] for t in children], groups.get(arrival))
+    for turn, group in groups.items():
+        root = group[-1]
         # The parent belongs to the thread. The task belongs to one run, including its retries.
         task = tasks.get((turn.thread, turn.run), turn.delegated_task)
+        if turn.delegated_task and task != turn.delegated_task:
+            raise Unavailable("The T3 run and its delivery refer to different tasks.")
         if task:
             root["attributes"].append(spans._attr("agent.t3.task_id", spans._ident(32, "t3-task", task)))
         # A terminal send can leave only the recipient's opening message. Never invent a source tool.

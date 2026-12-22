@@ -196,6 +196,32 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link,
     return replace(link, received_run=run, transport=delivery, target_turn=turn, received_at=received)
 
 
+def _launch_without_run(db: sqlite3.Connection, link: Link) -> Link | None:
+    # T3 uses the first run only if it has no spawn transfer. A canceled transfer can have no target.
+    rows = db.execute("""
+        SELECT CASE WHEN x.type IS NULL THEN r.run_id ELSE x.target_run_id END,
+               json_extract(t.payload_json, '$.forkedFrom.nodeId')
+        FROM orchestration_v2_projection_threads t
+        LEFT JOIN orchestration_v2_projection_context_transfers x
+          ON x.target_thread_id = t.thread_id AND x.type = 'subagent_spawn'
+          AND x.source_thread_id = json_extract(t.payload_json, '$.lineage.parentThreadId')
+        LEFT JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id AND r.ordinal = 1
+        WHERE t.thread_id = ?
+    """, (link.child,)).fetchall()
+    if len(rows) != 1:
+        raise Unavailable("T3 could not identify the child launch.")
+    run, original = rows[0]
+    if original and original != link.task:
+        return None
+    # A follow-up task can stop before its first provider turn.
+    if not original and db.execute("""
+        SELECT 1 FROM orchestration_v2_projection_runs
+        WHERE thread_id = ? AND ordinal > 1 AND json_extract(payload_json, '$.delegatedTaskId') = ?
+    """, (link.child, link.task)).fetchone():
+        return None
+    return replace(link, child_run=run)
+
+
 def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], turns: list[Turn]) -> list[Link]:
     # A peer can start a new task under the original parent. Only the actual send owns this link.
     links = []
@@ -237,9 +263,6 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
             if identity in seen:
                 continue
             seen.add(identity)
-            attempts = provider_runs.get((child, run), [])
-            if task and any(t.delegated_task and t.delegated_task != task for t in attempts):
-                raise Unavailable("The T3 run and its delivery refer to different tasks.")
             # A host span represents the tool call. Its task can last much longer.
             tool_times = {"start": start, "end": end} if start and end else {}
             if name == "delegate_task":
@@ -247,7 +270,10 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
                 if not link or child != link.child or turn != link.provider_turn:
                     raise Unavailable("The T3 launch does not match the child task.")
                 matched_tasks.add(task)
-                links.append(replace(link, call_id=call, child_run=run, **tool_times))
+                launch = replace(link, child_run=run) if run else _launch_without_run(db, link)
+                if not launch:
+                    raise Unavailable("The T3 launch refers to a follow-up task.")
+                links.append(replace(launch, call_id=call, **tool_times))
                 continue
             if child not in threads:
                 continue
@@ -263,15 +289,12 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
                 links.append(confirmed)
     # T3 can record a follow-up task under the original parent without a matching tool.
     launched = {link.child for link in links if not link.message}
-    resumed = {(turn.thread, turn.delegated_task) for turn in turns if turn.delegated_task}
     for link in tasks.values():
-        if link.task in matched_tasks or link.child in launched or (link.child, link.task) in resumed:
+        if link.task in matched_tasks or link.child in launched:
             continue
-        # A canceled launch can have no provider turn. Never use the next peer run as its target.
-        first = db.execute("""
-            SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal LIMIT 1
-        """, (link.child,)).fetchone()
-        links.append(replace(link, child_run=first[0]) if first else link)
+        launch = _launch_without_run(db, link)
+        if launch:
+            links.append(launch)
     return links
 
 
