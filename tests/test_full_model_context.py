@@ -821,7 +821,7 @@ class ClaudeTest(Shared):
             self.assertNotIn("input_messages", flush._replayable(partial, "claude-code\ts\tp3", "project", [model])[0])
 
     def test_queue_flag_alone_cannot_authorize_a_prompt(self) -> None:
-        for change in ({"promptSource": "sdk"}, {"origin": None}, {"queueTranscriptOnly": False},
+        for change in ({"promptSource": "sdk"}, {"origin": None}, {"rowSource": "local"}, {"queueTranscriptOnly": False},
                        {"turnPromptId": "queue-id"}, {"turnOrigin": "task_notification"}, self._notice("other")):
             with self.subTest(change=change):
                 rows = [*self._launch(), {**self._notice(), **change}, {**_prompt("a", "now", "next", 4), "turnPromptId": "now"}]
@@ -1029,6 +1029,10 @@ class ClaudeTest(Shared):
                                                         "agent_transcript_path": str(sub)}], attempts=1)
                 [model] = [e for e in events if e["event"] == "model" and e.get("agent_id") == "child"]
                 self.assertEqual(model["response_id"], "msg_r3")
+                if allowed:
+                    [parent] = [e for e in events if e["event"] == "model" and not e.get("agent_id")]
+                    prefix = parent["input_messages"]
+                    self.assertEqual(model["input_messages"][:len(prefix)], prefix)
                 self.assertNotIn("parent result", json.dumps(model))
                 for earlier in (None, {"dest": "other", "replay": "transcript"}, {"dest": "p", "replay": "none"},
                                 {"dest": "p", "replay": "transcript"}):
@@ -1248,7 +1252,8 @@ class ReplayTest(HookCase):
                     {**base, "event": "tool", "tool_name": "Bash", "tool_call_id": "inner",
                      "tool_input": "[REDACTED:custom_command]", "ts": T0 + 1000 * second},
                 ], attempts=1)
-                clean = redact.redact_events(events, redact.ruleset(), [])
+                clean = redact.redact_events(events, redact.ruleset({"redactPatterns": ["script"]}), [])
+                self.assertEqual({e["exec_call_id"] for e in clean if "exec_call_id" in e}, {"script"})
                 self.assertNotIn("private part", json.dumps(clean))
                 self.assertNotIn("private end", json.dumps(clean))
                 self.assertNotIn("dynamic()", json.dumps(clean))
@@ -1275,11 +1280,11 @@ class ReplayTest(HookCase):
                     {**shell, "event": "tool_start", "ts": T0 + (5500 if overlap else 2200)},
                     {**shell, "event": "tool", "ts": T0 + 6000, "tool_output": "[REDACTED:custom_path]"},
                 ], attempts=1)
-                clean = redact.redact_events(events, redact.ruleset(), [])
+                clean = redact.redact_events(events, redact.ruleset({"redactPatterns": ["first|second"]}), [])
                 self.assertNotIn("protected output", json.dumps(clean))
                 self.assertNotIn("dynamic()", json.dumps(clean))
                 self.assertIn("public result", json.dumps(clean))
-                self.assertTrue({"first", "second"}.issubset(redact.hidden_calls(clean)[""]))
+                self.assertEqual(set(redact.hidden_calls(clean)[""]), {"first", "second"})
 
     def test_codex_wait_in_a_later_turn_obeys_the_original_command_rule(self) -> None:
         rows = [META, *_opens("first", 1), _item(_text("user", "run"), 1),

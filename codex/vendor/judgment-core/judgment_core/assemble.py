@@ -382,6 +382,7 @@ class Fold:
                 root = child_root_turn(event)
                 if root and (root == open_turn or _key(harness, session, root) in s["closed"]):
                     parent_turn = root
+                    s["codex_turns"][child_key] = root
                     if root == open_turn:
                         # A fresh native turn can resume an idle agent in the same parent turn.
                         s["ended"].pop(bound, None)
@@ -455,7 +456,8 @@ class Fold:
         if harness == "cursor" and kind == "tool_start" and event.get("task_pending") is True:
             s["task_open"][effective_session] = [effective_turn, str(event.get("tool_call_id") or "")]
 
-        if child_key and parent_turn and parent_turn != turn:
+        # A fallback binding can belong to the previous turn while the rollout catches up.
+        if child_key and kind == "subagent_start" and parent_turn and parent_turn != turn:
             s["codex_turns"][child_key] = parent_turn
         if kind == "subagent_end" and agent and not background and s["binds"].get(bound, parent_turn) == parent_turn:
             s["pending"].pop(bound, None)

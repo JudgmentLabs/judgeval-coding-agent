@@ -732,10 +732,9 @@ def enrich_codex_events(
     attempts: int = 20,
     pause: float = 0.1,
 ) -> list[dict]:
-    source = events
-    if not any(event.get("harness") == "codex" for event in source):
+    if not any(event.get("harness") == "codex" for event in events):
         return events
-    main = [event for event in source if not event.get("agent_id")]
+    main = [event for event in events if not event.get("agent_id")]
     seed = next((event for event in main if event.get("session_id") and event.get("turn_id")), {})
     path_value = next((event.get("transcript_path") for event in main if event.get("transcript_path")), "")
     parent_path = Path(str(path_value)) if path_value else None
@@ -749,7 +748,10 @@ def enrich_codex_events(
     parent = _read(parent_path, turn_id, prompt, attempts, pause, hook_models, since_ms=since) if parent_path else None
 
     out = [dict(event) for event in events]
+    children: dict[str, list[dict]] = {}
     for event in out:
+        if event.get("agent_id"):
+            children.setdefault(str(event["agent_id"]), []).append(event)
         if event.get("tool_input") is not None:
             event["tool_input"] = _redact(event["tool_input"])
     windows: dict[str, dict[str, tuple[int, int]]] = {}
@@ -763,16 +765,14 @@ def enrich_codex_events(
 
     spawned = parent["spawned"] if parent else {}
     names = {}
-    for event in source:
+    for event in events:
         tool_input = event.get("tool_input")
         if event.get("event") == "tool" and "spawn_agent" in str(event.get("tool_name") or "") and isinstance(tool_input, dict):
             names[spawned.get(str(event.get("tool_call_id") or ""), "")] = str(tool_input.get("task_name") or "")
-    agents = list(dict.fromkeys(str(event.get("agent_id")) for event in source if event.get("agent_id")))
-    for agent_id in agents:
-        mine = [event for event in source if str(event.get("agent_id") or "") == agent_id]
+    for agent_id, mine in children.items():
         stopped = any(event.get("event") == "subagent_end" for event in mine)
         want = sum(1 for event in mine if event.get("event") == "model" and not event.get("is_error"))
-        child_path = _child_path(source, agent_id, parent_path)
+        child_path = _child_path(mine, agent_id, parent_path)
         child = _read(child_path, "", "", attempts if stopped else 1, pause, want, root_turn_id=turn_id) if child_path else None
         name = (child["task_name"] if child else "") or names.get(agent_id, "")
         asked = next((str(event["prompt"]) for event in mine if event.get("event") == "subagent_prompt" and event.get("prompt")), "")
@@ -784,8 +784,8 @@ def enrich_codex_events(
             label = asked or task
         else:
             label = f"Subagent task: {agent_type}"
-        for event in out:
-            if str(event.get("agent_id") or "") == agent_id and event.get("event") in ("subagent_start", "subagent_end", "subagent_prompt"):
+        for event in mine:
+            if event.get("event") in ("subagent_start", "subagent_end", "subagent_prompt"):
                 event["prompt"] = label
                 if name:
                     event["agent_name"] = name
@@ -809,8 +809,8 @@ def enrich_codex_events(
         if event.get("response_id"):
             event["message_id"] = text_id(str(event["response_id"]))
 
-    starts = {(str(event.get("agent_id") or ""), str(event.get("tool_call_id") or "")): event.get("ts") for event in source if event.get("event") == "tool_start"}
-    hooked = {(str(event.get("agent_id") or ""), str(event.get("tool_call_id") or "")) for event in source if event.get("event") == "tool"}
+    starts = {(str(event.get("agent_id") or ""), str(event.get("tool_call_id") or "")): event.get("ts") for event in events if event.get("event") == "tool_start"}
+    hooked = {(str(event.get("agent_id") or ""), str(event.get("tool_call_id") or "")) for event in events if event.get("event") == "tool"}
     for event in out:
         if event.get("event") not in ("tool_start", "tool"):
             continue
