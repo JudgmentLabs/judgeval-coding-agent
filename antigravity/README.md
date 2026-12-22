@@ -68,9 +68,11 @@ Antigravity does not expose the complete provider request, system prompt, tool c
 
 The original model ID stays on the model span. For Gemini effort variants, Judgment uses the base model for its cost estimate.
 
-Each child has its own conversation in the root session. A peer message stays on the sender's tool call and in the recipient's input. A background reply can update the original trace. A new user prompt starts a new trace, even when it resumes an existing child.
+Each child has its own conversation in the root session. A peer message stays on the sender's tool call and in the recipient's input. A multi-child `invoke_subagent` call (`Subagents` array) binds each returned `conversationId` under the launching agent, and a resumed nested child stays under its original parent even when a peer messages it. A background reply, genuine system timer wake, or background task completion without an intervening user prompt updates the original trace, and late tool results stay on the turn that started them. A new user prompt starts a new trace, even when it resumes an existing child.
 
-An idle notice can resume a background turn. The sender checks the child ID in the notice against that turn. The CLI can reject an empty model response and retry. The failed attempt keeps its usage. The next request omits the failed response.
+An idle notice can resume a background turn. The sender checks the child ID in the notice against that turn. The CLI can reject an empty model response or record a system error step without a planner response and retry. The failed attempt keeps its status and any usage. The next request and later history omit any failed or empty assistant response.
+
+In sanitized capture (the default), `manage_task` results and task completion messages withhold task logs on disk and in exports unless the creating tool step in the same turn is verified as not redacted. Set `"capture": "full"` explicitly to keep raw task output without verification.
 
 If the CLI stops before the final hook, the queue can hold a partial turn. A tool result that says a message was sent cannot confirm that the recipient ran. Check the recipient's next model input. For a test across turns, use [streamed prompts](https://antigravity.google/docs/cli/headless/) to keep one CLI process open.
 

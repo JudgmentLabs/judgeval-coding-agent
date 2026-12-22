@@ -1,16 +1,37 @@
 include "prepare";
 
-# The launch result identifies a new child. A later message can resume the same child.
+def is_uuid:
+  type == "string" and test("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$");
+
+def capture_mode($cfg):
+  (if ($cfg | type) == "object" then $cfg else {} end) as $c
+  | {metadata: "metadata", full: "full", sanitized: "sanitized"}[$c.capture | strings]
+    // if $c.redact == false then "full" else "sanitized" end;
+
+# The launch result identifies new children. A later message can resume a child.
+def target_agents:
+  if (.error // "") != "" then []
+  elif .toolCall.name == "invoke_subagent" then
+    (if (.result | type) == "string" then (try (.result | fromjson) catch null) else .result end) as $r
+    | if ($r | type) == "object" then
+        if ($r.conversationId | is_uuid) then [$r.conversationId]
+        elif ($r.conversationIds | type) == "array" then [$r.conversationIds[] | select(is_uuid)]
+        elif (($r.subagents // $r.Subagents // $r.results) | type) == "array" then
+          [($r.subagents // $r.Subagents // $r.results)[] | objects | .conversationId | select(is_uuid)]
+        else [] end
+      elif ($r | type) == "array" then
+        [$r[] | (if type == "string" then . elif type == "object" then .conversationId else empty end) | select(is_uuid)]
+      else [] end
+  elif .toolCall.name == "send_message" and (.toolCall.args.Recipient | is_uuid) then
+    [.toolCall.args.Recipient]
+  else [] end;
+
 def target_agent:
-  if (.error // "") != "" then null
-  elif .toolCall.name == "invoke_subagent" and (.result | type) == "string" then
-    (try (.result | capture("\"conversationId\"\\s*:\\s*\"(?<id>[0-9a-fA-F-]{36})\"").id) catch null) // null
-  elif .toolCall.name == "send_message" and (.toolCall.args.Recipient | type) == "string"
-    and (.toolCall.args.Recipient | test("^[0-9a-fA-F-]{36}$")) then .toolCall.args.Recipient
-  else null end;
+  target_agents | if length == 0 then null elif length == 1 then .[0] else . end;
 
 # The invocation number restarts at zero for each prompt. The step index continues across turns.
-(.rootConversationId // .conversationId) as $root_id
+capture_mode($cfg[0]) as $capture
+| (.rootConversationId // .conversationId) as $root_id
 | select(($root_id | type) == "string" and $root_id != "" and (.conversationId | type) == "string" and .conversationId != "")
 | (.conversationId != $root_id) as $child
 | ({
@@ -36,9 +57,16 @@ def target_agent:
   elif .hookEventName == "PreToolUse" or .hookEventName == "PostToolUse" then
     select((.toolCall.id | type) == "string" and .toolCall.id != "")
     | $base + {tool_name: .toolCall.name, tool_call_id: .toolCall.id, tool_input: (.toolCall.args // {})}
+      + (if (.stepIdx | type) == "number" and .stepIdx >= 0 and .stepIdx == (.stepIdx | floor)
+         then {message_id: (.stepIdx | tostring)} else {} end)
       + (if .hookEventName == "PreToolUse" then {event: "tool_start"}
          else {event: "tool", is_error: ((.error // "") != ""), bind_agent: target_agent,
-               tool_output: (if (.error // "") != "" then .error else (.result // "") end)} end)
+               tool_output: (
+                 if (.error // "") != "" then .error
+                 elif .toolCall.name == "manage_task" and $capture != "full" then
+                   if (.result // "") == "" then "" else "[REDACTED:task_output]" end
+                 else (.result // "") end
+               )} end)
   elif .hookEventName == "Stop" then
     $base + {
       event: (if $child then "subagent_end" else "turn_end" end),

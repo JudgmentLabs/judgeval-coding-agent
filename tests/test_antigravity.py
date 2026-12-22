@@ -442,3 +442,375 @@ class Antigravity(unittest.TestCase):
         self.assertTrue(self.flush())
         self.assertNotIn("old answer", self.sink.text())
         self.assertNotIn("future answer", self.sink.text())
+
+    def test_redacted_background_task_logs_never_leak_via_manage_task_or_system_message(self):
+        self.sb.set_tracing({"enabled": True, "redactPaths": ["private.txt"]})
+        task_id = "parent/task-2"
+        manage_raw = (f"Task: {task_id}\nStatus: DONE\nLog: file:///tmp/task-2.log\n"
+                      "Log output:\nPRIVATE_SECRET_VALUE\nLast progress: PRIVATE_SECRET_VALUE")
+        self.write(
+            planner(1, tool_calls=[{"name": "run_command", "args": {"CommandLine": "cat private.txt"}}]),
+            {"step_index": 2, "type": "GENERIC",
+             "content": f"Created At: 2026-12-21T00:00:00Z\nTool is running as a background task with task id: {task_id}\nTask Description: Read file"},
+            planner(3, tool_calls=[{"name": "manage_task", "args": {"Action": "status", "TaskId": task_id}}]),
+            {"step_index": 6, "type": "GENERIC",
+             "content": f"Created At: 2026-12-21T00:00:00Z\nCompleted At: 2026-12-21T00:00:01Z\n{manage_raw}"},
+            message(7, task_id, f'Task id "{task_id}" finished with result:\nCommand output:\nPRIVATE_SECRET_VALUE\nLog: file:///tmp/task-2.log'),
+            planner(8, "checked"),
+            {"step_index": 9, "type": "USER_INPUT", "content": "follow up"},
+            planner(10, "done"),
+        )
+        run_call = {"id": "call_run", "name": "run_command", "args": {"CommandLine": "cat private.txt"}}
+        manage_call = {"id": "call_manage", "name": "manage_task", "args": {"Action": "status", "TaskId": task_id}}
+        self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="check")
+        self.hook("PreToolUse", stepIdx=2, toolCall=run_call)
+        self.hook("PostToolUse", stepIdx=2, toolCall=run_call, result="PRIVATE_SECRET_VALUE")
+        self.hook("PostInvocation", initialNumSteps=1, invocationNum=0)
+        self.hook("PreInvocation", initialNumSteps=3, invocationNum=1, lastUserInput="check")
+        self.hook("PreToolUse", stepIdx=6, toolCall=manage_call)
+        self.hook("PostToolUse", stepIdx=6, toolCall=manage_call, result=manage_raw)
+        self.hook("PostInvocation", initialNumSteps=3, invocationNum=1)
+        self.assertNotIn("PRIVATE_SECRET_VALUE", self.sb.state_text())
+        self.assertNotIn("private.txt", self.sb.state_text())
+        self.request(7, number=2, prompt="check")
+        self.hook("Stop")
+        self.request(10, prompt="follow up")
+        self.hook("Stop")
+        spans = self.flush()
+        self.assertNotIn("PRIVATE_SECRET_VALUE", self.sink.text() + self.sb.state_text())
+        self.assertNotIn("private.txt", self.sink.text() + self.sb.state_text())
+        [manage_span] = [attrs(s) for s in spans if s["name"] == "manage_task"]
+        self.assertEqual(manage_span["judgment.output"], "[REDACTED:custom_path]")
+        llms = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertIn("[REDACTED:custom_path]", llms[2]["judgment.input"])
+        self.assertIn(f"sender={task_id}", llms[2]["judgment.input"])
+        self.assertIn("[REDACTED:custom_path]", llms[3]["judgment.input"])
+
+    def test_safe_background_task_preserves_logs_and_scrubs_secrets(self):
+        self.sb.set_tracing({"enabled": True, "redactPaths": ["private.txt"]})
+        token = SECRETS["github_token"]["core"]
+        task_id = "parent/task-2"
+        manage_raw = f"Task: {task_id}\nStatus: DONE\nLog: file:///tmp/task-2.log\nLog output:\nSAFE_LOG_LINE {token}"
+        self.write(
+            planner(1, tool_calls=[{"name": "run_command", "args": {"CommandLine": "make status"}}]),
+            {"step_index": 2, "type": "GENERIC",
+             "content": f"Created At: 2026-12-21T00:00:00Z\nTool is running as a background task with task id: {task_id}\nTask Description: Safe"},
+            planner(3, tool_calls=[{"name": "manage_task", "args": {"Action": "status", "TaskId": task_id}}]),
+            {"step_index": 6, "type": "GENERIC",
+             "content": f"Created At: 2026-12-21T00:00:00Z\nCompleted At: 2026-12-21T00:00:01Z\n{manage_raw}"},
+            message(7, task_id, f'Task id "{task_id}" finished with result:\nCommand output:\nSAFE_LOG_LINE {token}'),
+            planner(8, "done"),
+        )
+        run_call = {"id": "call_run", "name": "run_command", "args": {"CommandLine": "make status"}}
+        manage_call = {"id": "call_manage", "name": "manage_task", "args": {"Action": "status", "TaskId": task_id}}
+        self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="go")
+        self.hook("PreToolUse", stepIdx=2, toolCall=run_call)
+        self.hook("PostInvocation", initialNumSteps=1, invocationNum=0)
+        self.hook("PreInvocation", initialNumSteps=3, invocationNum=1, lastUserInput="go")
+        self.hook("PreToolUse", stepIdx=6, toolCall=manage_call)
+        self.hook("PostToolUse", stepIdx=6, toolCall=manage_call, result=manage_raw)
+        self.hook("PostInvocation", initialNumSteps=3, invocationNum=1)
+        self.assertNotIn("SAFE_LOG_LINE", self.sb.state_text())
+        self.assertNotIn(token, self.sb.state_text())
+        self.request(7, number=2, prompt="go")
+        self.hook("Stop")
+        spans = self.flush()
+        self.assertNotIn(token, self.sink.text() + self.sb.state_text())
+        [manage_span] = [attrs(s) for s in spans if s["name"] == "manage_task"]
+        self.assertIn("SAFE_LOG_LINE [REDACTED:github_token]", manage_span["judgment.output"])
+        llms = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertIn("SAFE_LOG_LINE [REDACTED:github_token]", llms[-1]["judgment.input"])
+
+    def test_unverified_task_logs_withheld_by_default_and_kept_in_full_mode(self):
+        task_id = "parent/task-9"
+        manage_raw = f"Task: {task_id}\nStatus: DONE\nLog output:\nUNVERIFIED_LOG"
+        for capture, expect_visible in (("sanitized", False), ("full", True)):
+            with self.subTest(capture=capture):
+                self.sb.set_tracing({"enabled": True, "capture": capture})
+                agent = f"parent-{capture}"
+                path = self.transcript(agent)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                rows = [
+                    planner(1, tool_calls=[{"name": "manage_task", "args": {"Action": "status", "TaskId": f"{agent}/task-9"}}]),
+                    {"step_index": 2, "type": "GENERIC", "content": f"Created At: 2026-12-21T00:00:00Z\nTask: {agent}/task-9\nLog output:\nUNVERIFIED_LOG"},
+                    message(3, f"{agent}/task-9", "Command output:\nUNVERIFIED_LOG"),
+                    planner(4, "ok"),
+                ]
+                path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                base = {"rootConversationId": agent, "conversationId": agent, "transcriptPath": str(path)}
+                manage_call = {"id": "call_m", "name": "manage_task", "args": {"Action": "status", "TaskId": f"{agent}/task-9"}}
+                self.hook("PreInvocation", agent, initialNumSteps=1, invocationNum=0, lastUserInput="go", **base)
+                self.hook("PostToolUse", agent, stepIdx=2, toolCall=manage_call, result=manage_raw.replace(task_id, f"{agent}/task-9"), **base)
+                self.hook("PostInvocation", agent, initialNumSteps=1, invocationNum=0, **base)
+                self.hook("PreInvocation", agent, initialNumSteps=3, invocationNum=1, lastUserInput="go", **base)
+                self.hook("PostInvocation", agent, initialNumSteps=3, invocationNum=1, **base)
+                self.hook("Stop", agent, **base)
+                spans = [s for s in self.flush() if attrs(s).get("judgment.session_id") == agent]
+                exported = json.dumps(spans)
+                if expect_visible:
+                    self.assertIn("UNVERIFIED_LOG", exported)
+                else:
+                    self.assertNotIn("UNVERIFIED_LOG", exported)
+                    self.assertNotIn("UNVERIFIED_LOG", self.sb.state_text())
+                    self.assertIn("[REDACTED:task_output]", exported)
+
+    def test_sensitive_path_key_aliases_hide_calls_in_queue_and_export(self):
+        self.sb.set_tracing({"enabled": True, "redactPaths": ["secret/*"]})
+        cases = [
+            ("view_file", {"AbsolutePath": "secret/a.txt"}),
+            ("write_to_file", {"TargetFile": "secret/b.txt"}),
+            ("grep_search", {"SearchPath": "secret/dir", "Query": "x"}),
+            ("edit_notebook", {"NotebookPath": "secret/c.ipynb"}),
+            ("list_dir", {"DirectoryPath": "secret/sub"}),
+            ("run_command", {"CommandLine": "ls", "Cwd": "secret/work"}),
+        ]
+        self.write(planner(1), planner(10, "done"))
+        self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="go")
+        for idx, (name, args) in enumerate(cases, 2):
+            call = {"id": f"alias_{idx}", "name": name, "args": args}
+            self.hook("PreToolUse", stepIdx=idx, toolCall=call)
+            self.hook("PostToolUse", stepIdx=idx, toolCall=call, result=f"private_out_{idx}")
+        safe_call = {"id": "safe_call", "name": "view_file", "args": {"AbsolutePath": "public/readme.md"}}
+        self.hook("PostToolUse", stepIdx=9, toolCall=safe_call, result="public_ok")
+        self.hook("PostInvocation", initialNumSteps=1, invocationNum=0)
+        self.request(10, number=1)
+        self.hook("Stop")
+        queue_text = self.sb.state_text()
+        for idx, (_name, args) in enumerate(cases, 2):
+            for value in args.values():
+                if value.startswith("secret/"):
+                    self.assertNotIn(value, queue_text)
+            self.assertNotIn(f"private_out_{idx}", queue_text)
+        spans = self.flush()
+        combined = self.sink.text() + self.sb.state_text()
+        for idx, (_name, args) in enumerate(cases, 2):
+            for value in args.values():
+                if value.startswith("secret/"):
+                    self.assertNotIn(value, combined)
+            self.assertNotIn(f"private_out_{idx}", combined)
+        tool_spans = {attrs(s)["gen_ai.tool.call.id"]: attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "tool"}
+        for idx in range(2, 2 + len(cases)):
+            self.assertEqual(tool_spans[f"alias_{idx}"]["judgment.input"], "[REDACTED:custom_path]")
+            self.assertEqual(tool_spans[f"alias_{idx}"]["judgment.output"], "[REDACTED:custom_path]")
+        self.assertEqual(tool_spans["safe_call"]["judgment.output"], "public_ok")
+
+    def test_multi_child_subagents_launch_binds_and_authenticates_each_child(self):
+        child1 = "317cc8b5-032b-4ee5-b082-a2b8b3117d3b"
+        child2 = "417cc8b5-032b-4ee5-b082-a2b8b3117d3c"
+        self.write(planner(1, "done"))
+        self.write(message(0, "parent", "delegate two"), planner(1), agent="middle")
+        self.write(message(0, "middle", "check alpha"), planner(1, "alpha ok"), agent=child1)
+        self.write(message(0, "middle", "check beta"), planner(1, "beta ok"), agent=child2)
+        self.request(1)
+        self.hook("PreInvocation", "middle", initialNumSteps=0, invocationNum=0)
+        task = {"name": "invoke_subagent", "id": "launch_many", "args": {"Subagents": [
+            {"TypeName": "research", "Role": "Alpha", "Prompt": "check alpha"},
+            {"TypeName": "research", "Role": "Beta", "Prompt": "check beta"},
+        ]}}
+        result = json.dumps({"subagents": [{"conversationId": child1}, {"conversationId": child2}]})
+        self.hook("PostToolUse", "middle", toolCall=task, result=result)
+        self.hook("PostInvocation", "middle", initialNumSteps=0, invocationNum=0)
+        self.request(0, agent=child1)
+        self.request(0, agent=child2)
+        self.hook("Stop", child1)
+        self.hook("Stop", child2)
+        self.hook("Stop", "middle")
+        self.hook("Stop")
+        agents = {attrs(s)["judgment.agent_id"]: s for s in self.flush() if attrs(s)["judgment.span_kind"] == "agent"}
+        for cid, name, prompt in ((child1, "Alpha", "check alpha"), (child2, "Beta", "check beta")):
+            self.assertEqual(agents[cid]["name"], name)
+            self.assertEqual(agents[cid]["parentSpanId"], agents["middle"]["spanId"])
+            self.assertEqual(attrs(agents[cid])["judgment.parent_agent_id"], "middle")
+            self.assertEqual(attrs(agents[cid])["judgment.input"], prompt)
+        # Also verify top-level array and conversationIds shapes bind every returned child.
+        child3 = "917cc8b5-032b-4ee5-b082-a2b8b3117d31"
+        child4 = "a17cc8b5-032b-4ee5-b082-a2b8b3117d32"
+        self.hook("PostToolUse", "middle", toolCall={"name": "invoke_subagent", "id": "arr", "args": {"Subagents": []}},
+                  result=json.dumps([{"conversationId": child3}, {"conversationId": child4}]))
+        self.hook("PostToolUse", "middle", toolCall={"name": "invoke_subagent", "id": "ids", "args": {"Subagents": []}},
+                  result=json.dumps({"conversationIds": [child3, child4]}))
+        self.assertEqual([e["bind_agent"] for e in self.sb.inbox()], [[child3, child4], [child3, child4]])
+
+    def test_arbitrary_text_with_conversation_id_does_not_bind_ownership(self):
+        fake = "517cc8b5-032b-4ee5-b082-a2b8b3117d3d"
+        self.hook("PostToolUse", "middle", toolCall={"name": "invoke_subagent", "id": "bad1", "args": {"Prompt": "x"}},
+                  result=f'Freeform log mentioning "conversationId": "{fake}"')
+        self.hook("PostToolUse", "middle", toolCall={"name": "invoke_subagent", "id": "bad2", "args": {"Prompt": "x"}},
+                  result=json.dumps({"note": fake}))
+        self.hook("PostToolUse", "middle", toolCall={"name": "read_file", "id": "bad3", "args": {"Path": "note.txt"}},
+                  result=json.dumps({"conversationId": fake}))
+        for event in self.sb.inbox():
+            self.assertIsNone(event.get("bind_agent"))
+
+    def test_late_tool_result_after_background_stop_stays_on_original_turn(self):
+        self.write(planner(1), planner(3, "waiting"), {"step_index": 4, "type": "USER_INPUT", "content": "next"}, planner(5, "second"))
+        timer = {"name": "schedule", "id": "timer_late", "args": {"DurationSeconds": 60}}
+        cmd = {"name": "run_command", "id": "cmd_late", "args": {"CommandLine": "echo slow"}}
+        self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="first")
+        self.hook("PreToolUse", stepIdx=2, toolCall=timer)
+        self.hook("PreToolUse", stepIdx=2, toolCall=cmd)
+        self.hook("PostInvocation", initialNumSteps=1, invocationNum=0)
+        self.request(3, number=1, prompt="first")
+        self.hook("Stop", fullyIdle=False)
+        [first_root] = roots(self.flush())
+        # Timer finishes while no turn is open: must not be dropped.
+        self.hook("PostToolUse", stepIdx=2, toolCall=timer, result="timer completed")
+        after_timer = self.flush()
+        self.assertEqual(len({s["traceId"] for s in roots(after_timer)}), 1)
+        self.assertTrue(any(s["name"] == "schedule" and attrs(s)["judgment.output"] == "timer completed" for s in after_timer))
+        # A new user turn opens, then Turn 1's background command finishes: must stay on Turn 1.
+        self.hook("PreInvocation", initialNumSteps=5, invocationNum=0, lastUserInput="next")
+        self.hook("PostToolUse", stepIdx=2, toolCall=cmd, result="slow finished")
+        self.hook("PostInvocation", initialNumSteps=5, invocationNum=0, lastUserInput="next")
+        self.hook("Stop", fullyIdle=True)
+        spans = self.flush()
+        cmd_spans = [s for s in spans if s["name"] == "run_command"]
+        self.assertTrue(cmd_spans)
+        self.assertEqual({s["traceId"] for s in cmd_spans}, {first_root["traceId"]})
+        second_roots = [s for s in roots(spans) if s["traceId"] != first_root["traceId"]]
+        self.assertEqual(len(second_roots), 1)
+        self.assertFalse(any(s["traceId"] == second_roots[0]["traceId"] and s["name"] == "run_command" for s in spans))
+
+    def test_system_timer_and_background_task_wakes_resume_turn_only_without_user_input(self):
+        task_id = "parent/task-2"
+        self.write(
+            planner(1, "waiting"),
+            {"step_index": 2, "type": "GENERIC", "content": f"Tool is running as a background task with task id: {task_id}"},
+            message(3, "system", "Timer fired: check build"),
+            planner(4, "still waiting"),
+            message(5, task_id, f'Task id "{task_id}" finished with result:\nCommand output:\nok'),
+            planner(6, "all done"),
+            {"step_index": 7, "type": "USER_INPUT", "content": "fresh prompt"},
+            message(8, "system", "Later timer"),
+            planner(9, "fresh answer"),
+        )
+        self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="start")
+        self.hook("PreToolUse", stepIdx=2, toolCall={"id": "c_run", "name": "run_command", "args": {"CommandLine": "echo ok"}})
+        self.hook("PostInvocation", initialNumSteps=1, invocationNum=0)
+        self.hook("Stop", fullyIdle=False)
+        [first_root] = roots(self.flush())
+        # Genuine system timer wake with no intervening USER_INPUT resumes Turn 1.
+        self.request(3, prompt="start")
+        self.hook("Stop", fullyIdle=False)
+        # Background task completion wake with no intervening USER_INPUT also resumes Turn 1.
+        self.request(5, prompt="start")
+        self.hook("Stop", fullyIdle=False)
+        after_wakes = self.flush()
+        self.assertEqual({s["traceId"] for s in roots(after_wakes)}, {first_root["traceId"]})
+        self.assertEqual(attrs(roots(after_wakes)[-1])["judgment.output"], "all done")
+        # Intervening USER_INPUT before a system message starts a new trace.
+        self.request(8, prompt="fresh prompt")
+        self.hook("Stop", fullyIdle=True)
+        final_spans = self.flush()
+        self.assertEqual(len({s["traceId"] for s in roots(final_spans)}), 2)
+
+    def test_delayed_child_starting_after_background_stop_joins_original_turn(self):
+        self.write(planner(1, "waiting"))
+        self.write(message(0, "parent", "delayed task"), planner(1, "child done"), agent="late_child")
+        self.request(1)
+        self.hook("Stop", fullyIdle=False)
+        [first_root] = roots(self.flush())
+        self.request(0, agent="late_child")
+        self.hook("Stop", "late_child")
+        spans = self.flush()
+        [child] = [s for s in spans if attrs(s).get("judgment.agent_id") == "late_child"]
+        self.assertEqual(child["traceId"], first_root["traceId"])
+        self.assertEqual(attrs(child)["judgment.output"], "child done")
+
+    def test_resumed_nested_agent_keeps_original_parent_when_messaged_by_peer(self):
+        leaf = "617cc8b5-032b-4ee5-b082-a2b8b3117d3e"
+        self.write(planner(1, "turn1"), {"step_index": 2, "type": "USER_INPUT", "content": "turn2"}, planner(3, "turn2"))
+        self.write(message(0, "parent", "run middle"), planner(1, "m1"),
+                   message(2, "parent", "middle again"), planner(3, "m2"), agent="middle")
+        self.write(message(0, "parent", "run peer"), planner(1, "p1"),
+                   message(2, "parent", "ping leaf"), planner(3, "p2"), agent="peer")
+        self.write(message(0, "middle", "initial check"), planner(1, "leaf1"),
+                   message(2, "peer", "recheck"), planner(3, "leaf2"), agent=leaf)
+        # Turn 1: middle launches leaf.
+        self.request(1, prompt="turn1")
+        self.hook("PreInvocation", "middle", initialNumSteps=0, invocationNum=0)
+        self.hook("PostToolUse", "middle", toolCall={"name": "invoke_subagent", "id": "launch_leaf",
+                  "args": {"TypeName": "research", "Role": "Verifier", "Prompt": "initial check"}},
+                  result=json.dumps({"conversationId": leaf}))
+        self.hook("PostInvocation", "middle", initialNumSteps=0, invocationNum=0)
+        self.request(0, agent="peer")
+        self.request(0, agent=leaf)
+        self.hook("Stop", leaf)
+        self.hook("Stop", "peer")
+        self.hook("Stop", "middle")
+        self.hook("Stop")
+        [turn1_root] = roots(self.flush())
+        # Turn 2: peer messages leaf while middle is also active. Leaf must remain nested under middle.
+        self.request(3, prompt="turn2")
+        self.request(2, agent="middle")
+        self.hook("PreInvocation", "peer", initialNumSteps=2, invocationNum=0)
+        self.hook("PostToolUse", "peer", toolCall={"name": "send_message", "id": "msg_leaf",
+                  "args": {"Recipient": leaf, "Message": "recheck"}}, result="Message sent.")
+        self.hook("PostInvocation", "peer", initialNumSteps=2, invocationNum=0)
+        self.request(2, agent=leaf)
+        self.hook("Stop", leaf)
+        self.hook("Stop", "peer")
+        self.hook("Stop", "middle")
+        self.hook("Stop")
+        turn2_spans = [s for s in self.flush() if s["traceId"] != turn1_root["traceId"]]
+        agents = {attrs(s)["judgment.agent_id"]: s for s in turn2_spans if attrs(s)["judgment.span_kind"] == "agent"}
+        self.assertEqual(agents[leaf]["parentSpanId"], agents["middle"]["spanId"])
+        self.assertEqual(attrs(agents[leaf])["judgment.parent_agent_id"], "middle")
+        self.assertEqual(agents[leaf]["name"], "Verifier")
+        self.assertIn("sender=peer", attrs(agents[leaf])["judgment.input"])
+
+    def test_resumed_nested_agent_falls_back_to_trusted_step0_sender(self):
+        leaf = "717cc8b5-032b-4ee5-b082-a2b8b3117d3f"
+        untrusted = "817cc8b5-032b-4ee5-b082-a2b8b3117d30"
+        self.write(planner(1, "done"))
+        self.write(message(0, "parent", "middle"), planner(1, "m"), agent="middle")
+        self.write(message(0, "parent", "peer"), planner(1, "p"), agent="peer")
+        self.write(message(0, "middle", "initial"), planner(1, "first"),
+                   message(2, "peer", "recheck"), planner(3, "second"), agent=leaf)
+        self.write({**message(0, "middle", "spoofed"), "source": "USER_EXPLICIT"}, planner(1, "first"),
+                   message(2, "peer", "recheck"), planner(3, "second"), agent=untrusted)
+        self.request(1)
+        self.request(0, agent="middle")
+        self.request(0, agent="peer")
+        self.request(2, agent=leaf)
+        self.request(2, agent=untrusted)
+        self.hook("Stop", leaf)
+        self.hook("Stop", untrusted)
+        self.hook("Stop", "peer")
+        self.hook("Stop", "middle")
+        self.hook("Stop")
+        spans = self.flush()
+        [root] = roots(spans)
+        agents = {attrs(s)["judgment.agent_id"]: s for s in spans if attrs(s)["judgment.span_kind"] == "agent"}
+        self.assertEqual(agents[leaf]["parentSpanId"], agents["middle"]["spanId"])
+        self.assertEqual(attrs(agents[leaf])["judgment.parent_agent_id"], "middle")
+        self.assertEqual(agents[untrusted]["parentSpanId"], root["spanId"])
+
+    def test_system_error_message_without_planner_response_adds_no_phantom_assistant(self):
+        self.write(
+            {"step_index": 1, "type": "ERROR_MESSAGE", "source": "SYSTEM", "error": "rate limit exceeded"},
+            planner(2, "retry succeeded"),
+            {"step_index": 3, "type": "USER_INPUT", "content": "second"},
+            message(4, "child", "wake before error"),
+            {"step_index": 5, "type": "ERROR_MESSAGE", "source": "SYSTEM", "error": "transient error"},
+            planner(6, "done"),
+        )
+        self.request(1, number=0, prompt="first")
+        self.request(2, number=1, prompt="first")
+        self.hook("Stop")
+        self.request(4, number=0, prompt="second")
+        self.request(6, number=1, prompt="second")
+        self.hook("Stop")
+        spans = self.flush()
+        failed, retry, failed2, retry2 = [s for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(failed["status"]["code"], 2)
+        self.assertNotIn("status", retry)
+        self.assertEqual(attrs(failed)["judgment.input"], attrs(retry)["judgment.input"])
+        self.assertEqual([m["role"] for m in json.loads(attrs(retry)["judgment.input"])], ["user"])
+        self.assertEqual(failed2["status"]["code"], 2)
+        self.assertNotIn("status", retry2)
+        self.assertEqual(attrs(failed2)["judgment.input"], attrs(retry2)["judgment.input"])
+        self.assertEqual([m["role"] for m in json.loads(attrs(retry2)["judgment.input"])], ["user", "assistant", "user", "user"])
+        self.assertIn("wake before error", attrs(retry2)["judgment.input"])
+        self.assertEqual(attrs(roots(spans)[0])["judgment.output"], "retry succeeded")
+        self.assertEqual(attrs(roots(spans)[1])["judgment.output"], "done")

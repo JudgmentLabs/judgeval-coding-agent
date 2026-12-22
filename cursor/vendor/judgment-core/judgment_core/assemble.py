@@ -14,7 +14,7 @@ import json
 import re
 from pathlib import Path
 
-from judgment_core.antigravity_transcript import wake_sender
+from judgment_core.antigravity_transcript import wake_kind, wake_sender
 from judgment_core.identity import text_id
 
 _EMPTY = {
@@ -33,6 +33,8 @@ _EMPTY = {
     "hidden": {},  # session -> true for a thread the agent app started on its own
     "seen": {},  # session -> last event time, for pruning
     "inbox": {},  # "done" -> ids (name.mtime_ns) of the inbox files the last run folded
+    "ag_calls": {},  # "session\tagent\tcall_id" -> turn (Antigravity tool call owner)
+    "ag_agents": {},  # "session\tagent" -> original launch metadata (Antigravity)
 }
 
 _KEEP_MS = 7 * 24 * 3600 * 1000
@@ -101,7 +103,7 @@ class Fold:
         old = {session for session, seen in self.s["seen"].items() if now_ms - int(seen) > _KEEP_MS}
         turns = {tuple(key.split("\t")[1:]) for key in live}
         self.s["closed"] = {key: value for key, value in self.s["closed"].items() if key in live}
-        for name in ("binds", "pending", "spawn"):
+        for name in ("binds", "pending", "spawn", "ag_calls"):
             self.s[name] = {key: turn for key, turn in self.s[name].items() if (key.split("\t")[0], turn) in turns}
         if old:
             for name, table in self.s.items():
@@ -209,36 +211,90 @@ class Fold:
                 end[field] = event[field]
         return [end]
 
+    def _antigravity_targets(self, event: dict) -> list[str]:
+        raw = event.get("bind_agent")
+        items = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else []
+        return [item.replace("\t", " ").replace("\n", " ") for item in items if isinstance(item, str) and item]
+
+    def _antigravity_launch_specs(self, event: dict, targets: list[str]) -> dict[str, dict]:
+        if event.get("event") != "tool" or event.get("tool_name") != "invoke_subagent" or event.get("is_error") or not targets:
+            return {}
+        args = event.get("tool_input")
+        subagents = args.get("Subagents") if isinstance(args, dict) and isinstance(args.get("Subagents"), list) else None
+        specs = {}
+        for index, target in enumerate(targets):
+            if subagents is not None:
+                spec = subagents[index] if len(targets) == len(subagents) and isinstance(subagents[index], dict) else {}
+            else:
+                spec = args if len(targets) == 1 and isinstance(args, dict) else {}
+            specs[target] = spec
+        return specs
+
+    def _antigravity_bg_wake(self, event: dict, session: str, previous: str) -> bool:
+        kind, sender = wake_kind(event, previous)
+        if kind == "agent":
+            return bool(sender and self.s["binds"].get(_key(session, sender)) == previous)
+        return kind in ("system", "task")
+
     def _antigravity_turn(self, event: dict) -> None:
         """Only the first invocation names the turn. A child can still report after the parent stops."""
         session = event["session_id"]
         if event["event"] == "turn_start":
             # The CLI can restart the parent at invocation zero with the previous user prompt.
             previous = self.s["bg"].get(session)
-            if previous:
-                sender = wake_sender(event)
-                if sender and self.s["binds"].get(_key(session, sender)) == previous:
-                    event["turn_id"] = previous
-                    event.pop("prompt", None)
+            if previous and self._antigravity_bg_wake(event, session, previous):
+                event["turn_id"] = previous
+                event.pop("prompt", None)
             return
         agent = event.get("agent_id")
+        call_id = str(event.get("tool_call_id") or "")
+        call_key = _key(session, str(agent or ""), call_id) if call_id else ""
         turn = self.s["open"].get(session)
         if agent:
             key = _key(session, agent)
             if event["event"] == "subagent_start":
                 # The recipient can resume before the sender reports the delivery.
                 sender = wake_sender(event)
-                source_turn = turn if sender == session else self.s["binds"].get(_key(session, sender))
+                parent_turn = turn or self.s["bg"].get(session)
+                source_turn = parent_turn if sender == session else self.s["binds"].get(_key(session, sender))
                 if source_turn:
                     self.s["binds"][key] = source_turn
-                elif turn and key not in self.s["binds"]:
-                    self.s["binds"][key] = turn
+                elif parent_turn and key not in self.s["binds"]:
+                    self.s["binds"][key] = parent_turn
+                saved = self.s["ag_agents"].get(key)
+                if isinstance(saved, dict):
+                    parent = saved.get("parent")
+                    if isinstance(parent, str) and parent and parent not in (session, agent):
+                        event.setdefault("parent_agent_id", parent)
+                    if event.get("capture") != "metadata" and not event.get("redaction_error") and saved.get("project") == event.get("export_project"):
+                        if saved.get("name"):
+                            event.setdefault("agent_name", saved["name"])
+                        if saved.get("type"):
+                            event.setdefault("agent_type", saved["type"])
             turn = self.s["binds"].get(key)
+        if event["event"] == "tool" and call_key and call_key in self.s["ag_calls"]:
+            turn = self.s["ag_calls"][call_key]
+        elif not agent and not turn and event["event"] == "tool":
+            turn = self.s["bg"].get(session)
         if not turn:
             return
         event["turn_id"] = turn
-        if event.get("bind_agent") and event["bind_agent"] != session:
-            self.s["binds"][_key(session, event["bind_agent"])] = turn
+        if event["event"] == "tool_start" and call_key:
+            self.s["ag_calls"][call_key] = turn
+        targets = self._antigravity_targets(event)
+        specs = self._antigravity_launch_specs(event, targets)
+        launcher = agent or session
+        for target in targets:
+            if target != session:
+                self.s["binds"][_key(session, target)] = turn
+            if target in specs and target != session and target != launcher:
+                spec = specs[target]
+                meta = {"parent": launcher, "project": event.get("export_project")}
+                if isinstance(spec.get("Role"), str) and spec["Role"]:
+                    meta["name"] = spec["Role"]
+                if isinstance(spec.get("TypeName"), str) and spec["TypeName"]:
+                    meta["type"] = spec["TypeName"]
+                self.s["ag_agents"].setdefault(_key(session, target), meta)
         if event["event"] == "turn_end":
             self.s["open"].pop(session, None)
             if event.get("background"):
