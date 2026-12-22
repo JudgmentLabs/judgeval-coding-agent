@@ -69,7 +69,9 @@ ORDER BY conversation_id, sender
 
 Count distinct conversation IDs. The same conversation can have rows with different senders. Retries keep the sender of the original message. If T3 restarts an attempt with a new message, that attempt gets the new sender. Only the turn that received the message has a delivery link.
 
-Use `agent.t3.task_id` to match a task to its run. A follow-up can start a new task in the same conversation. Several messages can share a task. Use `agent.t3.message_id` to match a send to its delivery. The conversation summary shows the latest call. Query individual calls to see earlier senders and tasks.
+Use `agent.t3.task_id` to match a task to its run. A follow-up can start a new task in the same conversation. Several messages can share a task. The conversation summary shows the latest call. Query individual calls to see earlier senders and tasks.
+
+Use `agent.t3.message_id` to match a send to its delivery. T3 can move a queued message into an active run or queue an unread message for a later run. The sending tool keeps its original task. The receiving run keeps its own task. A canceled message has no delivery link.
 
 A message that arrives during a turn has a separate delivery span. Check the recipient's later model input for the message or the result of a thread read. The original parent can be idle when a native child resumes. The child keeps its parent conversation ID.
 

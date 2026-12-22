@@ -78,6 +78,7 @@ class Link:
     call_id: str | None = None
     message: str | None = None
     transport: str | None = None
+    received_run: str | None = None
     target_turn: str | None = None
     received_at: str | None = None
 
@@ -147,18 +148,18 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
 
 def _delivery(db: sqlite3.Connection, sender: str, link: Link,
               provider_runs: dict[tuple[str, str], list[Turn]]) -> Link | None:
-    # T3 moves a queued input to the active run if the user promotes it to a steer.
+    # T3 can move a message between runs. Its ID, sender, and recipient stay the same.
     targets = db.execute("""
-        SELECT run_id, provider_turn_id, json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.inputIntent')
-        FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = ? AND type = 'user_message' AND status = 'completed'
-          AND (run_id = ? OR (? = 'queued' AND json_extract(payload_json, '$.inputIntent') = 'promoted_queued_to_steer'))
-          AND json_extract(payload_json, '$.messageId') = ?
-          AND json_extract(payload_json, '$.senderThreadId') = ?
-    """, (link.child, link.child_run, link.transport, link.message, sender)).fetchall()
-    # T3 can accept a message and then stop the run before the provider starts.
-    promoted = any(row[3] == "promoted_queued_to_steer" for row in targets)
-    if (link.child, link.child_run) not in provider_runs and not promoted:
+        SELECT i.run_id, i.provider_turn_id, json_extract(i.payload_json, '$.startedAt'),
+               json_extract(i.payload_json, '$.inputIntent'), i.status, r.status, json_extract(r.payload_json, '$.userMessageId')
+        FROM orchestration_v2_projection_turn_items i
+        JOIN orchestration_v2_projection_runs r ON r.thread_id = i.thread_id AND r.run_id = i.run_id
+        WHERE i.thread_id = ? AND i.type = 'user_message'
+          AND json_extract(i.payload_json, '$.messageId') = ?
+          AND json_extract(i.payload_json, '$.senderThreadId') = ?
+    """, (link.child, link.message, sender)).fetchall()
+    # A canceled queue entry can have no message item.
+    if not targets and (link.child, link.child_run) not in provider_runs:
         state = db.execute("""
             SELECT status FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?
         """, (link.child, link.child_run)).fetchone()
@@ -166,9 +167,23 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link,
             return None
     if len(targets) != 1:
         raise Unavailable("T3 could not confirm the message recipient.")
-    run, turn, received, intent = targets[0]
+    run, turn, received, intent, status, run_status, opening = targets[0]
+    if status == "cancelled":
+        return None
+    if status != "completed":
+        raise Pending("T3 has not confirmed delivery yet.")
     turns = provider_runs.get((link.child, run), [])
-    delivery = "steered" if intent == "promoted_queued_to_steer" else link.transport
+    # A restart can stop before the provider starts. Earlier attempts have their own inputs.
+    if not turn and run_status in STOPPED and all(t.opening_message and t.opening_message != link.message for t in turns):
+        return None
+    delivery = link.transport
+    if delivery == "queued" and intent == "promoted_queued_to_steer":
+        delivery = "steered"
+    elif run != link.child_run:
+        # T3 can queue an unread steer as the first message of a new run.
+        if delivery != "steered" or intent not in ("queued_turn", "turn_start") or opening != link.message:
+            raise Unavailable("The T3 message does not match the receiving run.")
+        delivery = "queued"
     # T3 can restart a provider attempt when it cannot steer the active turn.
     if delivery == "steered" and any(t.opening_message == link.message for t in turns):
         delivery = "restarted"
@@ -176,7 +191,7 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link,
         raise Unavailable("T3 did not confirm the delivery type.")
     if delivery == "steered" and not (turn and received):
         raise Unavailable("T3 could not confirm which turn received the message.")
-    return replace(link, child_run=run, transport=delivery, target_turn=turn, received_at=received)
+    return replace(link, received_run=run, transport=delivery, target_turn=turn, received_at=received)
 
 
 def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], turns: list[Turn]) -> list[Link]:

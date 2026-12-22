@@ -351,7 +351,7 @@ class T3Test(unittest.TestCase):
     def test_steer_before_the_peer_in_thread_order_keeps_both_deliveries(self):
         self.check_steer_during_peer_task("main")
 
-    def test_steer_that_restarts_an_attempt_keeps_the_task_and_changes_the_sender(self):
+    def restart_peer_task(self):
         self.steer_peer_task("main")
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId','correction') "
                         "WHERE run_id='counter2'")
@@ -367,6 +367,9 @@ class T3Test(unittest.TestCase):
                  '{"nativeThreadId":"counter","rootNodeId":"next","reason":"steering_restart"}', "completed")
         self.add("provider_turns", "counter", "counter", "restart", "next-turn", 3, "completed", iso(START + 3600), END,
                  json.dumps({"nativeTurnRef": {"nativeId": "counter:turn:3", "driver": "antigravity", "strength": "weak"}}))
+
+    def test_steer_that_restarts_an_attempt_keeps_the_task_and_changes_the_sender(self):
+        self.restart_peer_task()
         self.trace()
         spans = self.sink.spans()
         _, first, second = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
@@ -378,6 +381,63 @@ class T3Test(unittest.TestCase):
         self.assertNotEqual(first["agent.t3.message_id"], second["agent.t3.message_id"])
         sends = {attrs(s)["agent.t3.delivery"]: attrs(s) for s in spans if attrs(s).get("agent.t3.delivery")}
         self.assertEqual(sends["restarted"]["agent.t3.message_id"], second["agent.t3.message_id"])
+
+    def test_restart_that_failed_before_provider_start_keeps_only_the_first_delivery(self):
+        self.restart_peer_task()
+        self.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE run_attempt_id='restart'")
+        self.db.execute(f"UPDATE {PREFIX}run_attempts SET status='failed' WHERE attempt_id='restart'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='failed' WHERE run_id='counter2'")
+        self.antigravity_log("counter", [request("Remember 17"), response("17"), request("Add four"), response("21")])
+        self.assertIn("Preview", self.trace("--dry-run"))
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.output.delivery','restarted') "
+                        "WHERE json_extract(payload_json,'$.output.messageId')='correction'")
+        self.trace()
+        spans = self.sink.spans()
+        self.assertEqual([attrs(s)["agent.t3.delivery"] for s in spans if attrs(s).get("agent.t3.delivery")], ["started"])
+        _, last = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(last["agent.t3.sender_agent_id"], "review")
+        self.assertNotIn("Add two", last["judgment.input"])
+
+    def test_stop_cancels_an_unread_steer_without_a_delivery(self):
+        self.steer_peer_task("review")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='cancelled' "
+                        "WHERE json_extract(payload_json,'$.messageId')='correction'")
+        self.antigravity_log("counter", [request("Remember 17"), response("17"), request("Add four"), response("21")])
+        self.trace()
+        self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
+
+    def test_unread_steer_can_open_a_new_run_without_the_previous_task(self):
+        self.steer_peer_task("main")
+        self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','correction') WHERE run_id='counter3'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='counter3', provider_turn_id=NULL, "
+                        "payload_json=json_set(payload_json,'$.inputIntent','queued_turn') "
+                        "WHERE json_extract(payload_json,'$.messageId')='correction'")
+        self.trace()
+        spans = self.sink.spans()
+        send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery") == "queued"]
+        turn = next(s for s in spans if s["spanId"] == send["judgment.link.target_span_id"])
+        self.assertEqual(attrs(turn)["agent.t3.message_id"], send["agent.t3.message_id"])
+        self.assertEqual(attrs(turn)["judgment.input"], "Add two")
+        self.assertNotIn("agent.t3.task_id", attrs(turn))
+
+    def test_promoted_message_keeps_the_task_of_the_active_run(self):
+        self.restart_peer_task()
+        self.add("runs", "counter", "queue", 3, END, "cancelled", '{"userMessageId":"correction"}')
+        self.add("subagents", "main", "main1", "queued-task", "counter", None, "app_owned", "cancelled",
+                 "disposed", iso(START), END, "{}")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json, "
+                        "'$.output.taskId','queued-task','$.output.runId','queue','$.output.delivery','queued') "
+                        "WHERE json_extract(payload_json,'$.output.messageId')='correction'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.inputIntent','promoted_queued_to_steer') "
+                        "WHERE node_id='next'")
+        self.trace()
+        spans = self.sink.spans()
+        _, first, last = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
+        send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery") == "restarted"]
+        self.assertEqual(first["agent.t3.task_id"], last["agent.t3.task_id"])
+        self.assertNotEqual(send["agent.t3.task_id"], last["agent.t3.task_id"])
+        self.assertEqual(send["agent.t3.message_id"], last["agent.t3.message_id"])
 
     def test_peer_run_without_tool_records_keeps_the_sender_without_a_false_link(self):
         self.peer()

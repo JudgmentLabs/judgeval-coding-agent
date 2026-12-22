@@ -76,7 +76,7 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
     if link.transport == "steered":
         # A steer arrives inside an existing turn. Its root still belongs to the original launch.
         target = _host_span(arrival, "T3 message", message, link.received_at, link.received_at, link.transport)
-        if task:
+        if task and link.received_run == link.child_run:
             target["attributes"].append(spans._attr("agent.t3.task_id", task))
     if field(invocation, "judgment.link.target_span_id") or field(target, "judgment.link.source_span_id"):
         raise Unavailable("A T3 span has conflicting links.")
@@ -105,11 +105,12 @@ def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
     for link in links:
         parent = by_turn.get(link.provider_turn)
         children = [t for t in turns if t.thread == link.child]
+        run = link.received_run or link.child_run
         if link.message:
-            children = [t for t in children if t.run == link.child_run]
+            children = [t for t in children if t.run == run]
             if link.transport != "steered":
                 children = [t for t in children if not t.opening_message or t.opening_message == link.message]
-        arrival = next((t for t in children if (not link.child_run or t.run == link.child_run)
+        arrival = next((t for t in children if (not run or t.run == run)
                         and (not link.target_turn or t.provider_turn == link.target_turn)), None)
         if not parent or (not arrival and link.status not in STOPPED):
             raise Unavailable("T3 could not verify both ends of a link.")
@@ -117,7 +118,7 @@ def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
             raise Unavailable("T3 could not verify the child run.")
         if arrival and link.transport != "steered":
             key = (arrival.thread, arrival.run)
-            if link.task and tasks.setdefault(key, link.task) != link.task:
+            if run == link.child_run and link.task and tasks.setdefault(key, link.task) != link.task:
                 raise Unavailable("Two T3 tasks claim the same run.")
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
         _link(link, parent, [by_turn[t.provider_turn] for t in children], by_turn[arrival.provider_turn] if arrival else None)
