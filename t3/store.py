@@ -151,7 +151,7 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link,
     # T3 can move a message between runs. Its ID, sender, and recipient stay the same.
     targets = db.execute("""
         SELECT i.run_id, i.provider_turn_id, json_extract(i.payload_json, '$.startedAt'),
-               json_extract(i.payload_json, '$.inputIntent'), i.status, r.status, json_extract(r.payload_json, '$.userMessageId')
+               json_extract(i.payload_json, '$.inputIntent'), i.status, r.status
         FROM orchestration_v2_projection_turn_items i
         JOIN orchestration_v2_projection_runs r ON r.thread_id = i.thread_id AND r.run_id = i.run_id
         WHERE i.thread_id = ? AND i.type = 'user_message'
@@ -167,8 +167,9 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link,
             return None
     if len(targets) != 1:
         raise Unavailable("T3 could not confirm the message recipient.")
-    run, turn, received, intent, status, run_status, opening = targets[0]
-    if status == "cancelled":
+    run, turn, received, intent, status, run_status = targets[0]
+    # T3 can leave the item pending when it cancels a queued run.
+    if status in STOPPED or (status == "pending" and intent == "queued_turn" and run_status in STOPPED):
         return None
     if status != "completed":
         raise Pending("T3 has not confirmed delivery yet.")
@@ -176,16 +177,17 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link,
     # A restart can stop before the provider starts. Earlier attempts have their own inputs.
     if not turn and run_status in STOPPED and all(t.opening_message and t.opening_message != link.message for t in turns):
         return None
+    # T3 can move the same message between the queue and an active turn more than once.
+    opens_attempt = any(t.opening_message == link.message for t in turns)
     delivery = link.transport
-    if delivery == "queued" and intent == "promoted_queued_to_steer":
+    if delivery in ("queued", "steered") and intent == "promoted_queued_to_steer":
         delivery = "steered"
     elif run != link.child_run:
-        # T3 can queue an unread steer as the first message of a new run.
-        if delivery != "steered" or intent not in ("queued_turn", "turn_start") or opening != link.message:
+        if delivery not in ("queued", "steered") or intent not in ("queued_turn", "turn_start") or not opens_attempt:
             raise Unavailable("The T3 message does not match the receiving run.")
         delivery = "queued"
     # T3 can restart a provider attempt when it cannot steer the active turn.
-    if delivery == "steered" and any(t.opening_message == link.message for t in turns):
+    if delivery == "steered" and opens_attempt:
         delivery = "restarted"
     if delivery not in ("started", "queued", "steered", "restarted"):
         raise Unavailable("T3 did not confirm the delivery type.")

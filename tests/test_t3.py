@@ -419,13 +419,16 @@ class T3Test(unittest.TestCase):
         self.trace()
         self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
 
-    def test_unread_steer_can_open_a_new_run_without_the_previous_task(self):
+    def requeue_correction(self):
         self.steer_peer_task("main")
         self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','correction') WHERE run_id='counter3'")
         self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='counter3', provider_turn_id=NULL, "
                         "payload_json=json_set(payload_json,'$.inputIntent','queued_turn') "
                         "WHERE json_extract(payload_json,'$.messageId')='correction'")
+
+    def test_unread_steer_can_open_a_new_run_without_the_previous_task(self):
+        self.requeue_correction()
         self.trace()
         spans = self.sink.spans()
         send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery") == "queued"]
@@ -434,25 +437,69 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(turn)["judgment.input"], "Add two")
         self.assertNotIn("agent.t3.task_id", attrs(turn))
 
-    def test_promoted_message_keeps_the_task_of_the_active_run(self):
-        self.restart_peer_task()
-        self.add("runs", "counter", "queue", 3, END, "cancelled", '{"userMessageId":"correction"}')
+    def test_requeued_message_can_stop_before_delivery(self):
+        self.requeue_correction()
+        self.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE run_attempt_id='counter3'")
+        self.antigravity_log("counter", [request("Remember 17"), response("17"), request("Add four"), response("21")])
+        for run_status, item_status in (("cancelled", "pending"), ("failed", "failed")):
+            with self.subTest(run_status=run_status):
+                self.db.execute(f"UPDATE {PREFIX}runs SET status=? WHERE run_id='counter3'", (run_status,))
+                self.db.execute(f"UPDATE {PREFIX}run_attempts SET status=? WHERE run_id='counter3'", (run_status,))
+                self.db.execute(f"UPDATE {PREFIX}turn_items SET status=? WHERE run_id='counter3'", (item_status,))
+                self.assertIn("Preview", self.trace("--dry-run"))
+        self.trace()
+        self.assertEqual([attrs(s)["agent.t3.delivery"] for s in self.sink.spans()
+                          if attrs(s).get("agent.t3.delivery")], ["started"])
+
+    def test_requeued_steer_can_join_another_active_turn(self):
+        self.steer_peer_task("main")
+        self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='counter3', provider_turn_id='counter3', "
+                        "payload_json=json_set(payload_json,'$.inputIntent','promoted_queued_to_steer') "
+                        "WHERE json_extract(payload_json,'$.messageId')='correction'")
+        self.antigravity_log("counter", [
+            request("Remember 17"), response("17"), request("Add four"), response("21"),
+            request("Confirm"), response("21"), request("Add two"), response("23"),
+        ])
+        self.trace()
+        spans = self.sink.spans()
+        message, = [s for s in spans if s["name"] == "T3 message"]
+        last = [s for s in spans if s["name"] == "antigravity turn"][-1]
+        self.assertEqual(message["parentSpanId"], last["spanId"])
+        self.assertNotIn("agent.t3.task_id", attrs(message))
+
+    def queue_original_send(self):
+        self.add("runs", "counter", "queue", 4, END, "cancelled", '{"userMessageId":"correction"}')
         self.add("subagents", "main", "main1", "queued-task", "counter", None, "app_owned", "cancelled",
                  "disposed", iso(START), END, "{}")
         self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json, "
                         "'$.output.taskId','queued-task','$.output.runId','queue','$.output.delivery','queued') "
                         "WHERE json_extract(payload_json,'$.output.messageId')='correction'")
-        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.inputIntent','promoted_queued_to_steer') "
-                        "WHERE node_id='next'")
+
+    def check_promoted_delivery(self, delivery):
         self.trace()
         spans = self.sink.spans()
+        send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery") == delivery]
         _, first, last = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
-        send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery") == "restarted"]
-        self.assertEqual(send["judgment.output"], "restarted")
+        self.assertEqual(send["judgment.output"], delivery)
         self.assertEqual(send["agent.t3.task_status"], "cancelled")
         self.assertEqual(first["agent.t3.task_id"], last["agent.t3.task_id"])
         self.assertNotEqual(send["agent.t3.task_id"], last["agent.t3.task_id"])
         self.assertEqual(send["agent.t3.message_id"], last["agent.t3.message_id"])
+
+    def test_promoted_message_can_return_to_the_queue_under_the_active_task(self):
+        self.requeue_correction()
+        self.queue_original_send()
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','resume') "
+                        "WHERE run_id='counter3'")
+        self.check_promoted_delivery("queued")
+
+    def test_promoted_message_keeps_the_task_of_the_active_run(self):
+        self.restart_peer_task()
+        self.queue_original_send()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.inputIntent','promoted_queued_to_steer') "
+                        "WHERE node_id='next'")
+        self.check_promoted_delivery("restarted")
 
     def test_peer_run_without_tool_records_keeps_the_sender_without_a_false_link(self):
         self.peer()
