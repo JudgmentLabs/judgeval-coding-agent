@@ -57,7 +57,11 @@ An `Agent` or `Task` call has a tool span in the caller's conversation. The chil
 
 The sender reads the child transcript from `agent_transcript_path` or the session's `subagents` directory. Without a transcript, the hook can report usage for the last child request. A summary without usage does not create a model span.
 
-An asynchronous launch keeps the child open until `SubagentStop`. A late result updates the same trace. When Claude Code starts a new turn for a task notification, its root has `agent.turn_origin=task_notification`. The notification stays in the receiving model's input. The sender ignores internal stops with no agent type, start, or associated launch.
+An asynchronous launch keeps the child open until `SubagentStop`. A late result updates the same trace. When Claude Code starts a new turn for a task notification, its root has `agent.turn_origin=task_notification`. The sender ignores internal stops with no agent type, start, or associated launch.
+
+Claude Code can include a queued task notification in the next request without a separate prompt hook. The sender checks the task ID against a prior launch. It keeps the notice with the adjacent tool result or prompt. Each earlier turn must still qualify for replay in the same project.
+
+A fork can refer to the parent history. The sender checks the session, agent, and message IDs against the parent transcript. It checks the parent row ID too. If a check fails, it omits the inherited input. The copied launch counts only once, in the parent conversation.
 
 A `SendMessage` call stays with its sender. A result with `success: false` marks that attempt as an error. A successful retry has its own tool span. If Claude Code resumes a child, the next request uses that child's conversation ID. A child prompt cannot change the session's tracing setting.
 

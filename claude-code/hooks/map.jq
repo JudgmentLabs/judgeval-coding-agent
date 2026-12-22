@@ -59,17 +59,18 @@ select((has("conversation_id") or has("workspace_roots")) | not)
       is_error: ($event == "StopFailure")
     } | with_agent($agent)
   elif $event == "PostToolUse" and (.tool_name == "Agent" or .tool_name == "Task") and (.tool_response | type) == "object" then
-    (.tool_response.agentId // .tool_use_id // "") as $child
+    ((.tool_response.agentId // .tool_response.agent_id // "") | trimmed) as $agent_id
     | (.tool_response.isAsync == true or .tool_response.status == "async_launched") as $background
+    | (if $background then $agent_id elif $agent_id != "" then $agent_id else (.tool_use_id // "" | trimmed) end) as $child
     | (agent_text) as $answer
-    | (base + {
+    | ((base + {
         event: "tool",
         tool_name: .tool_name,
         tool_call_id: (.tool_use_id // ""),
         tool_input: .tool_input,
         tool_output: (if $answer != "" then $answer else (.tool_response.status // "") end),
         duration_ms: (.duration_ms // null)
-      } | with_agent($agent)),
+      } | with_agent($agent)) + (if $background and $agent_id != "" then {bind_agent: $agent_id} else {} end)),
       (base + {
         event: (if $background then "subagent_prompt" else "subagent_end" end),
         agent_id: $child,

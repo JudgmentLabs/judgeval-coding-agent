@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections import Counter
 from datetime import datetime, timezone
@@ -131,8 +132,66 @@ def _role(row: dict) -> str:
 
 
 def _is_prompt(row: dict) -> bool:
-    """A user message. Tool results and compaction summaries are user rows too."""
+    """Return whether a user row can start a turn."""
     return _role(row) == "user" and not _is_tool_result(row) and not row.get("isCompactSummary")
+
+
+def _queued_task(row: dict) -> str:
+    """Only Claude's recorded task notices can share a prompt without a separate hook."""
+    origin = row.get("origin")
+    if (row.get("queueTranscriptOnly") is not True or row.get("promptSource") != "system"
+            or row.get("rowSource") != "recorded" or not isinstance(origin, dict)
+            or origin.get("kind") != "task-notification" or row.get("turnPromptId") or row.get("turnOrigin")):
+        return ""
+    match = re.match(r"<task-notification>\s*<task-id>([A-Za-z0-9_-]+)</task-id>", _user_text(row))
+    return match[1] if match else ""
+
+
+def _bind_queued_notices(rows: list[dict], stop_time: Callable[[str], int | None]) -> None:
+    """Bind a notice to a tool result or the next prompt in the same request. Keep the launch in replay checks."""
+    if not any(row.get("queueTranscriptOnly") is True for row in rows):
+        return
+    pending = []
+    prompts = set()
+    launches = set()
+    agents = set()
+    result_owner = ""
+    for row in rows:
+        role = _role(row)
+        if role == "assistant" and pending and result_owner:
+            # An interrupted request can end at the tool result. Only a recorded stop can confirm a later reply.
+            stop = stop_time(result_owner)
+            stamp = _timestamp_ms(row)
+            if stop is not None and stamp is not None and stamp <= stop:
+                for notice in pending:
+                    notice["promptId"] = result_owner
+        if role == "assistant" or row.get("type") in ("system", "api-request"):
+            pending.clear()
+            result_owner = ""
+        if role == "assistant":
+            launches.update(call["id"] for call in _tool_uses(_message(row)) if call["name"] in ("Agent", "Task") and call["id"])
+        if role != "user":
+            continue
+        prompt_id = str(row.get("promptId") or "")
+        result = _is_tool_result(row)
+        if result and prompt_id in prompts:
+            tool = row.get("toolUseResult")
+            if isinstance(tool, dict) and tool.get("agentId") and any(
+                isinstance(part, dict) and str(part.get("tool_use_id")) in launches for part in _message(row).get("content") or []
+            ):
+                agents.add(str(tool["agentId"]))
+        if _queued_task(row) in agents:
+            pending.append(row)
+        elif prompt_id and (result or row.get("turnPromptId") == prompt_id):
+            for notice in pending:
+                notice["promptId"] = prompt_id
+            pending.clear()
+            result_owner = prompt_id if result else ""
+        elif not row.get("isMeta"):
+            pending.clear()
+            result_owner = ""
+        if prompt_id and _is_prompt(row) and not row.get("queueTranscriptOnly"):
+            prompts.add(prompt_id)
 
 
 def _ends_turn(row: dict, prompt_id: str) -> bool:
@@ -372,8 +431,9 @@ def _converted(message: dict) -> list[dict]:
     content = message.get("content")
     if message.get("role") == "assistant":
         return [_assistant_of(content)]
+    role = "system" if message.get("role") == "system" else "user"
     if isinstance(content, str):
-        return [{"role": "user", "parts": [{"type": "text", "content": content}]}]
+        return [{"role": role, "parts": [{"type": "text", "content": content}]}]
     out: list[dict] = []
     parts: list[dict] = []
     for block in content if isinstance(content, list) else []:
@@ -384,7 +444,7 @@ def _converted(message: dict) -> list[dict]:
             continue
         if block.get("type") == "tool_result":
             if parts:
-                out.append({"role": "user", "parts": parts})
+                out.append({"role": role, "parts": parts})
                 parts = []
             out.append(tool_message(str(block.get("tool_use_id") or ""), _result_value(block.get("content"))))
         elif block.get("type") == "text":
@@ -394,7 +454,7 @@ def _converted(message: dict) -> list[dict]:
             if media:
                 parts.append(media)
     if parts:
-        out.append({"role": "user", "parts": parts})
+        out.append({"role": role, "parts": parts})
     return out
 
 
@@ -605,7 +665,7 @@ def _replayed(rows: list[dict], before: dict, side: bool, agent: str) -> list[di
     return messages
 
 
-def _add_context(rows: list[dict], groups: list[dict], turn_id: str, *, main: bool) -> None:
+def _add_context(rows: list[dict], groups: list[dict], turn_id: str, *, main: bool, fork: dict | None = None) -> None:
     """Set each request's exact input messages, output message, system prompt, tools, and stop reason, and the earlier
     turns those input messages hold (``replay_turns``): the sender checks each was traced before it sends them."""
     exact, sent_replies = _exact_requests(rows) if any(row.get("type") == "api-request" for row in rows) else ({}, {})
@@ -629,7 +689,34 @@ def _add_context(rows: list[dict], groups: list[dict], turn_id: str, *, main: bo
         if sent is None:
             sent = _replayed(rows, own[0], own[0].get("isSidechain") is True, str(own[0].get("agentId") or ""))
         group["input_messages"] = [converted for message in sent for converted in _converted(message)]
-        group["replay_turns"] = _earlier_turns(rows, position.get(id(own[0]), len(rows)), turn_id, main=main)
+        before = position[id(own[0])]
+        earlier = _earlier_turns(rows, before, turn_id, main=main)
+        if fork:
+            earlier = sorted(set(earlier).union(fork["replay_turns"]))
+            if logged.get("messages") is None and not any(_is_compaction(row) for row in rows[:before]):
+                group["input_messages"] = fork["input_messages"] + group["input_messages"]
+        group["replay_turns"] = earlier
+
+
+def _fork_context(rows: list[dict], child: list[dict], session: str, turn: str, agent: str) -> dict | None:
+    """A fork references its parent's input and copies the launch into its own transcript."""
+    if not child or child[0].get("type") != "fork-context-ref":
+        return None
+    ref = child[0]
+    unknown = {"input_messages": [], "replay_turns": ["?"]}
+    if ref.get("agentId") != agent or ref.get("parentSessionId") != session or not ref.get("parentLastUuid"):
+        return unknown
+    copied = next((row for row in child if _role(row) == "assistant"), {})
+    if not _message_id(copied):
+        return unknown
+    launches = [row for row in rows if _role(row) == "assistant" and row.get("sessionId") == session
+                and row.get("parentUuid") == ref["parentLastUuid"] and _message_id(row) == _message_id(copied)]
+    if len(launches) != 1:
+        return unknown
+    # Read only the already selected session. Never resolve a transcript path from the fork reference.
+    launch = {"rows": launches}
+    _add_context(rows, [launch], turn, main=True)
+    return launch
 
 
 def _model_event(seed: dict, assistant: dict, *, prompt: str) -> dict:
@@ -682,6 +769,7 @@ def enrich_claude_events(
     *,
     attempts: int = 4,
     pause: float = 0.25,
+    prior_stop: Callable[[str], int | None] | None = None,
 ) -> list[dict]:
     if not any(event.get("harness") == "claude-code" for event in events):
         return events
@@ -707,16 +795,25 @@ def enrich_claude_events(
     added: list[dict] = []
     results: dict[str, dict[str, str]] = {}
     seed = main[0] if main else (source[0] if source else {})
+
+    def stop_time(prompt_id: str) -> int | None:
+        if prompt_id != turn_id:
+            return prior_stop(prompt_id) if prior_stop else None
+        if any(event.get("interrupted") for event in main):
+            return None
+        return _as_int(end_ms)
+
     # A late flush rebuilds the turn, so the main requests have to be in that
     # payload too. Otherwise the resent root starts at the hook time and the
     # model span already stored still starts at the earlier transcript time.
+    rows: list[dict] = []
     if path is not None and path.is_file():
-        rows: list[dict] = []
         since = min((_as_int(event.get("ts")) or 0 for event in source), default=0) or None
         for attempt in range(max(attempts, 1)):
             rows = [row for row in _records(path, since, _is_compaction, _pins) if not _agent_of(row)]
+            _bind_queued_notices(rows, stop_time)
             assistants = _assistant_after(rows, prompt, anchor_ms=_as_int(anchor), end_ms=_as_int(end_ms), turn_id=turn_id)
-            if assistants and (not final or _contains(rows, final)):
+            if assistants and (not final or final in assistants[-1]["text"]):
                 break
             if attempt + 1 < attempts:
                 time.sleep(pause)
@@ -730,7 +827,7 @@ def enrich_claude_events(
             text = prompt if first_main else ""
             first_main = False
             added.append(_model_event(seed, assistant, prompt=text))
-        if added and not added[-1].get("output") and final:
+        if added and not added[-1].get("output") and not added[-1].get("tool_calls") and final:
             added[-1]["output"] = final
 
     seen_agents: set[str] = set()
@@ -772,8 +869,12 @@ def enrich_claude_events(
         else:
             sub_path = _subagent_transcript(path, agent_id, explicit)
             sub_rows = _records(sub_path) if sub_path is not None else []
-        sub_rows = [row for row in sub_rows if _agent_of(row) in ("", "sidechain", agent_id)]
-        groups = _assistant_after(sub_rows, "", turn_id=turn_id, include_agents=True) if sub_rows else []
+        sub_rows = [row for row in sub_rows if row.get("type") == "fork-context-ref" or _agent_of(row) in ("", "sidechain", agent_id)]
+        _bind_queued_notices(sub_rows, stop_time)
+        fork = _fork_context(rows, sub_rows, session_id, turn_id, agent_id)
+        # The copied launch belongs to the parent. The fork starts work after the first user row.
+        start = next((i for i, row in enumerate(sub_rows) if _role(row) == "user"), len(sub_rows)) if fork else 0
+        groups = _assistant_after(sub_rows[start:], "", turn_id=turn_id, include_agents=True) if sub_rows else []
         if not groups:
             continue
         events = [
@@ -791,7 +892,7 @@ def enrich_claude_events(
         ]
         results[agent_id] = _tool_results(sub_rows, groups, turn_id)
         _attach_results(groups, {**_agent_answers(groups, source, agent_id), **results[agent_id]})
-        _add_context(sub_rows, groups, turn_id, main=False)
+        _add_context(sub_rows, groups, turn_id, main=False, fork=fork)
         for index, assistant in enumerate(groups):
             assistant["agent_id"] = assistant.get("agent_id") or agent_id
             added.append(_model_event(seed, assistant, prompt=task if index == 0 else ""))

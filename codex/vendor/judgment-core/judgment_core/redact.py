@@ -1017,6 +1017,14 @@ def _call_sites(event: Mapping) -> Iterator[tuple[str, bool, Any, Any, dict, tup
                     yield field, True, part.get("id"), None, part, ("response",)
 
 
+def _enclosing_scripts(event: Mapping) -> list[str]:
+    possible = event.get("possible_exec_ids")
+    if isinstance(possible, list):
+        return [key for key in possible if isinstance(key, str) and key]
+    parent = event.get("parent_call_id")
+    return [parent] if isinstance(parent, str) and parent else []
+
+
 def _blanked(events: list[dict], rs: Ruleset, prior: dict[tuple[str, str], str] | None = None) -> list[tuple[dict, list[dict]]]:
     """``blank_calls``, with each event's new records beside it."""
     if not rs.paths and not rs.commands and not prior and not any(
@@ -1041,8 +1049,15 @@ def _blanked(events: list[dict], rs: Ruleset, prior: dict[tuple[str, str], str] 
     hits = dict(prior or {})
     found = bool(hits)
     owned = set()
+    parents = {}
+    waits = {}
     for event in events:
         agent = str(event.get("agent_id") or "")
+        parent = event.get("parent_agent_id")
+        if event.get("harness") == "codex" and agent and parent:
+            parents[agent] = "" if parent == event.get("session_id") else str(parent)
+        if event.get("exec_call_id") and event.get("tool_call_id"):
+            waits[agent, str(event["tool_call_id"])] = str(event["exec_call_id"])
         for field, is_result, call_id, name, holder, keys in _call_sites(event):
             if field != "input_messages" and isinstance(call_id, str) and call_id:
                 owned.add((agent, call_id))
@@ -1052,24 +1067,32 @@ def _blanked(events: list[dict], rs: Ruleset, prior: dict[tuple[str, str], str] 
                 if isinstance(call_id, str) and call_id:
                     hits.setdefault((agent, call_id), rule)
                 # Codex can return a nested shell result through the enclosing exec call.
-                parent = event.get("parent_call_id")
-                if field == "tool_input" and isinstance(parent, str) and parent:
-                    hits.setdefault((agent, parent), rule)
+                if field == "tool_input":
+                    for script in _enclosing_scripts(event):
+                        hits.setdefault((agent, script), rule)
     if not found:
         return [(event, []) for event in events]
+    for (agent, wait), script in waits.items():
+        if (agent, script) in hits:
+            hits.setdefault((agent, wait), hits[agent, script])
     out = []
     for event in events:
         # Copied one event at a time: two requests may share a message, and each counts what it holds.
         event = copy.deepcopy(event)
         agent = str(event.get("agent_id") or "")
-        parent = event.get("parent_agent_id")
         counts: Counter = Counter()
         for field, is_result, call_id, name, holder, keys in _call_sites(event):
             rule = hits.get((agent, call_id)) if isinstance(call_id, str) else None
-            # A Codex fork can replay a parent's tool calls before it has made any calls of its own.
-            if not rule and field == "input_messages" and event.get("harness") == "codex" and parent and isinstance(call_id, str):
-                if (agent, call_id) not in owned:
-                    rule = hits.get(("" if parent == event.get("session_id") else str(parent), call_id))
+            # A fork can inherit a call from any ancestor. Stop at the first agent that owns the ID.
+            if not rule and field == "input_messages" and isinstance(call_id, str):
+                owner = agent
+                visited = set()
+                while owner in parents and owner not in visited and (owner, call_id) not in owned:
+                    visited.add(owner)
+                    owner = parents[owner]
+                    rule = hits.get((owner, call_id))
+                    if rule:
+                        break
             if not rule and not is_result:
                 rule = judge(name, holder, keys)
             if not rule and field == "tool_output":
@@ -1104,9 +1127,20 @@ def hidden_calls(events: list[dict]) -> dict[str, dict[str, str]]:
     for event in events:
         value = event.get("tool_input")
         rule = _built()["blanked"].get(value) if isinstance(value, str) else None
-        call_id = event.get("parent_call_id") or event.get("tool_call_id")
-        if rule and isinstance(call_id, str) and call_id:
-            hidden.setdefault(str(event.get("agent_id") or ""), {}).setdefault(call_id, rule)
+        agent = str(event.get("agent_id") or "")
+        if rule:
+            for call_id in _enclosing_scripts(event) or [event.get("tool_call_id")]:
+                if isinstance(call_id, str) and call_id:
+                    hidden.setdefault(agent, {}).setdefault(call_id, rule)
+        # A later turn can resume a fork without its ancestors.
+        if agent and event.get("parent_agent_id"):
+            for field, result, call_id, _name, part, _keys in _call_sites(event):
+                if field != "input_messages" or result or not isinstance(call_id, str) or not call_id:
+                    continue
+                value = part.get("arguments")
+                rule = _built()["blanked"].get(value) if isinstance(value, str) else None
+                if rule:
+                    hidden.setdefault(agent, {}).setdefault(call_id, rule)
     return hidden
 
 

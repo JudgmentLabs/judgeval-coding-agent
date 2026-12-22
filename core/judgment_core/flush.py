@@ -333,6 +333,9 @@ def _store(state: Path, index: dict, fold: Fold, event: dict) -> None:
         index[key] = {"first": _stamp(event), "update_id": None, "ready": False}
         fold.unsent_keys.add(key)
     index[key]["last"] = _stamp(event)
+    if event.get("harness") == "claude-code" and event.get("event") == "turn_end" and not event.get("interrupted"):
+        # A late child can change "last". Only the parent stop can confirm a queued notice in a prior request.
+        index[key]["claude_stop"] = _stamp(event)
     # Event times come from the agent and can sit in the future (a tool's end). Grace counts from arrival here.
     index[key]["stored_at"] = int(time.time() * 1000)
 
@@ -526,8 +529,13 @@ def _redact_history(history: list[list[dict]], rs: redact.Ruleset, redactor: _Re
     return out, records
 
 
-def _enrich(events: list[dict]) -> list[dict]:
-    return enrich_cursor_events(enrich_codex_events(enrich_claude_events(events)))
+def _enrich(events: list[dict], index: dict, key: str) -> list[dict]:
+    prefix = key.rsplit("\t", 1)[0]
+
+    def prior_stop(turn: str) -> int | None:
+        return index.get(f"{prefix}\t{turn}", {}).get("claude_stop")
+
+    return enrich_cursor_events(enrich_codex_events(enrich_claude_events(events, prior_stop=prior_stop)))
 
 
 def _post(url: str, body: bytes, headers: dict[str, str]) -> int:
@@ -781,7 +789,7 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
                 prior = _task_lookup(state, index, key, dest)
                 prepared = enrich_antigravity_events(events, rules=rs, prior=prior)
             else:
-                prepared = _enrich(events)
+                prepared = _enrich(events, index, key)
             if capture != "full":
                 prepared = carry_records(events, prepared, redactor.names)
             # A request keeps its transcript input only when every earlier turn it replays may be replayed here.
