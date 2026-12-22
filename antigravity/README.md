@@ -74,6 +74,8 @@ A peer can wake a child while its parent is idle. The child keeps the original `
 
 A background reply, system timer, or task completion updates the original trace until the next user prompt. Late tool results stay on the turn that started them. A new user prompt starts a new trace, even when it resumes a child.
 
+For a background task, the model history keeps the verified launch notice. The tool span records the final result. If the CLI omits the notice, the sender includes the result only in requests that start after the tool finishes.
+
 An idle notice can resume a background turn. The sender checks the child ID in the notice against that turn. If the model waits for a child without a visible reply, the history keeps the successful response with an empty `parts` list.
 
 The CLI can reject an empty response or record a system error without a planner response. The trace keeps the failed attempt and its token counts. The retry and later requests omit the failed response.

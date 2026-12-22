@@ -377,6 +377,7 @@ def _thread_io(
     seen_calls: set[str] = set()
     history = [_user(prompt or "")]
     rendered: list[_Rendered] = []
+    deferred_results = []
 
     def _fresh(call_id: str) -> bool:
         if call_id and call_id in seen_calls:
@@ -434,9 +435,23 @@ def _thread_io(
             if tool is not None:
                 used.add(id(tool))
             response = _response(model, call["id"])
+            if response is None and model.get("harness") == "antigravity":
+                # A late result must not rewrite the input of a request that already started.
+                if tool is not None:
+                    deferred_results.append(tool)
+                continue
             if response is None:
                 response = _text(tool.get("tool_output")) if tool is not None and tool.get("tool_output") is not None else ""
             history.append(tool_message(call["id"], response))
+        if deferred_results:
+            cutoff = _stamp_start(models[index + 1], nxt) if index + 1 < len(models) else nxt
+            waiting = []
+            for tool in deferred_results:
+                if _ms(tool, 0) <= cutoff:
+                    history.append(tool_message(tool["tool_call_id"], _text(tool.get("tool_output"))))
+                else:
+                    waiting.append(tool)
+            deferred_results = waiting
     if not models:
         for tool in pending:
             call = _call_from_tool(tool)

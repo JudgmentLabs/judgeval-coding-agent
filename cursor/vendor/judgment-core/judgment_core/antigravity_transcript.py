@@ -219,6 +219,19 @@ def _task_generic_output(rows: dict[int, dict], step: int | None, task_id: str) 
     return body if body.split("\n", 1)[0] == f"Task: {task_id}" else None
 
 
+def _launch_notice(event: dict, rows: dict[int, dict], rule: _TaskRule | None) -> str:
+    """Keep the native launch notice separate from the final tool output."""
+    step = _step_index(event)
+    row = rows.get(step, {}) if step is not None else {}
+    if row.get("type") != "GENERIC" or row.get("source") != "MODEL" or row.get("status") != "RUNNING":
+        return ""
+    match = _TASK_START.match(_GENERIC_META.sub("", str(row.get("content") or "")))
+    if not match or match[1].partition("/")[0] != (event.get("agent_id") or event["session_id"]):
+        return ""
+    reason = rule(match[1]) if rule else ""
+    return redact.placeholder(reason) if reason else match[0].strip()
+
+
 def _task_message(text: str, rule: _TaskRule) -> tuple[str, str]:
     message = _MESSAGE.search(text)
     if not message or not _is_task_sender(message[1]):
@@ -287,6 +300,7 @@ def _enrich_agent(events: list[dict], launch: dict, rows: dict[int, dict], task_
     step0_parent = _step0_sender(rows)
     child = None
     calls = {}
+    notices = []
     claimed = set()
     start = None
     first_tool = None
@@ -308,6 +322,7 @@ def _enrich_agent(events: list[dict], launch: dict, rows: dict[int, dict], task_
                 child["parent_agent_id"] = parent
         elif kind == "model_start":
             calls = {}
+            notices = []
             start = event
             first_tool = None
         elif kind in ("tool_start", "tool") and event.get("tool_call_id"):
@@ -333,6 +348,8 @@ def _enrich_agent(events: list[dict], launch: dict, rows: dict[int, dict], task_
                 continue
             first_tool = first_tool or event.get("ts")
             calls[call_id] = {"id": call_id, "name": event.get("tool_name"), "arguments": event.get("tool_input")}
+            if kind == "tool_start" and (notice := _launch_notice(event, rows, task_rule)):
+                notices.append({"id": call_id, "response": notice})
         elif kind == "model":
             if start and start.get("message_id") == event.get("message_id"):
                 # The post hook runs after the tools, even when the model has already returned.
@@ -340,8 +357,11 @@ def _enrich_agent(events: list[dict], launch: dict, rows: dict[int, dict], task_
             start = None
             if calls:
                 event["tool_calls"] = list(calls.values())
+                if notices:
+                    event["tool_results"] = notices
                 claimed.update(calls)
                 calls = {}
+                notices = []
             step = _step_index(event)
             if step is None:
                 continue

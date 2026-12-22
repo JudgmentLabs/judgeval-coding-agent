@@ -333,6 +333,7 @@ class Antigravity(unittest.TestCase):
         first, second, last = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
         self.assertIn("schedule", first["judgment.output"])
         self.assertNotIn("schedule", second["judgment.output"])
+        self.assertNotIn("cancelled by message", second["judgment.input"])
         self.assertEqual(last["judgment.input"].count('"id": "timer"'), 2)
         self.assertEqual(last["judgment.input"].count("cancelled by message"), 1)
         self.assertEqual(len([s for s in spans if s["name"] == "schedule"]), 1)
@@ -762,27 +763,36 @@ class Antigravity(unittest.TestCase):
             self.assertIsNone(event.get("bind_agent"))
 
     def test_late_tool_result_after_background_stop_stays_on_original_turn(self):
-        self.write(planner(1), planner(3, "waiting"), {"step_index": 4, "type": "USER_INPUT", "content": "next"}, planner(5, "second"))
+        notice = "Tool is running as a background task with task id: parent/task-2"
+        self.write(planner(1), {"step_index": 2, "type": "GENERIC", "source": "MODEL", "status": "RUNNING",
+                                "content": f"Created At: now\n{notice}\nTask Description: Timer"},
+                   planner(4, "waiting"), {"step_index": 5, "type": "USER_INPUT", "content": "next"}, planner(6, "second"))
         timer = {"name": "schedule", "id": "timer_late", "args": {"DurationSeconds": 60}}
         cmd = {"name": "run_command", "id": "cmd_late", "args": {"CommandLine": "echo slow"}}
         self.hook("PreInvocation", initialNumSteps=1, invocationNum=0, lastUserInput="first")
         self.hook("PreToolUse", stepIdx=2, toolCall=timer)
-        self.hook("PreToolUse", stepIdx=2, toolCall=cmd)
+        self.hook("PreToolUse", stepIdx=3, toolCall=cmd)
         self.hook("PostInvocation", initialNumSteps=1, invocationNum=0)
-        self.request(3, number=1, prompt="first")
+        self.request(4, number=1, prompt="first")
         self.hook("Stop", fullyIdle=False)
-        [first_root] = roots(self.flush())
+        initial = self.flush()
+        [first_root] = roots(initial)
+        waiting = [s for s in initial if attrs(s)["judgment.span_kind"] == "llm"][-1]
         # Timer finishes while no turn is open: must not be dropped.
         self.hook("PostToolUse", stepIdx=2, toolCall=timer, result="timer completed")
         after_timer = self.flush()
         self.assertEqual(len({s["traceId"] for s in roots(after_timer)}), 1)
         self.assertTrue(any(s["name"] == "schedule" and attrs(s)["judgment.output"] == "timer completed" for s in after_timer))
         # A new user turn opens, then Turn 1's background command finishes: must stay on Turn 1.
-        self.hook("PreInvocation", initialNumSteps=5, invocationNum=0, lastUserInput="next")
-        self.hook("PostToolUse", stepIdx=2, toolCall=cmd, result="slow finished")
-        self.hook("PostInvocation", initialNumSteps=5, invocationNum=0, lastUserInput="next")
+        self.hook("PreInvocation", initialNumSteps=6, invocationNum=0, lastUserInput="next")
+        self.hook("PostToolUse", stepIdx=3, toolCall=cmd, result="slow finished")
+        self.hook("PostInvocation", initialNumSteps=6, invocationNum=0, lastUserInput="next")
         self.hook("Stop", fullyIdle=True)
         spans = self.flush()
+        inputs = [attrs(s)["judgment.input"] for s in spans if s["spanId"] == waiting["spanId"]]
+        self.assertGreater(len(inputs), 1)
+        self.assertEqual(len(set(inputs)), 1)
+        self.assertIn(notice, inputs[0])
         cmd_spans = [s for s in spans if s["name"] == "run_command"]
         self.assertTrue(cmd_spans)
         self.assertEqual({s["traceId"] for s in cmd_spans}, {first_root["traceId"]})
