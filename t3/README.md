@@ -83,6 +83,9 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - Metadata mode omits the text that Conversation View needs. The exporter can omit a text-only call if the provider supplies no token counts.
 - Every provider session must permit capture. Each separate worktree needs its own matching `.judgment/tracing.json`. A missing transcript, uncertain link, or conflicting token total blocks the tree.
 - The adapter checks token totals when T3 reports complete usage for the main agent. Codex can include compaction in its totals. A compaction does not add a conversation message.
+- A manual compaction has an agent span. The first model request after it has `agent.t3.compaction_span_id`. Codex reports compaction usage in `agent.t3.compaction.input_tokens` and `agent.t3.compaction.output_tokens` when available.
+- Compaction can replace earlier messages with a summary. This can cause a context, system, or reply warning. Check the linked compaction and the next model input. The adapter keeps the actual input and the original conversation ID.
+- A Claude local command can finish without a model call. The adapter checks the command against the native result or the summary before it accepts the turn.
 - Claude can stop before the first reply. The adapter checks the prompt in the stopped turn. A cancellation acknowledgment adds no model call. An earlier prompt without a matching T3 turn defers export.
 - A stopped child without model calls adds no conversation. The watcher checks for a completion record in each completed Codex turn. For Claude and Antigravity, it checks the last request of each agent across turns. A later turn can resume a child after a tool request.
 - The watcher also waits for a reply to a delivered child message or an Antigravity input within an active turn. Several messages can share one reply. A stopped agent can leave a message unanswered.

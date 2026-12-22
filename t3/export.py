@@ -126,6 +126,13 @@ def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
 
 
 def _annotate_agents(group: list[dict], events: list[dict], session: providers.Session) -> None:
+    # An explicit compaction can replace the entire context. Link the next real request to that turn.
+    if session.compaction_span_id:
+        for span in group:
+            if span.get("parentSpanId") == group[-1]["spanId"] and field(span, "judgment.span_kind") == "llm":
+                span["attributes"].append(spans._attr("agent.t3.compaction_span_id", session.compaction_span_id))
+                session.compaction_span_id = None
+                break
     # An idle parent has no span in this turn. Its earlier conversation still owns the child.
     parents = {e["agent_id"]: e["parent_agent_id"] for e in events
                if e["event"] == "subagent_start" and e.get("parent_agent_id")}
@@ -254,6 +261,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         session_state = sessions[turn.driver, turn.session]
         events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
                                   links, session_state)
+        compaction_usage = events[0].pop("compaction_usage", [])
+        compacted = events[0].get("turn_origin") == "compaction"
         if turn.driver == "antigravity":
             logs[turn.session] = Path(events[0]["transcript_path"])
         keys = {turn_key(e) for e in events if e["event"] == "turn_start"}
@@ -289,6 +298,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         replay["hidden_calls"] = redact.hidden_calls(events)
         group = trace_spans(built.payload)
         _annotate_agents(group, events, session_state)
+        if compacted:
+            session_state.compaction_span_id = group[-1]["spanId"]
         if capture != "metadata" and built.messages:
             additions = built.messages if isinstance(built.messages, dict) else {"": built.messages}
             for agent, messages in additions.items():
@@ -307,6 +318,10 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             ("agent.t3.run_id", spans._ident(32, "t3-run", turn.run)),
             ("agent.t3.attempt", turn.attempt),
         ]))
+        if compaction_usage:
+            for key in ("input_tokens", "output_tokens"):
+                total = sum(int(usage.get(key, 0)) for usage in compaction_usage)
+                group[-1]["attributes"].append(spans._attr("agent.t3.compaction." + key, total))
         result[turn] = built.payload
     if any(state.pending_tools for state in sessions.values()):
         raise Unavailable("The native log has no final response after a tool request yet.")

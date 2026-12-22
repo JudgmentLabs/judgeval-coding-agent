@@ -60,6 +60,7 @@ class Turn:
     tools: tuple[Tool, ...] = ()
     tokens: tuple[int, int] | None = None
     opening_prompt: str | None = None
+    compacted: bool = False
     prior_inline_inputs: int = 0
     inline_inputs: tuple[str, ...] = ()
 
@@ -240,8 +241,7 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
     return links
 
 
-def _antigravity_inputs(db: sqlite3.Connection, turn: Turn) -> tuple[str | None, tuple[str, ...]]:
-    # ACP records these deliveries as USER_INPUT. T3 increments the ordinal only for new turns.
+def _turn_inputs(db: sqlite3.Connection, turn: Turn) -> tuple[str | None, tuple[str, ...]]:
     rows = db.execute("""
         SELECT type, json_extract(payload_json, '$.inputIntent'), json_extract(payload_json, '$.messageId'),
                json_extract(payload_json, '$.id'), CASE type
@@ -305,6 +305,10 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
           AND json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
     """, (thread,)):
         tools.setdefault(turn_id, []).append(Tool(*fields))
+    compactions = {row[0] for row in db.execute("""
+        SELECT provider_turn_id FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ? AND type = 'compaction' AND status = 'completed'
+    """, (thread,))}
     turns = []
     prior_inputs = {}
     for *fields, completed, run_status, attempt_status, reported, opening in rows:
@@ -317,12 +321,14 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
         if not (turn.driver and turn.session and turn.native_turn and turn.start and turn.end):
             raise Unavailable("A T3 run has no complete native binding.")
         if turn.driver == "antigravity":
-            prompt, inline = _antigravity_inputs(db, turn)
+            # ACP records every delivery as USER_INPUT. T3 increments the ordinal only for new turns.
+            prompt, inline = _turn_inputs(db, turn)
             prior = prior_inputs.get(turn.session, 0)
             turn = replace(turn, opening_prompt=prompt, prior_inline_inputs=prior, inline_inputs=inline)
             prior_inputs[turn.session] = prior + len(inline)
-        elif turn.driver == "claudeAgent" and turn.status in STOPPED:
-            turn = replace(turn, opening_prompt=opening)
+        elif turn.driver == "claudeAgent" or turn.provider_turn in compactions:
+            inline = _turn_inputs(db, turn)[1] if turn.status in STOPPED else ()
+            turn = replace(turn, opening_prompt=opening, inline_inputs=inline, compacted=turn.provider_turn in compactions)
         usage = json.loads(reported) if reported else {}
         tokens = None
         if usage.get("usageScope") == "main_agent" and usage.get("usageStatus") == "complete":

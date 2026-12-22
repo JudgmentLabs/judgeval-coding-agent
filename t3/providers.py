@@ -59,6 +59,7 @@ class Session:
 
     history: dict[str, AgentHistory] = field(default_factory=dict)
     conversations: dict[str, str] = field(default_factory=dict)
+    compaction_span_id: str | None = None
     claude_stops: dict[str, int | None] = field(default_factory=dict)
     claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
     children: dict[str, antigravity.Child] = field(default_factory=dict)
@@ -139,16 +140,12 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
     return children
 
 
-def _codex_attempts(path: Path, seed: dict, status: str):
+def _codex_attempts(rows: list[dict], seed: dict, status: str):
     # A steer can interrupt a request before any assistant text reaches the rollout.
     # The native reader reconciles these attempts with rendered responses by response ID.
     seen = set()
     start = seed["ts"]
     child = seed.get("agent_id")
-    if child:
-        rows = codex._turn_rows(_codex_child_rows(path), "", "", seed["turn_id"])
-    else:
-        rows = codex._turn_rows(records(path, since_ms=start), seed["turn_id"], "")
     turn_id = seed["turn_id"]
     unfinished = set()
     for row in rows:
@@ -179,8 +176,20 @@ def _codex_attempts(path: Path, seed: dict, status: str):
 
 def _codex_events(seed: dict, path: Path, turn: Turn, cwd: Path) -> list[dict]:
     logs = {agent: _codex_child(agent, turn, cwd) for agent in turn.agents}
-    source = [dict(seed, event="turn_start"), *_codex_attempts(path, seed, turn.status), *_native_events(seed, logs)]
-    prepared = codex.enrich_codex_events(source, attempts=1)
+    rows = codex._turn_rows(records(path, since_ms=seed["ts"]), turn.native_turn, "")
+    attempts = list(_codex_attempts(rows, seed, turn.status))
+    start = dict(seed, event="turn_start")
+    if any(codex._is_compaction(row) for row in rows):
+        # A manual compaction can have a bill and no assistant step. Keep its usage on the turn.
+        thread = codex.read_thread(path, turn_id=turn.native_turn, since_ms=seed["ts"])
+        ids = set(thread["compactions"])
+        start["compaction_usage"] = [e["usage"] for e in attempts if e["response_id"] in ids]
+        attempts = [e for e in attempts if e["response_id"] not in ids]
+        if thread["complete"] and not (thread["steps"] or attempts or turn.agents or turn.tools):
+            start.update(turn_origin="compaction", prompt=turn.opening_prompt or "")
+    elif turn.compacted:
+        raise Unavailable("The Codex rollout has no compaction record yet.")
+    prepared = codex.enrich_codex_events([start, *attempts, *_native_events(seed, logs)], attempts=1)
     interrupted = {}
     for event in prepared:
         if event["event"] != "model":
@@ -196,7 +205,7 @@ def _codex_events(seed: dict, path: Path, turn: Turn, cwd: Path) -> list[dict]:
     return prepared
 
 
-def _usage_matches(turn: Turn, models: list[dict], path: Path) -> bool:
+def _usage_matches(turn: Turn, models: list[dict], compactions: list[dict]) -> bool:
     inputs = outputs = 0
     for index, model in enumerate(models):
         # A native notice after the T3 turn closed can start a new request outside its token totals.
@@ -209,18 +218,10 @@ def _usage_matches(turn: Turn, models: list[dict], path: Path) -> bool:
         outputs += usage.get("output_tokens", 0)
     if turn.tokens == (inputs, outputs):
         return True
-    if turn.driver != "codex":
-        return False
     # Some T3 totals include compaction. Only count requests that the native reader identified as such.
-    start = milliseconds(turn.start)
-    thread = codex.read_thread(path, turn_id=turn.native_turn, since_ms=start)
-    if not thread["compactions"]:
-        return False
-    seed = dict(session_id=turn.session, turn_id=turn.native_turn, ts=start)
-    for event in _codex_attempts(path, seed, turn.status):
-        if event["response_id"] in thread["compactions"]:
-            inputs += event["usage"].get("input_tokens", 0)
-            outputs += event["usage"].get("output_tokens", 0)
+    for usage in compactions:
+        inputs += usage.get("input_tokens", 0)
+        outputs += usage.get("output_tokens", 0)
     return turn.tokens == (inputs, outputs)
 
 
@@ -229,25 +230,62 @@ def _main_prompt(row: dict) -> bool:
             and not row.get("queueTranscriptOnly") and not row.get("isMeta") and not row.get("interruptedByCancel"))
 
 
-def _claude_prompts(path: Path, turn: Turn, stops: dict) -> list[dict]:
+def _command_text(row: dict) -> str:
+    # Claude stores the name and arguments in separate tags, including for an interrupted command.
+    match = re.fullmatch(r"<command-name>(/[^<]+)</command-name>.*?<command-args>(.*?)</command-args>",
+                         claude._user_text(row).strip(), re.DOTALL)
+    return f"{match[1]} {match[2]}".strip() if match else ""
+
+
+def _claude_command(turn: Turn, target: dict) -> str:
+    if turn.status != "completed" or not (turn.opening_prompt or "").startswith("/"):
+        return ""
+    if turn.compacted:
+        return "compaction"
+    if target.get("sessionId") == turn.session and (
+            target.get("subtype") == "local_command" or claude._message(target).get("model") == "<synthetic>"):
+        return "local_command"
+    return ""
+
+
+def _claude_unbound(rows: dict, turn: Turn, stops: dict, origin: str) -> list[dict]:
+    # A stop or a command can leave a placeholder ID. Match only the prompts delivered in this turn.
+    start, end = milliseconds(turn.start), milliseconds(turn.end)
+    prompts = {}
+    for row in rows.values():
+        if row.get("sessionId") != turn.session or not _main_prompt(row) or row["promptId"] in stops:
+            continue
+        if start <= (claude._timestamp_ms(row) or 0) <= end:
+            prompts.setdefault(row["promptId"], row)
+    found = list(prompts.values())
+    if not origin:
+        expected = (turn.opening_prompt, *turn.inline_inputs)
+        if len(found) > len(expected) or any(
+                text and text not in claude._user_text(row) and _command_text(row) != text
+                for text, row in zip(expected, found)):
+            raise Unavailable("Claude has an unmatched prompt in a stopped turn.")
+        return found
+    if len(found) != 1 or _command_text(found[0]) != turn.opening_prompt.strip():
+        raise Unavailable("Claude could not verify the command prompt.")
+    prompt = found[0]
+    if origin == "compaction":
+        if not any(r.get("isCompactSummary") and r.get("promptId") == prompt["promptId"]
+                   and claude._is_compaction(rows.get(r.get("parentUuid"), {})) for r in rows.values()):
+            raise Unavailable("Claude has no compaction summary for the command.")
+    elif rows[turn.native_turn].get("parentUuid") != prompt["uuid"]:
+        raise Unavailable("Claude could not match the local command result.")
+    return found
+
+
+def _claude_prompts(path: Path, turn: Turn, stops: dict) -> tuple[list[dict], str]:
     # A steer can start a second prompt before T3 closes the provider turn.
     rows = {row["uuid"]: row for row in records(path) if row.get("uuid")}
     current = turn.native_turn
+    if not (turn.tools or turn.agents or any(turn.tokens or ())):
+        origin = _claude_command(turn, rows.get(current, {}))
+        if origin or (current not in rows and turn.status in STOPPED):
+            return _claude_unbound(rows, turn, stops, origin), origin
     prompts = {}
-    if current not in rows and turn.status in STOPPED and not (turn.tools or turn.agents or any(turn.tokens or ())):
-        # Before the first reply, T3 can have a placeholder ID. Match only the stopped prompt in this session.
-        start, end = milliseconds(turn.start), milliseconds(turn.end)
-        for row in rows.values():
-            if row.get("sessionId") != turn.session or not _main_prompt(row) or row["promptId"] in stops:
-                continue
-            if not start <= (claude._timestamp_ms(row) or 0) <= end:
-                continue
-            if turn.opening_prompt and turn.opening_prompt not in claude._user_text(row):
-                continue
-            prompts.setdefault(row["promptId"], row)
-        if len(prompts) > 1:
-            raise Unavailable("Claude has more than one possible prompt for a stopped turn.")
-        return list(prompts.values())
     while current in rows:
         row = rows.pop(current)
         if row.get("sessionId") != turn.session:
@@ -263,7 +301,7 @@ def _claude_prompts(path: Path, turn: Turn, stops: dict) -> list[dict]:
             current = row.get("logicalParentUuid")
     if not prompts:
         raise Unavailable("The Claude turn has no verified prompt.")
-    return list(reversed(prompts.values()))
+    return list(reversed(prompts.values())), ""
 
 
 def _claude_tools(events: list[dict]) -> list[dict]:
@@ -327,7 +365,8 @@ def _native_events(seed: dict, logs: dict[NativeAgent, Path]) -> list[dict]:
         start = dict(event, event="subagent_start", ts=milliseconds(agent.start))
         events.append(start)
         if seed["harness"] == "codex":
-            events.extend(_codex_attempts(log, start, agent.status))
+            rows = codex._turn_rows(_codex_child_rows(log), "", "", seed["turn_id"])
+            events.extend(_codex_attempts(rows, start, agent.status))
         events.append(dict(event, event="subagent_end", ts=milliseconds(agent.end), is_error=agent.status not in ("completed", "idle")))
     return events
 
@@ -339,7 +378,8 @@ def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Sessi
     current = {agent.ref for agent in turn.agents}
     prepared = []
     seed.update(harness="claude-code", transcript_path=str(path))
-    for prompt in _claude_prompts(path, turn, stops):
+    prompts, origin = _claude_prompts(path, turn, stops)
+    for prompt in prompts:
         _check_claude_workspace(Path(prompt.get("cwd") or ""), cwd)
         seed["turn_id"] = prompt["promptId"]
         stop = dict(seed, event="turn_end", ts=milliseconds(turn.end), interrupted=turn.status != "completed")
@@ -348,6 +388,8 @@ def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Sessi
         events = claude.enrich_claude_events(source, attempts=1, prior_stop=stops.get)
         # Claude records a cancellation acknowledgment in the transcript without a model request.
         events = [event for event in events if event.get("model") != "<synthetic>"]
+        if origin:
+            events[0].update(turn_origin=origin, prompt=turn.opening_prompt)
         calls = defaultdict(list)
         for event in events:
             if event["event"] == "model":
@@ -392,7 +434,7 @@ def _check_responses(turn: Turn, events: list[dict], session: Session) -> None:
             task = session.children[child]
             if not task.requests and antigravity.awaiting_reply(task.unanswered, ends.get(child, turn.end)):
                 raise Unavailable("An Antigravity child has no reply to its last message yet.")
-    if "" not in last and "" not in stopped:
+    if "" not in last and "" not in stopped and events[0].get("turn_origin") not in ("compaction", "local_command"):
         raise Unavailable("The native turn has no complete model records.")
     if turn.driver != "codex":
         # A later turn can resume a child after a tool request. Check its last request across the tree.
@@ -434,7 +476,7 @@ def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session:
             event["is_error"] = True
     _check_responses(turn, prepared, session)
     models = [event for event in prepared if event["event"] == "model" and not event.get("agent_id")]
-    if turn.tokens and not _usage_matches(turn, models, path):
+    if turn.tokens and not _usage_matches(turn, models, prepared[0].get("compaction_usage", [])):
         raise Unavailable(f"The {turn.driver} transcript does not match the T3 token totals.")
     prepared.append(dict(seed, event="turn_end", ts=milliseconds(turn.end), is_error=turn.status != "completed",
                          output=models[-1].get("output", "") if models else ""))

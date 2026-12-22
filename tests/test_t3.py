@@ -742,7 +742,7 @@ class T3Test(unittest.TestCase):
         self.assertIn("native task", self.trace(success=False))
         self.assertFalse(self.sink.requests)
         self.db.execute(f"UPDATE {PREFIX}subagents SET status='interrupted' WHERE subagent_id='inspect'")
-        self.second_codex_turn()
+        self.codex_follow_up()
         self.assertIn("conversations in trace 2", self.trace())
         self.assertNotIn("Child only", self.sink.text())
 
@@ -880,6 +880,68 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(review)["judgment.output"], "17")
         self.assertEqual(len([s for s in self.sink.spans() if s["name"] == "claude-sonnet-5-5"]), 2)
 
+    def local_command(self, thread, driver, ordinal, ref, text):
+        self.turn(thread, driver, ref, ordinal)
+        run = thread + str(ordinal)
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId', ?) WHERE run_id=?", (run, run))
+        self.add("turn_items", thread, run, None, "user_message", None, "completed",
+                 json.dumps({"messageId": run, "text": text, "inputIntent": "turn_start"}))
+        if text == "/compact":
+            self.add("turn_items", thread, run, run, "compaction", None, "completed", "{}")
+        if driver == "claudeAgent":
+            usage = {"usageStatus": "complete", "usageScope": "main_agent", "inputTokens": 0, "outputTokens": 0}
+            start = START + 2000 + ordinal * 1000
+            self.db.execute(f"UPDATE {PREFIX}provider_turns SET started_at=?, completed_at=?, "
+                            "payload_json=json_set(payload_json, '$.turnTokenUsage', json(?)) WHERE provider_turn_id=?",
+                            (iso(start), iso(start + 900), json.dumps(usage), run))
+
+    def test_claude_local_commands_keep_the_compacted_input_without_model_calls(self):
+        self.trace()
+        self.local_command("review", "claudeAgent", 2, "turn:placeholder", "/compact")
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+
+        def prompt(uid, parent, ordinal, text):
+            return dict(rows[0], uuid=uid, parentUuid=parent, promptId=f"command-{ordinal}",
+                        timestamp=iso(START + 2000 + ordinal * 1000),
+                        message={"role": "user", "content": text})
+
+        rows.append(prompt("compact", "summary", 2, "<command-name>/compact</command-name><command-args></command-args>"))
+        write_log(self.claude, rows)
+        self.assertIn("compaction summary", self.trace(success=False))
+        rows[-1:-1] = [
+            {"type": "system", "sessionId": "review", "uuid": "boundary", "subtype": "compact_boundary",
+             "logicalParentUuid": "final"},
+            dict(prompt("summary", "boundary", 2, "The count was 17"), isCompactSummary=True),
+        ]
+        rows.append(prompt("result", "compact", 2, "<local-command-stdout>Compacted</local-command-stdout>"))
+        write_log(self.claude, rows)
+        self.assertIn("model calls 0", self.trace())
+        self.local_command("review", "claudeAgent", 3, "local", "/goal clear")
+        rows.append(prompt("goal", "result", 3, "<command-name>/goal</command-name><command-args>clear</command-args>"))
+        rows.append({"type": "system", "sessionId": "review", "uuid": "local", "parentUuid": "goal",
+                     "subtype": "local_command", "content": "<local-command-stdout>No goal set</local-command-stdout>"})
+        write_log(self.claude, rows)
+        self.assertIn("model calls 0", self.trace())
+        self.turn("review", "claudeAgent", "next", ordinal=4)
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET started_at=?, completed_at=? WHERE provider_turn_id='review4'",
+                        (iso(START + 6000), iso(START + 10000)))
+        claude_transcript(self.claude, "review", "again", "Add four", START + 6100, "plus", "add", "ok", "21")
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        rows[-4].update(cwd=str(self.box.project), parentUuid="local")
+        rows[-1].update(uuid="next", parentUuid=rows[-4]["uuid"])
+        write_log(self.claude, rows)
+        self.assertIn("model calls 2", self.trace())
+        self.assertIn("No new turns", self.trace())
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual(len(calls), 4)
+        self.assertIn("The count was 17", calls[2]["judgment.input"])
+        self.assertNotIn("Review this", calls[2]["judgment.input"])
+        compact, = [s for s in agents(self.sink.spans()) if attrs(s).get("agent.turn_origin") == "compaction"]
+        self.assertEqual(calls[2]["agent.t3.compaction_span_id"], compact["spanId"])
+        self.assertNotIn("agent.t3.compaction_span_id", calls[3])
+        self.assertIn("21", calls[3]["judgment.output"])
+        self.assertEqual({a["gen_ai.conversation.id"] for a in calls}, {"review"})
+
     def test_claude_stopped_before_a_prompt_receives_no_model_call(self):
         self.turn("review", "claudeAgent", "unrecorded", ordinal=2)
         self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='review2'")
@@ -887,6 +949,22 @@ class T3Test(unittest.TestCase):
         stopped = agents(self.sink.spans())[-1]
         self.assertEqual(stopped["status"]["code"], 2)
         self.assertFalse(any(s.get("parentSpanId") == stopped["spanId"] for s in self.sink.spans()))
+
+    def test_stopped_claude_command_requires_a_matching_steer(self):
+        self.local_command("review", "claudeAgent", 2, "unrecorded", "/review parser")
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='review2'")
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        command = dict(rows[0], promptId="stopped", parentUuid="final", uuid="review", timestamp=iso(START + 4000),
+                       message={"role": "user", "content": "<command-name>/review</command-name><command-args>parser</command-args>"})
+        steer = dict(command, promptId="adjust", parentUuid="review", uuid="index", timestamp=iso(START + 4500),
+                     message={"role": "user", "content": "Include the index"})
+        write_log(self.claude, rows + [command, steer])
+        self.assertIn("unmatched prompt", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+        self.add("turn_items", "review", "review2", "review2", "user_message", None, "completed",
+                 json.dumps({"inputIntent": "steer", "text": "Include the index"}))
+        self.assertIn("model calls 3", self.trace())
+        self.assertEqual(agents(self.sink.spans())[-1]["status"]["code"], 2)
 
     def test_claude_stop_before_a_reply_keeps_the_next_turn_and_its_history(self):
         self.turn("review", "claudeAgent", "unrecorded", ordinal=2)
@@ -1279,15 +1357,17 @@ class T3Test(unittest.TestCase):
             {"timestamp": iso(START + 10 * i), "type": kind, "payload": data} for i, (kind, data) in enumerate(events)
         ])
 
-    def second_codex_turn(self):
-        self.turn("main", "codex", "t2", ordinal=2)
+    def codex_follow_up(self, ordinal=2):
+        turn = f"t{ordinal}"
+        self.turn("main", "codex", turn, ordinal)
         rows = [json.loads(line) for line in self.codex.read_text().splitlines()]
+        start = START + 10 * len(rows)
         rows.extend([
-            {"timestamp": iso(START + 70), "type": "turn_context", "payload": {"turn_id": "t2", "model": "gpt-5"}},
-            {"timestamp": iso(START + 80), "type": "response_item", "payload": {
+            {"timestamp": iso(start), "type": "turn_context", "payload": {"turn_id": turn, "model": "gpt-5"}},
+            {"timestamp": iso(start + 10), "type": "response_item", "payload": {
                 "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}]}},
-            {"timestamp": iso(START + 90), "type": "token_usage_record", "payload": {"usage": {"output_tokens": 1}}},
-            {"timestamp": iso(START + 91), "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t2"}},
+            {"timestamp": iso(start + 20), "type": "token_usage_record", "payload": {"usage": {"output_tokens": 1}}},
+            {"timestamp": iso(start + 21), "type": "event_msg", "payload": {"type": "task_complete", "turn_id": turn}},
         ])
         write_log(self.codex, rows)
 
@@ -1303,7 +1383,7 @@ class T3Test(unittest.TestCase):
         self.assertIn("No new turns", self.trace())
 
     def test_resumed_codex_child_and_grandchild_use_their_original_root_turns(self):
-        self.second_codex_turn()
+        self.codex_follow_up()
         self.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
         self.codex_child("nested", "helper", "helper-thread", None, ["t1"])
         self.trace()
@@ -1319,7 +1399,7 @@ class T3Test(unittest.TestCase):
         self.assertEqual(calls, {"helpert1": first["spanId"], "helpert2": second["spanId"], "nestedt1": grandchild["spanId"]})
 
     def test_resumed_grandchild_keeps_its_parent_conversation_when_the_parent_is_idle(self):
-        self.second_codex_turn()
+        self.codex_follow_up()
         self.codex_child("helper", "main", "main", "main1", ["t1"])
         self.codex_child("nested", "helper", "helper-thread", None, ["t1", "t2"])
         self.trace()
@@ -1511,6 +1591,39 @@ class T3Test(unittest.TestCase):
         self.assertEqual([a["gen_ai.response.id"] for a in calls], ["first", "last"])
         self.assertIn("compacted by Codex", calls[1]["judgment.input"])
         self.assertNotIn("private summary", self.sink.text())
+
+    def test_codex_compaction_alone_is_not_an_interrupted_request(self):
+        self.box.set_tracing({"capture": "metadata"})
+        self.local_command("main", "codex", 2, "compact", "/compact")
+        rows = [json.loads(line) for line in self.codex.read_text().splitlines()]
+        for event, payload in [
+            ("event_msg", {"type": "task_started", "turn_id": "compact"}),
+            ("token_usage_record", {"thread_id": "main", "turn_id": "compact", "response_id": "summary", "model": "gpt-5",
+                                    "usage": {"input_tokens": 30, "output_tokens": 4}}),
+            ("compacted", {"replacement_history": [{"type": "compaction", "encrypted_content": "private summary"}]}),
+            ("turn_context", {"turn_id": "compact", "model": "gpt-5"}),
+            ("event_msg", {"type": "task_complete", "turn_id": "compact"}),
+        ]:
+            rows.append({"timestamp": iso(START + 10 * len(rows)), "type": event, "payload": payload})
+        write_log(self.codex, rows[:-1])
+        self.assertIn("completion record", self.trace(success=False))
+        write_log(self.codex, [r for r in rows if r["type"] != "compacted"])
+        self.assertIn("compaction record", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+        write_log(self.codex, rows)
+        self.trace()
+        spans = self.sink.spans()
+        self.assertEqual(len([s for s in spans if s["name"] == "gpt-5"]), 1)
+        _, compact = [s for s in agents(spans) if s["name"] == "codex turn"]
+        self.assertEqual(attrs(compact)["agent.t3.compaction.input_tokens"], "30")
+        self.assertEqual(attrs(compact)["agent.t3.compaction.output_tokens"], "4")
+        self.assertNotIn("IncompleteResponse", self.sink.text())
+        self.assertNotIn("private summary", self.sink.text())
+        self.codex_follow_up(ordinal=3)
+        self.assertIn("model calls 1", self.trace())
+        _, call = [s for s in self.sink.spans() if s["name"] == "gpt-5"]
+        self.assertEqual(attrs(call)["agent.t3.compaction_span_id"], compact["spanId"])
+        self.assertNotIn("Done", self.sink.text())
 
     def test_failed_send_has_an_error_and_no_delivery(self):
         self.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "failed", json.dumps({
