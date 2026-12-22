@@ -68,10 +68,16 @@ def _take_call_id(call: dict, output: str, step: int, links: list[Link]) -> str:
     return f"step-{step}"
 
 
-def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Turn | NativeAgent | None = None):
+def _at_close(stamp: int, closed: int) -> bool:
+    # ACP can omit fractional seconds. The receipt can accept a later reply in the closing second.
+    return stamp >= closed or stamp == closed // 1000 * 1000
+
+
+def _calls(seed: dict, steps: dict, first_step: int, links: list[Link],
+           turn: Turn | NativeAgent | None = None, child: Child | None = None):
     tools = {tool.call_id: tool for tool in turn.tools} if isinstance(turn, Turn) else {}
     results = {i for i, row in steps.items() if row.get("type") == "GENERIC" and row.get("source") == "MODEL"}
-    ready = seed["ts"]
+    ready = max(seed["ts"], child.next_request_ms) if child else seed["ts"]
     closed = milliseconds(turn.end) if turn else None
     for i, row in steps.items():
         if (row.get("type"), row.get("source")) not in (("PLANNER_RESPONSE", "MODEL"), ("ERROR_MESSAGE", "SYSTEM")):
@@ -87,7 +93,7 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Tu
         end = milliseconds(following["created_at"]) if following else closed or when
         # A notice can arrive long after the last request. An idle child can have no T3 end time.
         if closed is not None and when <= closed:
-            end = min(end, closed)
+            end = closed if ag._trusted_message(following) and _at_close(end, closed) else min(end, closed)
         elif following.get("type") == "SYSTEM_MESSAGE":
             end = when
         first = i
@@ -119,6 +125,10 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Tu
                 tool["bind_agent"] = _children(body, Path(seed["cwd"]))
             yield dict(tool, event="tool", ts=step_start, tool_output=output, is_error=failed)
         yield dict(seed, event="model", ts=max(when, end), message_id=str(first))
+        ready = max(ready, when + 1, end)
+    if child:
+        # A later delivery to this agent can have the same whole-second timestamp.
+        child.next_request_ms = ready
     if results:
         # A delivery can separate a result from its request. ACP has no call ID to verify that pair.
         raise Unavailable("Antigravity has a result without a matching tool step.")
@@ -131,6 +141,7 @@ class Child:
     requests: deque[tuple[str, str | None, dict]]
     name: str | None = None
     unanswered: tuple[dict, ...] = ()
+    next_request_ms: int = 0
 
 
 def _launch(brain: Path, child: str, parent: str) -> Child:
@@ -196,7 +207,7 @@ def _child_calls(group, brain, seed, links, children, tasks):
                     active.add(child)
                 if steps:
                     # Only the last reply can use the task completion time.
-                    group.extend(_calls(agent, steps, next(iter(steps)), links, timing if not task.requests else None))
+                    group.extend(_calls(agent, steps, next(iter(steps)), links, timing if not task.requests else None, task))
     if any(queue for (recipient, _, _), queue in sent.items() if recipient in children):
         raise Unavailable("Antigravity could not match a child delivery to the sender.")
     return active
@@ -211,7 +222,7 @@ def _notices_before(rows, end):
 
 def awaiting_reply(notices, end: str) -> bool:
     # Only an active task must answer its notices. A later wake can add a new call.
-    return any(ag._trusted_message(row) and milliseconds(row["created_at"]) <= milliseconds(end) for row in notices)
+    return any(ag._trusted_message(row) and not _at_close(milliseconds(row["created_at"]), milliseconds(end)) for row in notices)
 
 
 def _messages_before(rows, index, policy):
@@ -270,7 +281,7 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], childre
     for event in prepared:
         if event.get("received") and not event.get("agent_id"):
             first = rows[int(event["message_id"])]
-            if milliseconds(first["created_at"]) > milliseconds(turn.end):
+            if _at_close(milliseconds(first["created_at"]), milliseconds(turn.end)):
                 event["post_turn_wake"] = True
         if event["event"] == "subagent_start":
             child = children[event["agent_id"]]

@@ -544,21 +544,22 @@ class T3Test(unittest.TestCase):
         self.assertEqual(last["endTimeUnixNano"], str((START + 6000) * 1_000_000))
         self.assertNotIn("Check the count", self.sink.text())
 
-    def test_antigravity_late_reply_after_a_receipt_adds_only_the_new_call(self):
+    def check_late_antigravity_reply(self, notice_at, reply_at):
         self.thread("planner", "antigravity")
         self.turn("planner", "antigravity", "planner:turn:1")
         usage = {"usageStatus": "complete", "usageScope": "main_agent", "inputTokens": 20, "outputTokens": 2}
-        self.db.execute(f"UPDATE {PREFIX}provider_turns SET payload_json=json_set(payload_json, '$.turnTokenUsage', json(?)) "
-                        "WHERE thread_id='planner'", (json.dumps(usage),))
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET completed_at=?, "
+                        "payload_json=json_set(payload_json, '$.turnTokenUsage', json(?)) WHERE thread_id='planner'",
+                        (iso(START + 6400), json.dumps(usage)))
         rows = [request("Count"), dict(response("17"), input_tokens=20, output_tokens=2)]
         log = self.antigravity_log("planner", rows)
         self.trace(thread="planner")
         first = self.sink.spans()
         saved = [json.loads(line) for line in log.read_text().splitlines()]
-        saved.append(dict(notice("system", "Add four"), step_index=2, created_at=iso(START + 7000)))
+        saved.append(dict(notice("system", "Add four"), step_index=2, created_at=notice_at))
         write_log(log, saved)
         self.assertIn("No new turns", self.trace(thread="planner"))
-        saved.append(dict(response("21"), step_index=3, created_at=iso(START + 8000), input_tokens=32, output_tokens=2))
+        saved.append(dict(response("21"), step_index=3, created_at=reply_at, input_tokens=32, output_tokens=2))
         write_log(log, saved)
         self.assertIn("model calls 1", self.trace(thread="planner"))
         self.assertIn("No new turns", self.trace(thread="planner"))
@@ -566,9 +567,17 @@ class T3Test(unittest.TestCase):
         call, = [s for s in added if s["name"] == "gemini-4-carbon-high"]
         self.assertNotIn(call["spanId"], {s["spanId"] for s in first})
         self.assertEqual(call["parentSpanId"], agents(first)[0]["spanId"])
+        earlier, = [s for s in first if s["name"] == "gemini-4-carbon-high"]
+        self.assertLessEqual(int(earlier["endTimeUnixNano"]), int(call["startTimeUnixNano"]))
         self.assertIn("Add four", attrs(call)["judgment.input"])
         self.assertIn("21", attrs(call)["judgment.output"])
         self.assertNotIn("Add four", self.box.state_text())
+
+    def test_antigravity_late_reply_after_a_receipt_adds_only_the_new_call(self):
+        self.check_late_antigravity_reply(iso(START + 7000), iso(START + 8000))
+
+    def test_antigravity_notice_in_the_closing_second_can_resume_after_a_receipt(self):
+        self.check_late_antigravity_reply("2026-01-01T00:00:06Z", "2026-01-01T00:00:06Z")
 
     def test_antigravity_cannot_replace_a_call_after_a_receipt(self):
         self.thread("planner", "antigravity")
@@ -846,6 +855,41 @@ class T3Test(unittest.TestCase):
         self.assertEqual(stopped["status"]["code"], 2)
         self.assertFalse(any(s.get("parentSpanId") == stopped["spanId"] for s in self.sink.spans()))
 
+    def test_claude_stop_before_a_reply_keeps_the_next_turn_and_its_history(self):
+        self.turn("review", "claudeAgent", "unrecorded", ordinal=2)
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET started_at=?, completed_at=?, status='interrupted' "
+                        "WHERE provider_turn_id='review2'", (iso(START + 7000), iso(START + 9000)))
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','cancel') WHERE run_id='review2'")
+        self.add("turn_items", "review", "review2", "review2", "user_message", None, "completed",
+                 json.dumps({"messageId": "cancel", "text": "Stop this task"}))
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        prompt = dict(rows[0], promptId="stopped", parentUuid="final", uuid="stop-start", timestamp=iso(START + 7500),
+                      message={"role": "user", "content": "Stop this task"})
+        cancel = dict(prompt, interruptedByCancel=True, parentUuid="stop-start", uuid="cancel", timestamp=iso(START + 8500),
+                      message={"role": "user", "content": "[Request interrupted by user]"})
+        write_log(self.claude, rows + [prompt, cancel])
+        self.trace()
+        before = len(self.sink.spans())
+        self.turn("review", "claudeAgent", "resume-end", ordinal=3)
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET started_at=?, completed_at=? WHERE provider_turn_id='review3'",
+                        (iso(START + 10000), iso(START + 15000)))
+        acknowledgment = dict(rows[-1], uuid="ack", parentUuid="cancel", timestamp=iso(START + 10500), madeBy="other",
+                              message={"role": "assistant", "model": "<synthetic>", "content": "No response requested."})
+        acknowledgment.pop("promptId")
+        acknowledgment.pop("requestId")
+        write_log(self.claude, rows + [prompt, cancel, acknowledgment])
+        claude_transcript(self.claude, "review", "resume", "Add four", START + 11000, "plus", "add", "ok", "21")
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        rows[-4].update(cwd=str(self.box.project), parentUuid="ack")
+        rows[-1].update(uuid="resume-end", parentUuid=rows[-4]["uuid"])
+        write_log(self.claude, rows)
+        self.assertIn("model calls 2", self.trace())
+        self.assertIn("model calls 5", self.trace("--dry-run"))
+        first, last = [attrs(s) for s in self.sink.spans()[before:] if s["name"] == "claude-sonnet-5-5"]
+        self.assertIn("Review this", first["judgment.input"])
+        self.assertIn("Add four", first["judgment.input"])
+        self.assertIn("21", last["judgment.output"])
+
     def claude_resume(self):
         self.turn("review", "claudeAgent", "next", ordinal=2)
         claude_transcript(self.claude, "review", "again", "Resume the helper", START + 4000, "sum", "add", "ok", "21")
@@ -1113,7 +1157,10 @@ class T3Test(unittest.TestCase):
         self.antigravity_log(receiver, messages)
         self.assertIn("reply", self.trace(thread="boss", success=False))
         self.assertFalse(self.sink.requests)
-        self.antigravity_log(receiver, messages + [response("Both")])
+        log = self.antigravity_log(receiver, messages + [response("Both")])
+        # ACP can give several deliveries and replies the same whole-second timestamp.
+        write_log(log, [dict(json.loads(line), created_at="2026-01-01T00:00:03Z")
+                        for line in log.read_text().splitlines()])
         self.trace(thread="boss")
         spans = [s for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
                  and attrs(s)["judgment.agent_id"] == receiver]

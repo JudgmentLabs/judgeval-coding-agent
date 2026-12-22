@@ -224,18 +224,35 @@ def _usage_matches(turn: Turn, models: list[dict], path: Path) -> bool:
     return turn.tokens == (inputs, outputs)
 
 
+def _main_prompt(row: dict) -> bool:
+    return (claude._is_prompt(row) and bool(row.get("promptId")) and not claude._agent_of(row)
+            and not row.get("queueTranscriptOnly") and not row.get("isMeta") and not row.get("interruptedByCancel"))
+
+
 def _claude_prompts(path: Path, turn: Turn, stops: dict) -> list[dict]:
     # A steer can start a second prompt before T3 closes the provider turn.
     rows = {row["uuid"]: row for row in records(path) if row.get("uuid")}
     current = turn.native_turn
-    if current not in rows and turn.status in STOPPED and not (turn.tools or turn.agents or any(turn.tokens or ())):
-        return []
     prompts = {}
+    if current not in rows and turn.status in STOPPED and not (turn.tools or turn.agents or any(turn.tokens or ())):
+        # Before the first reply, T3 can have a placeholder ID. Match only the stopped prompt in this session.
+        start, end = milliseconds(turn.start), milliseconds(turn.end)
+        for row in rows.values():
+            if row.get("sessionId") != turn.session or not _main_prompt(row) or row["promptId"] in stops:
+                continue
+            if not start <= (claude._timestamp_ms(row) or 0) <= end:
+                continue
+            if turn.opening_prompt and turn.opening_prompt not in claude._user_text(row):
+                continue
+            prompts.setdefault(row["promptId"], row)
+        if len(prompts) > 1:
+            raise Unavailable("Claude has more than one possible prompt for a stopped turn.")
+        return list(prompts.values())
     while current in rows:
         row = rows.pop(current)
         if row.get("sessionId") != turn.session:
             break
-        if claude._is_prompt(row) and row.get("promptId") and not row.get("queueTranscriptOnly") and not row.get("isMeta"):
+        if _main_prompt(row):
             if row["promptId"] in stops:
                 break
             if prompts and (claude._timestamp_ms(row) or 0) < milliseconds(turn.start):
@@ -331,6 +348,8 @@ def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Sessi
         source = [dict(seed, event="turn_start", prompt=claude._user_text(prompt)), *_native_events(seed, logs), stop]
         # Only the transcript reader can bind a queued peer notice to the prompt that resumed a child.
         events = claude.enrich_claude_events(source, attempts=1, prior_stop=stops.get)
+        # Claude records a cancellation acknowledgment in the transcript without a model request.
+        events = [event for event in events if event.get("model") != "<synthetic>"]
         calls = defaultdict(list)
         for event in events:
             if event["event"] == "model":

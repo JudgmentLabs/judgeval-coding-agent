@@ -275,7 +275,8 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
                json_extract(v.payload_json, '$.nativeTurnRef.nativeId'),
                v.started_at, v.completed_at, v.status, json_extract(r.payload_json, '$.userMessageId'),
                json_extract(r.payload_json, '$.delegatedTaskId'), json_extract(opening.payload_json, '$.senderThreadId'),
-               r.completed_at, r.status, a.status, json_extract(v.payload_json, '$.turnTokenUsage')
+               r.completed_at, r.status, a.status, json_extract(v.payload_json, '$.turnTokenUsage'),
+               json_extract(opening.payload_json, '$.text')
         FROM orchestration_v2_projection_runs r
         LEFT JOIN orchestration_v2_projection_turn_items opening
           ON opening.thread_id = r.thread_id AND opening.run_id = r.run_id
@@ -306,7 +307,7 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
         tools.setdefault(turn_id, []).append(Tool(*fields))
     turns = []
     prior_inputs = {}
-    for *fields, completed, run_status, attempt_status, reported in rows:
+    for *fields, completed, run_status, attempt_status, reported, opening in rows:
         if not completed:
             raise Pending("A T3 run is still active.")
         turn = Turn(*fields)
@@ -320,6 +321,8 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
             prior = prior_inputs.get(turn.session, 0)
             turn = replace(turn, opening_prompt=prompt, prior_inline_inputs=prior, inline_inputs=inline)
             prior_inputs[turn.session] = prior + len(inline)
+        elif turn.driver == "claudeAgent" and turn.status in STOPPED:
+            turn = replace(turn, opening_prompt=opening)
         usage = json.loads(reported) if reported else {}
         tokens = None
         if usage.get("usageScope") == "main_agent" and usage.get("usageStatus") == "complete":
