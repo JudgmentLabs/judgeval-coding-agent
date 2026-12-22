@@ -97,7 +97,8 @@ select((has("conversation_id") or has("workspace_roots")) | not)
       tool_call_id: (.tool_use_id // ""),
       tool_input: .tool_input,
       tool_output: (if $event == "PostToolUseFailure" then (.error // "") else .tool_response end),
-      is_error: ($event == "PostToolUseFailure"),
+      is_error: ($event == "PostToolUseFailure" or
+                 (.tool_name == "SendMessage" and (.tool_response | type) == "object" and .tool_response.success == false)),
       duration_ms: (.duration_ms // null)
     } | with_agent($agent))
   elif $event == "SubagentStart" then

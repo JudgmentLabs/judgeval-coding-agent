@@ -142,6 +142,20 @@ class HookTests(unittest.TestCase):
         [root] = build_request(events).payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
         self.assertEqual(root["status"]["code"], 2)
 
+    def test_claude_failed_delivery_and_retry_have_separate_status(self):
+        from judgment_core.spans import build_request
+
+        payload = {"session_id": "s", "prompt_id": "p", "cwd": str(self.sb.project),
+                   "agent_id": "sender", "tool_name": "SendMessage"}
+        for target, success in (("name", False), ("id", True)):
+            self.sb.hook("claude", "PostToolUse", {**payload, "tool_use_id": target,
+                         "tool_input": {"to": target, "message": "17"}, "tool_response": {"success": success}})
+        events = self.sb.inbox()
+        self.assertEqual([(e["tool_call_id"], e["is_error"]) for e in events], [("name", True), ("id", False)])
+        spans = build_request(events).payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        self.assertEqual([s.get("status") for s in spans if s["name"] == "SendMessage"], [{"code": 2}, None])
+        self.assertNotIn("status", spans[-1])
+
     def test_claude_background_launch_does_not_close_the_child(self):
         payload = {"session_id": "session", "prompt_id": "p", "cwd": str(self.sb.project), "agent_id": "parent",
                    "tool_name": "Agent", "tool_use_id": "launch", "tool_input": {"prompt": "check", "subagent_type": "reviewer"},
