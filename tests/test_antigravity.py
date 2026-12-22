@@ -146,7 +146,7 @@ class Antigravity(unittest.TestCase):
             self.assertIn(text, self.sink.text())
 
     def test_child_wake_updates_the_launch_trace_without_repeating_the_user(self):
-        self.write(planner(1, "waiting"), message(2, "child", "17"), planner(3, "22"))
+        self.write(planner(1), message(2, "child", "17"), planner(3, "22"))
         self.write(message(0, "parent", "read"), planner(1, "17"), agent="child")
         self.request(1)
         self.request(0, agent="child")
@@ -160,10 +160,11 @@ class Antigravity(unittest.TestCase):
         self.assertEqual(attrs(after)["judgment.output"], "22")
         self.assertGreater(int(attrs(after)["judgment.update_id"]), 0)
         last = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"][-1]
-        prompts = [msg["parts"][0]["content"] for msg in json.loads(last["judgment.input"]) if msg["role"] == "user"]
-        self.assertEqual(prompts[0], "go")
-        self.assertEqual(len(prompts), 2)
-        self.assertIn("sender=child", prompts[1])
+        prompt, wait, reply = json.loads(last["judgment.input"])
+        self.assertEqual([prompt["role"], reply["role"]], ["user", "user"])
+        self.assertEqual(prompt["parts"][0]["content"], "go")
+        self.assertEqual(wait, {"role": "assistant", "parts": []})
+        self.assertIn("sender=child", reply["parts"][0]["content"])
 
     def test_an_idle_notice_and_a_later_reply_resume_the_same_background_turn(self):
         sender = "317cc8b5-032b-4ee5-b082-a2b8b3117d3b"

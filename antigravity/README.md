@@ -70,7 +70,9 @@ The original model ID stays on the model span. For Gemini effort variants, Judgm
 
 Each child has its own conversation in the root session. A peer message stays on the sender's tool call and in the recipient's input. A multi-child `invoke_subagent` call (`Subagents` array) binds each returned `conversationId` under the launching agent, and a resumed nested child stays under its original parent even when a peer messages it. A background reply, genuine system timer wake, or background task completion without an intervening user prompt updates the original trace, and late tool results stay on the turn that started them. A new user prompt starts a new trace, even when it resumes an existing child.
 
-An idle notice can resume a background turn. The sender checks the child ID in the notice against that turn. The CLI can reject an empty model response or record a system error step without a planner response and retry. The failed attempt keeps its status and any usage. The next request and later history omit any failed or empty assistant response.
+An idle notice can resume a background turn. The sender checks the child ID in the notice against that turn. If the model waits for a child without a visible reply, the history keeps the successful response with an empty `parts` list.
+
+The CLI can reject an empty response or record a system error without a planner response. The trace keeps the failed attempt and its token counts. The retry and later requests omit the failed response.
 
 In sanitized mode, the hook keeps task logs out of the queue. The sender checks the launch step for each task ID. It can use an earlier turn from the same agent and destination if that turn permits replay.
 
