@@ -50,6 +50,8 @@ class Turn:
     worktree: Path | None = None
     tools: tuple[Tool, ...] = ()
     tokens: tuple[int, int] | None = None
+    prior_inline_inputs: int = 0
+    inline_inputs: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -171,6 +173,21 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link]) ->
     return links + list(tasks.values())
 
 
+def _antigravity_inputs(db: sqlite3.Connection, turn: Turn) -> tuple[str, ...]:
+    # ACP records these deliveries as USER_INPUT. T3 increments the ordinal only for new turns.
+    rows = db.execute("""
+        SELECT CASE type
+            WHEN 'notification' THEN json_extract(payload_json, '$.source.taskIds[0]')
+            WHEN 'user_message' THEN json_extract(payload_json, '$.text') END
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ? AND provider_turn_id = ? AND (
+            (type = 'notification' AND json_extract(payload_json, '$.source.kind') = 'delegated_task')
+            OR (type = 'user_message' AND json_extract(payload_json, '$.inputIntent') = 'steer'))
+        ORDER BY json_extract(payload_json, '$.ordinal')
+    """, (turn.thread, turn.provider_turn))
+    return tuple(row[0] for row in rows)
+
+
 def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
     # Keep incomplete joins visible. A missing binding must never produce a partial session.
     rows = db.execute("""
@@ -203,12 +220,18 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
     """, (thread,)):
         tools.setdefault(turn_id, []).append(Tool(*fields))
     turns = []
+    prior_inputs = {}
     for *fields, completed, reported in rows:
         if not completed:
             raise Pending("A T3 run is still active.")
         turn = Turn(*fields)
         if not (turn.driver and turn.session and turn.native_turn and turn.start and turn.end):
             raise Unavailable("A T3 run has no complete native binding.")
+        if turn.driver == "antigravity":
+            inline = _antigravity_inputs(db, turn)
+            prior = prior_inputs.get(turn.session, 0)
+            turn = replace(turn, prior_inline_inputs=prior, inline_inputs=inline)
+            prior_inputs[turn.session] = prior + len(inline)
         usage = json.loads(reported) if reported else {}
         tokens = None
         if usage.get("usageScope") == "main_agent" and usage.get("usageStatus") == "complete":

@@ -4,7 +4,7 @@ This page lists the spans and attributes the plugins send to Judgment, and how a
 
 ## Traces and sessions
 
-One user request and its answer are one trace. A follow-up request is a new trace.
+Each standalone plugin creates one trace for a user request and its answer. A follow-up request starts a new trace.
 
 The root span is named `<harness> turn`, for example `claude-code turn`. Its kind is `agent`. Its `judgment.input` and `judgment.output` are the prompt and the final answer as plain text. Model, tool, and subagent spans sit under the root.
 
@@ -14,7 +14,9 @@ Conversation View uses `gen_ai.conversation.id` to group model calls that share 
 
 The subagent span and its model, tool, and thought spans share that conversation ID. The trace tree links the subagent to its immediate parent when both have spans in the turn. A missing or invalid link puts the span under the root. Antigravity keeps the original `judgment.parent_agent_id` even when the parent is idle. A subagent task and summary alone do not create a model call.
 
-The [T3 Code adapter](../t3/README.md) assigns one session ID to all spans in the selected thread tree. Each provider keeps its native conversation ID. A T3 launch links the calling span to the first child trace. The child root links back to that span. The two traces have separate span trees.
+The [T3 Code adapter](../t3/README.md) puts the selected thread and its children in one trace. Conversation View lists the histories that have model calls in that trace. Each provider keeps its native conversation ID. A native subagent has a separate conversation.
+
+The `T3 Code` root spans the thread. It has no model call or conversation of its own. Each provider turn has an agent span under that root. A launch can finish before its child. Links connect the actual launch and child spans in both directions. Each model call identifies its agent, parent, T3 thread, and run. A peer can start another turn without a change to the parent.
 
 A tool span uses `gen_ai.tool.call.id` to identify the call that requested the work. Several commands in a single model call can share that ID. Use the conversation ID and the call ID together. A model span can also carry `gen_ai.response.id` when the provider reports it.
 

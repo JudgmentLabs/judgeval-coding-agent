@@ -1,6 +1,6 @@
 # Trace T3 Code in Judgment
 
-One T3 thread and its delegated children share a Judgment session. Each provider turn has a trace. Each independent model history has a conversation.
+One trace contains a T3 thread, its delegated children, and their native subagents. Each independent model history has a conversation. A follow-up adds calls to the same trace.
 
 The command supports local Codex, Claude Code, and Antigravity sessions. It reads T3 Code and native transcripts on the same machine. It does not require changes to T3 Code.
 
@@ -13,7 +13,8 @@ The command supports local Codex, Claude Code, and Antigravity sessions. It read
 5. Review the [capture and redaction rules](../README.md#turn-tracing-on-for-a-project).
 6. Run `judgment-trace t3 --follow`. Leave this terminal open.
 7. Start a new T3 thread. Ask one agent to delegate a task to another provider.
-8. Open **Sessions** in Judgment. Select the session ID that the command prints.
+8. Open **Traces** in Judgment. Select the trace ID that the command prints.
+9. Open **Conversations**. Use the selector above the outline to switch between agents.
 
 The watcher checks for new top-level threads in this project every three seconds. It waits for all active runs and tasks in a tree. Press Ctrl+C to stop it.
 
@@ -29,18 +30,41 @@ Use a local T3 thread ID or a `t3-thread://` link. In a T3 shell, `T3CODE_THREAD
 | `judgment-trace t3 --thread "$id"` | Send eligible turns in that tree once. |
 | `judgment-trace t3 --thread "$id" --follow` | Include the existing tree and watch it for new turns. |
 
-An explicit selection includes recorded history under the current project rules. Use a preview before you import an older session. The preview prints IDs and counts. It omits message text.
+An explicit selection includes recorded history under the current project rules. Use a preview before you import an older thread. The preview prints IDs and counts. It omits message text. Each upload reports the new model calls and the total conversation count for the trace.
 
 ## Read the links
 
 Suppose Codex delegates to Claude and Antigravity. Claude then sends Antigravity a follow-up.
 
-- Open the Codex trace. Each launch links to the first trace of its child.
+- Open **Conversations (3)**. Select each history. A separate Claude native subagent with model calls increases the count to four.
+- Open **Tree**. Each Codex launch links to the first turn of its child.
 - Open the Claude send. Its link points to the new Antigravity turn. A message during an active turn links to a delivery span inside that turn.
 - Open the Antigravity conversation. Both turns use the same history. Codex remains the parent. Claude is the sender.
 - A failed send has no delivery link. A host acknowledgment alone cannot show that the recipient used a message.
 
-The adapter matches calls by ID. It checks the sender, message, recipient, and run before it links a delivery. It uses a separate T3 span when the provider omits a tool ID. Provider-native subagents have their own agent spans and conversations within the provider trace.
+The adapter checks the sender, message, recipient, and run before it links a delivery. It uses a separate T3 span when it cannot match a native tool ID.
+
+## Check Trajectory Store
+
+Use the Judgment MCP tool `sql_query`. Replace `TRACE_ID` with the ID from the command.
+
+```sql
+SELECT
+  conversation_id,
+  attributes['agent.harness'] AS harness,
+  attributes['judgment.agent_id'] AS agent,
+  attributes['judgment.parent_agent_id'] AS parent,
+  attributes['agent.t3.sender_agent_id'] AS sender,
+  count(*) AS calls
+FROM conversations.observations
+WHERE trace_id = 'TRACE_ID'
+GROUP BY conversation_id, harness, agent, parent, sender
+ORDER BY conversation_id, sender
+```
+
+Count distinct conversation IDs. The same conversation can have rows with different senders. The sender identifies the agent whose message started a turn. A message that arrives during a turn has a separate delivery span. Check the recipient's later model input for the message or the result of a thread read.
+
+Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` for each conversation ID. Compare the agents with the T3 task tree. A healthy history alone cannot identify a missing agent. Use `list_conversation_health_findings` to identify other affected conversations in the project.
 
 ## Data and limits
 
@@ -49,6 +73,7 @@ The adapter matches calls by ID. It checks the sender, message, recipient, and r
 - The command uses Python 3.9 or later and SQLite with JSON support. T3 can change its local schema.
 - The adapter uses the existing capture modes. Sanitized capture can include prompts, instructions, definitions, and tool results. Environment rules can only see variables available to the exporter. Use metadata mode to omit text.
 - Every provider session must permit capture. Each separate worktree needs its own matching `.judgment/tracing.json`. A missing transcript, uncertain link, or conflicting token total blocks the tree.
-- The adapter compares request totals when T3 reports complete usage for the main agent. A billed Codex attempt without a response keeps its usage and has no assistant reply.
+- The adapter compares request totals when T3 reports complete usage for the main agent. A billed Codex attempt without a reply has the status `IncompleteResponse`. Its usage remains in the trace. The adapter adds no assistant message.
 - The watcher retries deferred exports. After a restart, select an older thread explicitly to resume it. The default receipt directory is `~/.local/state/judgment/t3/`.
-- Receipts contain hashes. The first sanitized user label stays with the session. A change to the destination or capture policy blocks reuse of a previous turn.
+- A receipt prevents a second upload of the same turn. A follow-up updates the T3 root and adds only new turns. The first sanitized user label stays with the session.
+- A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.

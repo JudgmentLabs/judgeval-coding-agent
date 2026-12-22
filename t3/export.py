@@ -1,4 +1,4 @@
-"""Build one Judgment session from a verified tree of T3 turns."""
+"""Build one trace with separate model histories for a verified T3 thread tree."""
 
 from __future__ import annotations
 
@@ -96,6 +96,52 @@ def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
         _link(link, parent, [by_turn[turn.provider_turn] for turn in children])
 
 
+def _attribute_calls(group: list[dict]) -> None:
+    # Trajectory Store takes attributes from the model call, without its ancestors.
+    turn_keys = {"agent.harness", "agent.t3.thread_id", "agent.t3.run_id", "agent.t3.attempt", "agent.t3.task_id"}
+    agent_keys = {"judgment.agent_id", "judgment.parent_agent_id", "agent.t3.message_id", "agent.t3.sender_agent_id"}
+    turn = [a for a in group[-1]["attributes"] if a["key"] in turn_keys]
+    agents = {s["spanId"]: s for s in group if field(s, "judgment.span_kind") == "agent"}
+    for span in group:
+        if field(span, "judgment.span_kind") == "llm":
+            owner = agents[span["parentSpanId"]]
+            span["attributes"].extend(turn)
+            span["attributes"].extend(a for a in owner["attributes"] if a["key"] in agent_keys)
+
+
+def thread_trace(turns: dict[Turn, dict], pending: set[Turn]) -> dict:
+    """Send new turns and refresh only the host span when a thread resumes."""
+    first = next(iter(turns))
+    payload = turns[first]
+    groups = {turn: trace_spans(body) for turn, body in turns.items()}
+    coordinator = [group[-1] for turn, group in groups.items() if turn.thread == first.thread]
+    root = coordinator[0]
+    trace_id = root["traceId"]
+    host = spans._span(
+        trace_id=trace_id, span_id=spans._ident(16, trace_id, "host"), parent=None, name="T3 Code",
+        start_ms=min(milliseconds(turn.start) for turn in turns),
+        end_ms=max(milliseconds(turn.end) for turn in turns),
+        attributes=spans._attrs([
+            ("judgment.span_kind", "span"), ("judgment.session_id", field(root, "judgment.session_id")),
+            ("judgment.customer_user_id", field(root, "judgment.customer_user_id")),
+            ("judgment.input", field(root, "judgment.input")),
+            ("judgment.output", field(coordinator[-1], "judgment.output")),
+            ("judgment.update_id", len(turns)),
+        ]),
+    )
+    # T3 can finish a launch before the child returns. Keep the actual tool and agent intervals.
+    for turn, group in groups.items():
+        group[-1]["parentSpanId"] = host["spanId"]
+        if turn in pending:
+            _attribute_calls(group)
+    spans._contain([group[-1] for group in groups.values()] + [host])
+    for attr in payload["resourceSpans"][0]["resource"]["attributes"]:
+        if attr["key"] in ("service.name", "agent.harness"):
+            attr["value"]["stringValue"] = "t3-code"
+    trace_spans(payload)[:] = [s for turn, group in groups.items() if turn in pending for s in group] + [host]
+    return payload
+
+
 def check_sessions(cwd: Path, turns: list[Turn], config: dict) -> None:
     for worktree in {t.worktree for t in turns if t.worktree}:
         if optin.load_project(worktree / ".judgment/tracing.json") != config:
@@ -106,7 +152,8 @@ def check_sessions(cwd: Path, turns: list[Turn], config: dict) -> None:
 
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
           config: dict, creds: dict, user: str) -> dict[Turn, dict]:
-    """Use native IDs for conversation history. Only the exported session groups providers."""
+    """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
+    trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
     rules = redact.ruleset(config)
     if rules.error:
@@ -145,13 +192,17 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                 past.setdefault(agent, []).extend(messages)
         group = trace_spans(built.payload)
         for span in group:
+            span["traceId"] = trace_id
             if field(span, "gen_ai.response.id") in missing:
                 # A missing response has no output item. An empty assistant message changes the next call's history.
                 span["attributes"] = [a for a in span["attributes"] if a["key"] != "judgment.output"]
+                span["status"]["message"] = "Codex recorded token usage without a reply for this attempt."
+                span["attributes"].append(spans._attr("error.type", "IncompleteResponse"))
             for attr in span["attributes"]:
                 if attr["key"] == "judgment.session_id":
                     attr["value"]["stringValue"] = session
         group[-1]["attributes"].extend(spans._attrs([
+            ("agent.harness", events[0]["harness"]),
             ("agent.t3.thread_id", spans._ident(32, "t3-thread", turn.thread)),
             ("agent.t3.run_id", spans._ident(32, "t3-run", turn.run)),
             ("agent.t3.attempt", turn.attempt),

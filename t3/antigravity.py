@@ -30,17 +30,25 @@ def _children(output: str, cwd: Path) -> list[str]:
     return children
 
 
-def _call_id(name: str, output: str, step: int, links: list[Link]) -> str:
+def _call_id(call: dict, output: str, step: int, links: list[Link]) -> str:
     # A T3 result identifies the native invocation even when ACP omits the tool ID.
-    if name in ("mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_send") and output.startswith("{"):
+    if not links or not call["name"].startswith("mcp_t3-code_"):
+        return f"step-{step}"
+    name = call["name"].removeprefix("mcp_t3-code_")
+    if name == "tool_call" and isinstance(call.get("args"), dict):
+        name = call["args"].get("name")
+    if output.startswith("Duration: "):
+        output = output.partition("\n")[2]
+    if name in ("delegate_task", "t3_thread_send") and output.startswith("{"):
         result = json.loads(output)
         for link in links:
             if not link.call_id:
                 continue
             if link.message:
-                if result.get("messageId") == link.message and result.get("threadId") == link.child:
+                if (name == "t3_thread_send" and result.get("messageId") == link.message and result.get("threadId") == link.child
+                        and result.get("runId") == link.child_run):
                     return link.call_id
-            elif result.get("taskId") == link.task and result.get("childThreadId") == link.child:
+            elif name == "delegate_task" and result.get("taskId") == link.task and result.get("childThreadId") == link.child:
                 return link.call_id
     return f"step-{step}"
 
@@ -60,7 +68,7 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link]):
                 raise Unavailable("Antigravity has no matching result at the tool step.")
             output = ag._GENERIC_META.sub("", result.get("content") or "")
             failed = result.get("status") in ("FAILED", "ERROR", "CANCELED")
-            call_id = _call_id(call["name"], output, number, [] if failed else links)
+            call_id = _call_id(call, output, number, [] if failed else links)
             tool = dict(seed, message_id=str(number), tool_call_id=call_id,
                         tool_name=call["name"], tool_input=call.get("args", {}), ts=when)
             yield dict(tool, event="tool_start")
@@ -74,11 +82,17 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link]) -> list
     rows = records(path)
     match = re.fullmatch(re.escape(turn.session) + r":turn:([1-9][0-9]*)", turn.native_turn)
     inputs = [i for i, row in enumerate(rows) if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT"]
-    if not match or int(match[1]) > len(inputs):
+    if not match:
         raise Unavailable("The Antigravity turn has no matching user step.")
-    offset = int(match[1]) - 1
+    offset = int(match[1]) - 1 + turn.prior_inline_inputs
+    following = offset + 1 + len(turn.inline_inputs)
+    if following > len(inputs):
+        raise Unavailable("The Antigravity turn has no matching user step.")
     start = inputs[offset]
-    end = inputs[offset + 1] if offset + 1 < len(inputs) else len(rows)
+    end = inputs[following] if following < len(inputs) else len(rows)
+    inline = [rows[i] for i in inputs[offset + 1:following]]
+    if any(not marker or marker not in row["content"] for marker, row in zip(turn.inline_inputs, inline)):
+        raise Unavailable("Antigravity could not verify an in-turn delivery.")
     prompt = rows[start]
     step = prompt["step_index"] + 1
     seed.update(harness="antigravity", turn_id=f"step-{step}", transcript_path=str(path))
@@ -102,4 +116,14 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link]) -> list
     if len(seen) - 1 < len(turn.agents):
         raise Unavailable("Antigravity has an unmatched native task.")
     prepared, _ = ag.enrich_antigravity_events(group, rules=rules, prior=lambda agent, steps: {})
+    # Only requests after the delivery saw it. Native child histories remain independent.
+    for event in prepared:
+        if not inline:
+            break
+        if event["event"] == "model" and not event.get("agent_id"):
+            received = []
+            while inline and inline[0]["step_index"] < int(event["message_id"]):
+                received.append(inline.pop(0)["content"])
+            if received:
+                event["received"] = received + event.get("received", [])
     return prepared

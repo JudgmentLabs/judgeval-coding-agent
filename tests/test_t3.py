@@ -17,6 +17,10 @@ START = 1767225600000
 END = iso(START + 6000)
 
 
+def agents(spans: list[dict]) -> list[dict]:
+    return [span for span in spans if attrs(span)["judgment.span_kind"] == "agent"]
+
+
 def write_log(path: Path, rows: list[dict]):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("".join(json.dumps(row) + "\n" for row in rows))
@@ -111,9 +115,15 @@ class T3Test(unittest.TestCase):
         self.trace()
         spans = self.sink.spans()
         self.assertEqual(len({attrs(s)["judgment.session_id"] for s in spans}), 1)
-        self.assertEqual({attrs(s)["gen_ai.conversation.id"] for s in spans}, {"main", "review"})
+        self.assertEqual(len({s["traceId"] for s in spans}), 1)
+        root, = roots(spans)
+        self.assertEqual(root["name"], "T3 Code")
+        self.assertNotIn("gen_ai.conversation.id", attrs(root))
+        self.assertEqual({attrs(s)["gen_ai.conversation.id"] for s in spans if s is not root}, {"main", "review"})
         self.assertEqual({attrs(s)["judgment.customer_user_id"] for s in spans}, {"test-user"})
-        parent, child = roots(spans)
+        parent, child = agents(spans)
+        self.assertEqual(parent["parentSpanId"], root["spanId"])
+        self.assertEqual(child["parentSpanId"], root["spanId"])
         self.assertEqual(attrs(child)["judgment.parent_agent_id"], "main")
         invocation, = [s for s in spans if s["name"] == "delegate_task"]
         self.assertEqual(invocation["parentSpanId"], parent["spanId"])
@@ -129,7 +139,7 @@ class T3Test(unittest.TestCase):
         self.assertFalse(self.sink.requests)
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?", (END,))
         self.trace()
-        self.assertEqual(len(roots(self.sink.spans())), 2)
+        self.assertEqual(len(agents(self.sink.spans())), 2)
 
     def test_rejects_an_incomplete_attempt_binding(self):
         self.db.execute(f"UPDATE {PREFIX}run_attempts SET payload_json='{{}}' WHERE thread_id='review'")
@@ -201,8 +211,10 @@ class T3Test(unittest.TestCase):
         self.peer()
         self.trace()
         spans = self.sink.spans()
-        self.assertEqual(len(roots(spans)), 4)
-        first, second = [s for s in roots(spans) if attrs(s)["judgment.agent_id"] == "counter"]
+        self.assertEqual(len({s["traceId"] for s in spans}), 1)
+        calls = [attrs(s)["gen_ai.conversation.id"] for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertCountEqual(calls, ["main", "review", "review", "counter", "counter"])
+        first, second = [s for s in agents(spans) if attrs(s)["judgment.agent_id"] == "counter"]
         self.assertEqual(attrs(first)["judgment.parent_agent_id"], "main")
         self.assertEqual(attrs(second)["judgment.parent_agent_id"], "main")
         self.assertEqual(attrs(second)["agent.t3.sender_agent_id"], "review")
@@ -210,15 +222,54 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(tool)["agent.t3.message_id"], attrs(second)["agent.t3.message_id"])
         self.assertEqual(attrs(tool)["judgment.link.target_trace_id"], second["traceId"])
         self.assertEqual(attrs(second)["judgment.link.source_span_id"], tool["spanId"])
-        request, = [attrs(s)["judgment.input"] for s in spans if s["traceId"] == second["traceId"]
-                    and attrs(s)["judgment.span_kind"] == "llm"]
-        self.assertEqual([part["content"] for m in json.loads(request) for part in m["parts"]],
+        earlier, resumed = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
+        self.assertNotIn("agent.t3.sender_agent_id", earlier)
+        self.assertEqual(resumed["judgment.agent_id"], "counter")
+        self.assertEqual(resumed["judgment.parent_agent_id"], "main")
+        self.assertEqual(resumed["agent.t3.sender_agent_id"], "review")
+        self.assertEqual(resumed["agent.t3.message_id"], attrs(tool)["agent.t3.message_id"])
+        self.assertEqual(resumed["agent.t3.thread_id"], earlier["agent.t3.thread_id"])
+        self.assertNotEqual(resumed["agent.t3.run_id"], earlier["agent.t3.run_id"])
+        self.assertEqual([part["content"] for m in json.loads(resumed["judgment.input"]) for part in m["parts"]],
                          ["Remember 17", "17", "Add four"])
 
     def test_mismatched_message_never_creates_a_delivery(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json='{{}}' WHERE type='user_message'")
         self.assertIn("recipient", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_antigravity_completion_inside_a_turn_does_not_shift_the_next_prompt(self):
+        self.peer()
+        self.add("turn_items", "counter", "counter1", "counter1", "notification", None, "completed", json.dumps({
+            "source": {"kind": "delegated_task", "taskIds": ["notify-7"]},
+        }))
+        log = self.data / "providers/antigravity/local/antigravity-acp/brain/counter/.system_generated/logs/transcript_full.jsonl"
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        rows[2:2] = [
+            {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Delegated task notify-7 completed"},
+            {"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "Confirmed",
+             "model": "gemini-4-carbon-high", "created_at": iso(START + 1500)},
+        ]
+        write_log(log, [dict(row, step_index=i) for i, row in enumerate(rows)])
+        self.trace()
+        spans = self.sink.spans()
+        first, notice, follow_up = [s for s in spans if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(first["parentSpanId"], notice["parentSpanId"])
+        self.assertNotEqual(notice["parentSpanId"], follow_up["parentSpanId"])
+        self.assertNotIn("notify-7", attrs(first)["judgment.input"])
+        self.assertIn("notify-7", attrs(notice)["judgment.input"])
+        self.assertNotIn("Add four", attrs(notice)["judgment.input"])
+        self.assertIn("Confirmed", attrs(follow_up)["judgment.input"])
+        self.assertIn("Add four", attrs(follow_up)["judgment.input"])
+        self.assertNotIn("Add two", self.sink.text())
+
+    def test_unmatched_antigravity_notice_cannot_claim_the_next_prompt(self):
+        self.peer()
+        self.add("turn_items", "counter", "counter1", "counter1", "notification", None, "completed", json.dumps({
+            "source": {"kind": "delegated_task", "taskIds": ["absent"]},
+        }))
+        self.assertIn("verify an in-turn delivery", self.trace(success=False))
         self.assertFalse(self.sink.requests)
 
     def test_rejection_does_not_create_a_receipt(self):
@@ -228,14 +279,14 @@ class T3Test(unittest.TestCase):
         self.sink.status = 200
         self.trace()
         self.assertEqual(roots(self.sink.spans())[1], rejected)
-        self.assertEqual(len(roots(self.sink.spans())), 3)
+        self.assertEqual(len(roots(self.sink.spans())), 2)
 
     def test_rejects_an_overlapping_export_or_a_changed_destination(self):
         self.trace()
         self.assertIn("another T3 session", self.trace(thread="review", success=False))
         self.box.env["JUDGMENT_PROJECT_ID"] = "another-project"
         self.assertIn("destination", self.trace(success=False))
-        self.assertEqual(len(roots(self.sink.spans())), 2)
+        self.assertEqual(len(agents(self.sink.spans())), 2)
 
     def test_rejects_a_native_plugin_export(self):
         self.box.state.mkdir()
@@ -254,8 +305,8 @@ class T3Test(unittest.TestCase):
         write_log(child, [dict(row, agentId="inspector") for row in (rows[0], rows[-1])])
         self.trace()
         spans = self.sink.spans()
-        agent, = [s for s in spans if attrs(s).get("judgment.agent_id") == "inspector"]
-        review, = [s for s in roots(spans) if attrs(s)["judgment.agent_id"] == "review"]
+        agent, = [s for s in agents(spans) if attrs(s)["judgment.agent_id"] == "inspector"]
+        review, = [s for s in agents(spans) if attrs(s)["judgment.agent_id"] == "review"]
         self.assertEqual(agent["traceId"], review["traceId"])
         self.assertEqual(agent["parentSpanId"], review["spanId"])
         self.assertEqual(attrs(agent)["judgment.parent_agent_id"], "review")
@@ -263,6 +314,11 @@ class T3Test(unittest.TestCase):
         for span in spans:
             if attrs(span)["judgment.span_kind"] == "llm":
                 self.assertEqual("Child only" in attrs(span)["judgment.input"], span["parentSpanId"] == agent["spanId"])
+                if span["parentSpanId"] == agent["spanId"]:
+                    self.assertEqual(attrs(span)["agent.harness"], "claude-code")
+                    self.assertEqual(attrs(span)["judgment.agent_id"], "inspector")
+                    self.assertEqual(attrs(span)["judgment.parent_agent_id"], "review")
+                    self.assertEqual(attrs(span)["agent.t3.thread_id"], attrs(review)["agent.t3.thread_id"])
 
     def test_worktree_requires_its_own_matching_project_settings(self):
         tree = self.box.home / "isolated"
@@ -276,7 +332,7 @@ class T3Test(unittest.TestCase):
         self.assertFalse(self.sink.requests)
         (tree / ".judgment/tracing.json").write_text('{"enabled": true}')
         self.trace()
-        self.assertEqual(len(roots(self.sink.spans())), 2)
+        self.assertEqual(len(agents(self.sink.spans())), 2)
 
     def test_new_turn_keeps_the_first_sanitized_user(self):
         self.peer()
@@ -290,6 +346,27 @@ class T3Test(unittest.TestCase):
         self.assertIn("Sent antigravity", self.trace())
         self.assertEqual({attrs(s)["judgment.customer_user_id"] for s in self.sink.spans()}, {saved})
 
+    def test_follow_up_adds_only_new_calls_and_extends_the_same_trace(self):
+        self.peer()
+        self.trace()
+        original = self.sink.spans()
+        root, = roots(original)
+        self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET completed_at=? WHERE provider_turn_id='counter3'",
+                        (iso(START + 9000),))
+        self.assertIn("model calls 1 · conversations in trace 3", self.trace())
+        self.assertIn("No new turns", self.trace())
+        added = self.sink.spans()[len(original):]
+        updated, = roots(added)
+        self.assertEqual(root["spanId"], updated["spanId"])
+        self.assertEqual({s["traceId"] for s in added}, {root["traceId"]})
+        self.assertGreater(int(updated["endTimeUnixNano"]), int(root["endTimeUnixNano"]))
+        self.assertGreater(int(attrs(updated)["judgment.update_id"]), int(attrs(root)["judgment.update_id"]))
+        call, = [s for s in added if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(attrs(call)["gen_ai.conversation.id"], "counter")
+        self.assertIn("Add two", attrs(call)["judgment.input"])
+        self.assertIn("21", attrs(call)["judgment.input"])
+
     def test_disabled_or_invalid_settings_block_the_export(self):
         self.box.env["JUDGMENT_TRACING"] = "off"
         self.assertIn("Enable tracing", self.trace(success=False))
@@ -300,24 +377,53 @@ class T3Test(unittest.TestCase):
         self.assertIn("invalid redaction", self.trace(success=False))
         self.assertFalse(self.sink.requests)
 
-    def test_steer_keeps_the_launch_link_and_adds_one_delivery(self):
-        self.add("turn_items", "main", "main1", "main1", "dynamic_tool", None, "completed", json.dumps({
+    def steer_review(self, sender):
+        result = {"threadId": "review", "runId": "review1", "messageId": "note", "delivery": "steered"}
+        self.add("turn_items", sender, sender + "1", sender + "1", "dynamic_tool", None, "completed", json.dumps({
             "toolName": "t3-code.t3_thread_send", "nativeItemRef": {"nativeId": "steer", "strength": "strong"},
             "startedAt": iso(START), "completedAt": END,
-            "output": {"threadId": "review", "runId": "review1", "messageId": "note", "delivery": "steered"},
+            "output": result,
         }))
         self.add("turn_items", "review", "review1", "review1", "user_message", None, "completed",
-                 json.dumps({"messageId": "note", "senderThreadId": "main", "startedAt": iso(START + 2500)}))
+                 json.dumps({"messageId": "note", "senderThreadId": sender, "startedAt": iso(START + 2500)}))
+        return result
+
+    def test_steer_keeps_the_launch_link_and_adds_one_delivery(self):
+        self.steer_review("main")
         self.trace()
         spans = self.sink.spans()
         launch, = [s for s in spans if s["name"] == "delegate_task"]
-        review = roots(spans)[1]
+        review = agents(spans)[1]
         delivery, = [s for s in spans if s["name"] == "T3 message"]
         self.assertEqual(attrs(review)["judgment.link.source_span_id"], launch["spanId"])
         self.assertEqual(delivery["parentSpanId"], review["spanId"])
         sender, = [s for s in spans if attrs(s).get("agent.t3.delivery") == "steered"]
         self.assertEqual(attrs(sender)["judgment.link.target_span_id"], delivery["spanId"])
         self.assertEqual(attrs(sender)["agent.t3.message_id"], attrs(delivery)["agent.t3.message_id"])
+
+    def test_antigravity_wrapper_links_the_actual_peer_tool_to_the_recipient(self):
+        self.thread("sender", "antigravity", "main")
+        self.turn("sender", "antigravity", "sender:turn:1")
+        self.launch("main", "sender", "start")
+        result = self.steer_review("sender")
+        log = self.data / "providers/antigravity/local/antigravity-acp/brain/sender/.system_generated/logs/transcript_full.jsonl"
+        call = {"name": "mcp_t3-code_tool_call", "args": {"name": "t3_thread_send", "arguments": {"threadId": "review"}}}
+        write_log(log, [
+            {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Send the note"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-4-carbon-high",
+             "created_at": iso(START + 1000), "tool_calls": [call]},
+            {"step_index": 2, "type": "GENERIC", "source": "MODEL", "content": json.dumps(result), "created_at": iso(START + 2600)},
+            {"step_index": 3, "type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-4-carbon-high",
+             "created_at": iso(START + 3000), "content": "Delivered"},
+        ])
+        self.trace()
+        spans = self.sink.spans()
+        sender, = [s for s in spans if attrs(s).get("agent.t3.delivery") == "steered"]
+        delivery, = [s for s in spans if s["name"] == "T3 message"]
+        self.assertEqual(sender["name"], call["name"])
+        self.assertEqual(attrs(sender)["gen_ai.tool.call.id"], "steer")
+        self.assertEqual(attrs(delivery)["judgment.link.source_span_id"], sender["spanId"])
+        self.assertEqual(attrs(delivery)["agent.t3.sender_agent_id"], "sender")
 
     def test_codex_preserves_billed_attempt_without_a_reply_before_steering(self):
         log = [json.loads(row) for row in self.codex.read_text().splitlines()]
@@ -335,6 +441,8 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(first)["gen_ai.usage.output_tokens"], "1")
         self.assertNotIn("judgment.output", attrs(first))
         self.assertEqual(first["status"]["code"], 2)
+        self.assertEqual(attrs(first)["error.type"], "IncompleteResponse")
+        self.assertIn("without a reply", first["status"]["message"])
         self.assertNotIn("Adjustment", attrs(first)["judgment.input"])
         self.assertIn("Adjustment", attrs(last)["judgment.input"])
         self.assertLessEqual(int(first["endTimeUnixNano"]), int(last["startTimeUnixNano"]))
@@ -362,7 +470,7 @@ class T3Test(unittest.TestCase):
         self.assertFalse(self.sink.requests)
         report(12)
         self.trace()
-        self.assertEqual(len(roots(self.sink.spans())), 2)
+        self.assertEqual(len(agents(self.sink.spans())), 2)
 
     def test_antigravity_uses_the_launch_result_even_when_t3_finishes_later(self):
         self.thread("planner", "antigravity")
@@ -374,7 +482,7 @@ class T3Test(unittest.TestCase):
                         "'$.startedAt', ?, '$.completedAt', ?) WHERE thread_id='planner' AND type='dynamic_tool'",
                         (iso(START + 1200), iso(START + 3900)))
         log = self.data / "providers/antigravity/local/antigravity-acp/brain/planner/.system_generated/logs/transcript_full.jsonl"
-        result = json.dumps({"taskId": "host-call", "childThreadId": "review", "summary": "17"})
+        result = "Duration: 15s\n" + json.dumps({"taskId": "host-call", "childThreadId": "review", "summary": "17"})
         write_log(log, [
             {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Ask the reviewer"},
             {"step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "model": "gemini-4-carbon-high",
@@ -386,7 +494,7 @@ class T3Test(unittest.TestCase):
         self.trace(thread="planner")
         spans = self.sink.spans()
         tool, = [s for s in spans if attrs(s).get("gen_ai.tool.call.id") == "host-call"]
-        self.assertEqual(attrs(tool)["judgment.link.target_trace_id"], roots(spans)[1]["traceId"])
+        self.assertEqual(attrs(tool)["judgment.link.target_trace_id"], agents(spans)[1]["traceId"])
         self.assertEqual(int(tool["endTimeUnixNano"]), (START + 3900) * 1_000_000)
         first, second = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
         self.assertEqual(json.loads(first["judgment.output"])[0]["parts"][0]["id"], "host-call")

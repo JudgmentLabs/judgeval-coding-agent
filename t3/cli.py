@@ -1,4 +1,4 @@
-"""Trace a local T3 Code thread and its children in one Judgment session."""
+"""Trace a local T3 Code thread and its children in one Judgment trace."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -
         db.rollback()
 
     session = spans._ident(32, "t3", environment, project, root)
-    policy = spans._ident(32, session, json.dumps(options, sort_keys=True), creds["JUDGMENT_API_URL"],
+    policy = spans._ident(32, "thread-trace", session, json.dumps(options, sort_keys=True), creds["JUDGMENT_API_URL"],
                           creds.get("JUDGMENT_ORG_ID", ""), creds.get("JUDGMENT_PROJECT_ID", ""))
     folder = optin.state_dir() / "t3"
     with contextlib.nullcontext() if preview else _lock(folder):
@@ -81,7 +81,7 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -
             receipt = folder / spans._ident(32, turn.driver, turn.session, turn.native_turn)
             if not preview and receipt.exists():
                 if receipt.read_text() != policy:
-                    raise store.Unavailable("A turn belongs to another T3 session, destination, or capture policy.")
+                    raise store.Unavailable("A turn uses another T3 session, destination, capture policy, or trace format.")
             else:
                 pending[turn] = receipt
         if not pending:
@@ -93,21 +93,28 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool) -
                 raise store.Unavailable("A native plugin already owns a session in this tree.")
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
-        traces = export.build(home, cwd, session, turns, links, options, creds, user)
-        for turn, receipt in pending.items():
-            payload = traces[turn]
-            group = export.trace_spans(payload)
-            count = sum(export.field(span, "judgment.span_kind") == "llm" for span in group)
-            if not preview:
-                if _settings(cwd, False) != (options, creds):
-                    raise store.Unavailable("The Judgment settings changed during this export.")
-                export.check_sessions(cwd, turns, options)
-                if not label.exists():
-                    flush._private_write(label, export.field(group[-1], "judgment.customer_user_id"))
-                _send(folder, payload, creds)
+        groups = export.build(home, cwd, session, turns, links, options, creds, user)
+        conversations = {
+            export.field(s, "gen_ai.conversation.id")
+            for body in groups.values() for s in export.trace_spans(body)
+            if export.field(s, "judgment.span_kind") == "llm"
+        }
+        payload = export.thread_trace(groups, set(pending))
+        group = export.trace_spans(payload)
+        calls = sum(export.field(s, "judgment.span_kind") == "llm" for s in group)
+        if not preview:
+            if _settings(cwd, False) != (options, creds):
+                raise store.Unavailable("The Judgment settings changed during this export.")
+            export.check_sessions(cwd, turns, options)
+            if not label.exists():
+                flush._private_write(label, export.field(group[-1], "judgment.customer_user_id"))
+            _send(folder, payload, creds)
+            for receipt in pending.values():
                 flush._private_write(receipt, policy)
-            verb = "Preview" if preview else "Sent"
-            print(f"{verb} {turn.driver} · {count} model calls · trace {group[-1]['traceId']} · session {session}", flush=True)
+        verb = "Preview" if preview else "Sent"
+        drivers = ", ".join(sorted({turn.driver for turn in pending}))
+        print(f"{verb} {drivers} · model calls {calls} · conversations in trace {len(conversations)} · "
+              f"trace {group[-1]['traceId']} · session {session}", flush=True)
         return len(pending)
 
 
