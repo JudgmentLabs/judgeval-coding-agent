@@ -10,10 +10,10 @@ only folds the events that arrived since the last one.
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
+from judgment_core.codex_transcript import rollout_metadata
 from judgment_core.identity import text_id
 
 _EMPTY = {
@@ -63,40 +63,18 @@ def _task_route(value: str) -> str:
     return value if re.fullmatch(r"task:[0-9a-f]{32}", value) else "task:" + text_id(value)
 
 
-def _child_transcript(event: dict) -> tuple[str, bool]:
-    explicit = str(event.get("agent_transcript_path") or "")
-    if explicit:
-        return explicit, True
-    return str(event.get("transcript_path") or ""), False
-
-
-def _agent_path(transcript: str, *, agent: str = "", explicit: bool = True) -> str:
-    if not transcript:
+def _agent_path(event: dict) -> str:
+    transcript = event.get("agent_transcript_path") or event.get("transcript_path")
+    if event.get("harness") != "codex" or not isinstance(transcript, str) or not transcript:
         return ""
-    try:
-        with open(transcript, "rb") as handle:
-            head = handle.read(65536).decode("utf-8", "replace")
-    except OSError:
+    meta = rollout_metadata(Path(transcript))
+    if meta.get("id") and meta["id"] != event.get("agent_id"):
         return ""
-    if not explicit and agent and head:
-        first = head.splitlines()[0]
-        if re.search(r'"type":\s*"session_meta"', first):
-            meta = re.search(r'"id":\s*("(?:[^"\\]|\\.)*")', first)
-            if meta:
-                try:
-                    owner = json.loads(meta.group(1))
-                    if owner and str(owner) != agent:
-                        return ""
-                except ValueError:
-                    pass
-    found = re.search(r'"agent_path":\s*("(?:[^"\\]|\\.)*")', head)
-    if found:
-        try:
-            path = json.loads(found.group(1))
-            return "task:" + text_id(path) if path else ""
-        except ValueError:
-            pass
-    return ""
+    source = meta.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    path = meta.get("agent_path") or (spawn.get("agent_path") if isinstance(spawn, dict) else "")
+    return "task:" + text_id(path) if isinstance(path, str) and path else ""
 
 
 class Fold:
@@ -268,6 +246,13 @@ class Fold:
             active.pop(session, None)
         return event
 
+    def _bind_child(self, key: str, turn: str) -> None:
+        """A duplicate launch must not reopen a child that already finished on this turn."""
+        self.s["binds"][key] = turn
+        if self.s["ended"].get(key) != turn:
+            self.s["ended"].pop(key, None)
+            self.s["pending"][key] = turn
+
     def _route_child(self, event: dict) -> dict:
         """Fold a child agent into the parent turn.
 
@@ -332,29 +317,14 @@ class Fold:
                     parent_turn = old_turn
 
         if not parent_turn and kind == "subagent_start" and agent:
-            transcript, explicit = _child_transcript(event)
-            path = _agent_path(transcript, agent=agent, explicit=explicit)
-            spawn = _key(effective_session, path)
-            if path and spawn in s["spawn"]:
-                parent_turn = s["spawn"].pop(spawn)
-                s["binds"][bound] = parent_turn
-                if s["ended"].get(bound) != parent_turn:
-                    s["ended"].pop(bound, None)
-                    s["pending"][bound] = parent_turn
-            elif bound in s["binds"] and turn and turn == s["binds"][bound] and turn != effective_session and s["ended"].get(bound) == turn:
+            path = _agent_path(event)
+            if path:
+                parent_turn = s["spawn"].pop(_key(effective_session, path), "")
+            if not parent_turn and turn and turn != effective_session and s["ended"].get(bound) == turn:
                 parent_turn = turn
-            elif parent_bound and parent_bound in s["binds"]:
-                parent_turn = s["binds"][parent_bound]
-                s["binds"][bound] = parent_turn
-                if s["ended"].get(bound) != parent_turn:
-                    s["ended"].pop(bound, None)
-                    s["pending"][bound] = parent_turn
-            elif open_turn:
-                parent_turn = open_turn
-                s["binds"][bound] = parent_turn
-                if s["ended"].get(bound) != parent_turn:
-                    s["ended"].pop(bound, None)
-                    s["pending"][bound] = parent_turn
+            parent_turn = parent_turn or s["binds"].get(parent_bound) or open_turn
+            if parent_turn:
+                self._bind_child(bound, parent_turn)
 
         if kind == "subagent_prompt" and agent:
             call_id = str(event.get("tool_call_id") or "")
@@ -367,11 +337,8 @@ class Fold:
                         parent_turn = turn
                     elif open_turn:
                         parent_turn = open_turn
-                    if parent_turn:
-                        s["binds"][bound] = parent_turn
-                if parent_turn and s["ended"].get(bound) != parent_turn:
-                    s["ended"].pop(bound, None)
-                    s["pending"][bound] = parent_turn
+                if parent_turn:
+                    self._bind_child(bound, parent_turn)
 
         if harness == "cursor" and not parent_turn and kind != "turn_start" and s["bg"].get(session):
             parent_turn = s["bg"][session]
@@ -379,10 +346,7 @@ class Fold:
         effective_turn = parent_turn or turn
         if bind_agent and effective_turn:
             target = _key(effective_session, bind_agent)
-            s["binds"][target] = effective_turn
-            if s["ended"].get(target) != effective_turn:
-                s["ended"].pop(target, None)
-                s["pending"][target] = effective_turn
+            self._bind_child(target, effective_turn)
             if harness == "cursor":
                 s["child"][bind_agent] = [effective_session, effective_turn, str(event.get("agent_type") or "")]
                 s["task_open"].pop(effective_session, None)
