@@ -430,6 +430,9 @@ class T3Test(unittest.TestCase):
 
     def test_unread_steer_can_open_a_new_run_without_the_previous_task(self):
         self.requeue_correction()
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','other') WHERE run_id='counter3'")
+        self.assertIn("receiving run", self.trace("--dry-run", success=False))
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','correction') WHERE run_id='counter3'")
         self.trace()
         spans = self.sink.spans()
         send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery") == "queued"]
@@ -437,6 +440,20 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(turn)["agent.t3.message_id"], send["agent.t3.message_id"])
         self.assertEqual(attrs(turn)["judgment.input"], "Add two")
         self.assertNotIn("agent.t3.task_id", attrs(turn))
+
+    def test_requeued_message_still_identifies_the_first_attempt_after_a_restart(self):
+        self.restart_peer_task()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.inputIntent','queued_turn') "
+                        "WHERE node_id='first'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json, "
+                        "'$.output.structuredContent',json_object('threadId','counter','runId','counter1',"
+                        "'messageId','note','delivery','steered')) WHERE type='dynamic_tool' AND thread_id='review'")
+        self.trace()
+        spans = self.sink.spans()
+        send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery") == "queued"]
+        turn = next(s for s in spans if s["spanId"] == send["judgment.link.target_span_id"])
+        self.assertEqual(attrs(turn)["agent.t3.attempt"], "1")
+        self.assertEqual(attrs(turn)["agent.t3.sender_agent_id"], "review")
 
     def test_requeued_message_can_stop_before_delivery(self):
         self.requeue_correction()
@@ -624,8 +641,14 @@ class T3Test(unittest.TestCase):
 
     def test_retried_launch_and_attachment_send_keep_one_link_per_delivery(self):
         self.peer()
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','note','delegatedTaskId','resume') "
+                        "WHERE run_id='counter2'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.inputIntent','turn_start') "
+                        "WHERE type='user_message'")
         self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json, '$.toolName', "
-                        "'mcp__t3-code__t3_thread_send_attachments') WHERE type='dynamic_tool' AND thread_id='review'")
+                        "'mcp__t3-code__t3_thread_send_attachments', '$.output.structuredContent', "
+                        "json_object('threadId','counter','runId','counter2','messageId','note','status','starting')) "
+                        "WHERE type='dynamic_tool' AND thread_id='review'")
         self.db.execute(f"""
             INSERT INTO {PREFIX}turn_items
             SELECT thread_id, run_id, provider_turn_id, type, node_id, status,
@@ -635,7 +658,24 @@ class T3Test(unittest.TestCase):
         self.trace()
         links = [attrs(s) for s in self.sink.spans() if attrs(s).get("judgment.link.target_span_id")]
         self.assertEqual(len(links), 3)
-        self.assertEqual([a["gen_ai.tool.call.id"] for a in links if a.get("agent.t3.message_id")], ["send"])
+        send, = [a for a in links if a.get("agent.t3.message_id")]
+        self.assertEqual(send["gen_ai.tool.call.id"], "send")
+        self.assertEqual(send["agent.t3.delivery"], "started")
+        _, last = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(send["agent.t3.task_id"], last["agent.t3.task_id"])
+
+    def test_attachment_retry_after_a_move_keeps_the_original_send(self):
+        self.requeue_correction()
+        for i, run in enumerate(("counter2", "counter3")):
+            result = {"threadId": "counter", "messageId": "correction", "runId": run, "status": "running"}
+            self.add("turn_items", "main", "main1", "main1", "dynamic_tool", None, "completed", json.dumps({
+                "toolName": "t3-code.t3_thread_send_attachments", "output": result,
+                "startedAt": iso(START + 3500 + 500 * i), "completedAt": iso(START + 3600 + 500 * i),
+            }))
+        self.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE json_extract(payload_json,'$.toolName')='t3-code.t3_thread_send'")
+        self.trace()
+        send, = [s for s in self.sink.spans() if attrs(s).get("agent.t3.delivery") == "queued"]
+        self.assertEqual(int(send["startTimeUnixNano"]) // 1_000_000, START + 3500)
 
     def test_canceled_queue_entry_has_no_delivery_or_new_conversation(self):
         self.add("runs", "main", "queued", 2, END, "cancelled", "{}")

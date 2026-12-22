@@ -180,6 +180,10 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link,
     # T3 can move the same message between the queue and an active turn more than once.
     opens_attempt = any(t.opening_message == link.message for t in turns)
     delivery = link.transport
+    if delivery is None:
+        # Attachment receipts omit the delivery type. The recipient records the action.
+        delivery = {"turn_start": "started", "queued_turn": "queued", "steer": "steered",
+                    "promoted_queued_to_steer": "steered"}.get(intent)
     if delivery in ("queued", "steered") and intent == "promoted_queued_to_steer":
         delivery = "steered"
     elif run != link.child_run:
@@ -258,8 +262,8 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
                 child, run = result.get("childThreadId"), result.get("childRunId")
             else:
                 child, run = result.get("threadId"), result.get("runId")
-            # T3 can return the original result when a client retries the same request.
-            identity = (thread, task, message, child, run)
+            # A retry can return a different run after T3 moves the same message.
+            identity = (thread, child, message) if message else (thread, task, child, run)
             if identity in seen:
                 continue
             seen.add(identity)
@@ -277,6 +281,12 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], tu
                 continue
             if child not in threads:
                 continue
+            if name == "t3_thread_send_attachments" and not task:
+                source = db.execute("""
+                    SELECT json_extract(payload_json, '$.delegatedTaskId')
+                    FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?
+                """, (child, run)).fetchone()
+                task = source[0] if source else None
             # Several messages can share the active run's task ID. Only the message identifies a delivery.
             link = tasks.get(task) if task else Link(turn, "", child, "completed", None, start, end)
             if not link or link.child != child:
