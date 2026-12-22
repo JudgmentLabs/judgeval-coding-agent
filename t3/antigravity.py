@@ -118,7 +118,8 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link],
             failed = result.get("status") in ("FAILED", "ERROR", "CANCELED")
             call_id = _take_call_id(call, body, number, [] if failed else links)
             timing = tools.get(call_id)
-            step_start = milliseconds(result["created_at"])
+            # A rounded result cannot precede the model call that requested the tool.
+            step_start = max(when, milliseconds(result["created_at"]))
             tool_start = milliseconds(timing.start) if timing and timing.start else step_start
             ready = max(ready, milliseconds(timing.end) if timing and timing.end else step_start)
             tool = dict(seed, message_id=str(number), tool_call_id=call_id,
@@ -202,6 +203,7 @@ def _child_calls(group, brain, seed, links, children, tasks):
                     break
                 task.requests.popleft()
                 delivery = matches.popleft()
+                task.next_request_ms = max(task.next_request_ms, delivery["ts"])
                 timing = tasks.get(child)
                 start = milliseconds(timing.start) if timing else delivery["ts"]
                 agent = dict(seed, agent_id=child, parent_agent_id=task.parent, transcript_path=str(task.path), ts=start)

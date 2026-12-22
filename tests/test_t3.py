@@ -1227,6 +1227,33 @@ class T3Test(unittest.TestCase):
         self.assertEqual(last["agent.t3.parent_conversation_id"], "boss")
         self.assertIn("Check again", last["judgment.input"])
 
+    def test_antigravity_rounded_delivery_cannot_precede_the_sender(self):
+        child, parent = self.unbound_antigravity_child()
+        self.bind_antigravity_child(child, "boss1", "idle")
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET completed_at=? WHERE provider_turn_id='boss1'",
+                        (iso(START + 6400),))
+        receiver = self.antigravity_log(child, [notice("boss", "Count"), response("17")])
+        self.assertIn("model calls 3", self.trace(thread="boss"))
+
+        def append(log, *steps):
+            rows = [json.loads(line) for line in log.read_text().splitlines()]
+            for step in steps:
+                rows.append(dict(step, step_index=len(rows), created_at="2026-01-01T00:00:06Z"))
+            write_log(log, rows)
+
+        send = {"name": "send_message", "args": {"Recipient": child, "Message": "Add four"}}
+        append(parent, notice("system", "Adjust"), response("", send),
+               {"type": "GENERIC", "source": "MODEL", "content": "Sent"}, response("Updated"))
+        append(receiver, notice("boss", "Add four"), response("21"))
+        self.assertIn("model calls 3", self.trace(thread="boss"))
+        spans = self.sink.spans()
+        sender, = [s for s in spans if s["name"] == "gemini-4-carbon-high" and "send_message" in attrs(s)["judgment.output"]]
+        tool, = [s for s in spans if s["name"] == "send_message"]
+        reply, = [s for s in spans if s["name"] == "gemini-4-carbon-high" and attrs(s)["judgment.agent_id"] == child
+                  and "Add four" in attrs(s)["judgment.input"]]
+        self.assertLessEqual(int(sender["startTimeUnixNano"]), int(tool["startTimeUnixNano"]))
+        self.assertLessEqual(int(tool["startTimeUnixNano"]), int(reply["startTimeUnixNano"]))
+
     def test_stopped_antigravity_child_without_a_provider_binding_keeps_its_request(self):
         child, _ = self.unbound_antigravity_child()
         self.antigravity_log(child, [notice("boss", "Count"), response("", {"name": "run_command", "args": {}})])
