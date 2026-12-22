@@ -44,30 +44,33 @@ def _children(output: str, cwd: Path) -> list[str]:
     return children
 
 
-def _take_call_id(call: dict, output: str, step: int, links: list[Link]) -> str:
+def _tool_result(call: dict, output: str, step: int, links: list[Link]) -> tuple[str, bool]:
     # A T3 result identifies the native invocation even when ACP omits the tool ID.
-    if not links or not call["name"].startswith("mcp_t3-code_"):
-        return f"step-{step}"
+    fallback = f"step-{step}"
+    if not call["name"].startswith("mcp_t3-code_"):
+        return fallback, False
     name = call["name"].removeprefix("mcp_t3-code_")
     if name == "tool_call" and isinstance(call.get("args"), dict):
         name = call["args"].get("name")
     if name in ("delegate_task", *SEND_TOOLS):
         result = tool_receipt(output)
+        if result.get("isError"):
+            return fallback, True
         for link in links:
             if not link.call_id:
                 continue
             if link.message:
+                # T3 can requeue the same message under a different run ID.
                 matches = (name in SEND_TOOLS and result.get("messageId") == link.message
-                           and result.get("threadId") == link.child
-                           and (not link.child_run or result.get("runId", link.child_run) == link.child_run))
+                           and result.get("threadId") == link.child)
             else:
                 matches = (name == "delegate_task" and result.get("taskId") == link.task
                            and result.get("childThreadId", link.child) == link.child)
             if matches:
                 # A retry can return the same delivery. Only the first tool owns the link.
                 links.remove(link)
-                return link.call_id
-    return f"step-{step}"
+                return link.call_id, False
+    return fallback, False
 
 
 def _at_close(stamp: int, closed: int) -> bool:
@@ -133,7 +136,7 @@ def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent 
             output = ag._GENERIC_META.sub("", result.get("content") or "")
             body = output.partition("\n")[2] if output.startswith("Duration: ") else output
             failed = result.get("status") in ("FAILED", "ERROR", "CANCELED")
-            call_id = _take_call_id(call, body, number, [] if failed else links)
+            call_id, rejected = _tool_result(call, body, number, [] if failed else links)
             timing = tools.get(call_id)
             # A rounded result cannot precede the model call that requested the tool.
             step_start = max(when, milliseconds(result["created_at"]))
@@ -144,7 +147,7 @@ def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent 
             yield dict(tool, event="tool_start")
             if not failed and call["name"] == "invoke_subagent":
                 tool["bind_agent"] = _children(body, Path(seed["cwd"]))
-            yield dict(tool, event="tool", ts=step_start, tool_output=output, is_error=failed)
+            yield dict(tool, event="tool", ts=step_start, tool_output=output, is_error=failed or rejected)
         yield dict(seed, event="model", ts=max(when, end), message_id=str(first), post_turn_wake=wake)
         ready = max(ready, when + 1, end)
     if child:

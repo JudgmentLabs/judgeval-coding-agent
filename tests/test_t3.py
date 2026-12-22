@@ -478,8 +478,8 @@ class T3Test(unittest.TestCase):
         self.trace()
         self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
 
-    def requeue_correction(self):
-        self.steer_peer_task("main")
+    def requeue_correction(self, sender="main"):
+        self.steer_peer_task(sender)
         self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','correction') WHERE run_id='counter3'")
         self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='counter3', provider_turn_id=NULL, "
@@ -760,6 +760,20 @@ class T3Test(unittest.TestCase):
         self.trace()
         self.assertEqual(len(agents(self.sink.spans())), 2)
         self.assertNotIn("agent.t3.message_id", self.sink.text())
+
+    def test_compact_receipt_for_a_queue_entry_that_never_started(self):
+        self.add("runs", "main", "queued", 2, END, "cancelled", '{"userMessageId":"note"}')
+        self.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "output": {"threadId": "main", "messageId": "note"},
+        }))
+        for status in ("cancelled", "failed"):
+            with self.subTest(status=status):
+                self.db.execute(f"UPDATE {PREFIX}runs SET status=? WHERE run_id='queued'", (status,))
+                self.assertIn("Preview", self.trace("--dry-run"))
+        self.trace()
+        self.assertNotIn("agent.t3.message_id", self.sink.text())
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json='{{}}' WHERE run_id='queued'")
+        self.assertIn("recipient", self.trace("--dry-run", success=False))
 
     def test_peer_run_that_failed_before_the_provider_started_has_no_delivery(self):
         self.add("runs", "main", "failed", 2, END, "failed", '{"userMessageId":"note"}')
@@ -2077,6 +2091,42 @@ class T3Test(unittest.TestCase):
         send, = [attrs(s) for s in self.sink.spans() if attrs(s).get("agent.t3.delivery")]
         self.assertEqual(send["gen_ai.tool.call.id"], "steer")
         self.assertEqual(send["agent.t3.delivery"], "steered")
+
+    def test_antigravity_requeue_keeps_the_original_tool_after_a_run_change(self):
+        self.thread("sender", "antigravity", "main")
+        self.turn("sender", "antigravity", "sender:turn:1")
+        self.launch("main", "sender", "start")
+        self.requeue_correction("sender")
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','resume') "
+                        "WHERE run_id='counter3'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json, "
+                        "'$.nativeItemRef',json_object('strength','strong','nativeId','original')) "
+                        "WHERE thread_id='sender' AND type='dynamic_tool'")
+        self.encode_receipts("sender", lambda result: {k: result[k] for k in ("threadId", "messageId", "taskId")})
+        result = {"threadId": "counter", "runId": "counter2", "messageId": "correction", "taskId": "resume",
+                  "delivery": "steered"}
+        call = {"name": "mcp_t3-code_t3_thread_send", "args": {"threadId": "counter"}}
+        self.antigravity_log("sender", [
+            request("Correct the count"), response("", call),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(result)}, response("Delivered"),
+        ])
+        self.trace()
+        send, = [attrs(s) for s in self.sink.spans() if attrs(s).get("agent.t3.delivery") == "queued"]
+        self.assertEqual(send["gen_ai.tool.call.id"], "original")
+
+    def test_antigravity_keeps_a_rejected_mcp_result_as_an_error(self):
+        self.thread("sender", "antigravity", "main")
+        self.turn("sender", "antigravity", "sender:turn:1")
+        self.launch("main", "sender", "start")
+        call = {"name": "mcp_t3-code_t3_thread_send", "args": {"threadId": "review"}}
+        self.antigravity_log("sender", [
+            request("Send the note"), response("", call),
+            {"type": "GENERIC", "source": "MODEL", "content": '{"_tag":"OrchestratorMcpFailure"}'}, response("Rejected"),
+        ])
+        self.trace()
+        tool, = [s for s in self.sink.spans() if s["name"] == call["name"]]
+        self.assertEqual(tool["status"]["code"], 2)
+        self.assertNotIn("judgment.link.target_span_id", attrs(tool))
 
     def test_codex_preserves_billed_attempt_without_a_reply_before_steering(self):
         log = [json.loads(row) for row in self.codex.read_text().splitlines()]

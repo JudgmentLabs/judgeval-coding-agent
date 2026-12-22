@@ -146,11 +146,13 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
     """, (thread,))
 
 
-def _run_stopped(db: sqlite3.Connection, link: Link) -> bool:
-    state = db.execute("""
-        SELECT status FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?
-    """, (link.child, link.child_run)).fetchone()
-    return bool(state and state[0] in STOPPED)
+def _stopped_before_start(db: sqlite3.Connection, link: Link, provider_runs: dict) -> bool:
+    # A canceled queue entry can lack a message item. Compact receipts also omit the run ID.
+    rows = db.execute("""
+        SELECT run_id, status FROM orchestration_v2_projection_runs
+        WHERE thread_id = ? AND (run_id = ? OR (? IS NULL AND json_extract(payload_json, '$.userMessageId') = ?))
+    """, (link.child, link.child_run, link.child_run, link.message)).fetchall()
+    return bool(rows) and all(status in STOPPED and (link.child, run) not in provider_runs for run, status in rows)
 
 
 def _delivery(db: sqlite3.Connection, sender: str, link: Link,
@@ -166,8 +168,7 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link,
           AND json_extract(i.payload_json, '$.messageId') = ?
           AND json_extract(i.payload_json, '$.senderThreadId') = ?
     """, (link.child, link.message, sender)).fetchall()
-    # A canceled queue entry can have no message item.
-    if not targets and (link.child, link.child_run) not in provider_runs and _run_stopped(db, link):
+    if not targets and _stopped_before_start(db, link, provider_runs):
         return None
     if len(targets) != 1:
         raise Unavailable("T3 could not confirm the message recipient.")
@@ -367,7 +368,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
     for link in links:
         if link.message or (link.child, link.child_run) in provider_runs:
             continue
-        if link.status not in STOPPED and not _run_stopped(db, link):
+        if link.status not in STOPPED and not _stopped_before_start(db, link, provider_runs):
             raise Unavailable("T3 could not verify the child launch run.")
     return links
 
