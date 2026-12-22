@@ -18,6 +18,10 @@ from t3 import export, store
 _LOCAL_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError)
 
 
+class _SpanTooLarge(store.Unavailable):
+    """The server rejected a batch that cannot be split further."""
+
+
 def _send(folder: Path, payload: dict, creds: dict) -> None:
     headers = {
         "Authorization": "Bearer " + creds["JUDGMENT_API_KEY"],
@@ -32,7 +36,9 @@ def _send(folder: Path, payload: dict, creds: dict) -> None:
     while batches:
         batch = batches.pop(0)
         status = flush._post_retrying(folder, url, flush._body(payload, batch), headers)
-        if status == 413 and len(batch) > 1:
+        if status == 413:
+            if len(batch) == 1:
+                raise _SpanTooLarge("Judgment rejected a single span (HTTP 413). Check the request size before you retry.")
             middle = len(batch) // 2
             batches[:0] = [batch[:middle], batch[middle:]]
             continue
@@ -70,9 +76,17 @@ def _check_sessions(cwd: Path, turns: list[store.Turn], options: dict, sessions:
     state = optin.state_dir()
     for path in (state / "inbox").glob("*.json"):
         try:
-            event = json.loads(path.read_text())
+            modified = path.stat().st_mtime
+            event = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(event, dict):
+                raise ValueError("Expected a native event object.")
         except FileNotFoundError:
             continue
+        except ValueError:
+            # The native flusher discards stale partial writes. A T3 preview must leave them alone.
+            if time.time() - modified > flush.PARTIAL_SECONDS:
+                continue
+            raise store.Pending("A native event is still incomplete.") from None
         if event.get("session_id") in sessions:
             raise store.Unavailable("A native plugin has pending events for a session in this tree.")
     index = state / "index.json"
@@ -165,16 +179,24 @@ def main() -> int:
             return 0
         print("Watching T3 Code. Press Ctrl+C to stop.", flush=True)
         warnings = {}
+        oversized = set()
         while True:
             if _settings(cwd, False) != settings:
                 raise store.Unavailable("The Judgment settings changed. Restart the T3 command.")
             threads = [args.thread] if args.thread else store.roots(db, project, since)
             for thread in threads:
+                if thread in oversized:
+                    continue
                 try:
                     collect(db, home, cwd, project, thread, False)
                     warnings.pop(thread, None)
                 except store.Pending:
                     continue
+                except _SpanTooLarge as error:
+                    if args.thread:
+                        raise
+                    oversized.add(thread)
+                    print(f"{error} The watcher skipped thread {thread!r}. Retry with --thread.", file=sys.stderr, flush=True)
                 except (store.Unavailable, *_LOCAL_ERRORS) as error:
                     reason = str(error) if isinstance(error, store.Unavailable) else type(error).__name__
                     if warnings.get(thread) != reason:

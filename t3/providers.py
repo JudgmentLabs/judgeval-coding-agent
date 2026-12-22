@@ -2,25 +2,47 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from judgment_core import claude_transcript as claude
 from judgment_core import codex_transcript as codex
-from judgment_core import optin
+from judgment_core import flush, optin
 from judgment_core.rows import records
 from t3 import antigravity
 from t3.store import STOPPED, Link, NativeAgent, Turn, Unavailable, milliseconds
 
 
 @dataclass
+class AgentHistory:
+    """Keep the latest complete turns for requests that need reconstructed input."""
+
+    turns: deque[tuple[int, list[dict]]] = field(default_factory=deque)
+    size: int = 0
+    omitted: int = 0
+
+    def append(self, messages: list[dict]) -> None:
+        size = len(json.dumps(messages, ensure_ascii=False).encode("utf-8"))
+        self.turns.append((size, messages))
+        self.size += size
+        while self.size > flush.HISTORY_BYTES:
+            length, _ = self.turns.popleft()
+            self.size -= length
+            self.omitted += 1
+
+    def messages(self) -> list[dict]:
+        return [message for _, turn in self.turns for message in turn]
+
+
+@dataclass
 class Session:
     """The native agents and earlier requests of one provider session in this export."""
 
-    messages: dict[str, list[dict]] = field(default_factory=dict)
+    history: dict[str, AgentHistory] = field(default_factory=dict)
     conversations: dict[str, str] = field(default_factory=dict)
     claude_stops: dict[str, int | None] = field(default_factory=dict)
     claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
@@ -63,6 +85,15 @@ def _codex_child(agent: NativeAgent, turn: Turn, cwd: Path) -> Path:
     return log
 
 
+def _codex_child_rows(log: Path) -> list[dict]:
+    # A fork can copy its parent's earlier turns before its own history starts.
+    rows = records(log)
+    first = codex.rollout_metadata(log).get("subagent_history_start_ordinal")
+    if type(first) is int and first > 0:
+        return [row for row in rows if type(row.get("ordinal")) is int and row["ordinal"] >= first]
+    return rows
+
+
 def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]]:
     # T3 moves a resumed child's task to the latest run. Codex keeps the root turn on each request.
     owners = {(t.thread, t.session, t.native_turn): t for t in turns if t.driver == "codex"}
@@ -70,11 +101,7 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
     for turn in owners.values():
         for agent in turn.agents:
             log = _codex_child(agent, turn, turn.worktree or cwd)
-            rows = records(log)
-            # A fork can copy its parent's earlier turns before its own history starts.
-            first = codex.rollout_metadata(log).get("subagent_history_start_ordinal")
-            if type(first) is int and first > 0:
-                rows = [row for row in rows if type(row.get("ordinal")) is int and row["ordinal"] >= first]
+            rows = _codex_child_rows(log)
             roots = set()
             for row in rows:
                 child_turn = codex._turn_marker(row)
@@ -96,20 +123,32 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
     return children
 
 
-def _codex_attempts(path: Path, seed: dict):
+def _codex_attempts(path: Path, seed: dict, status: str):
     # A steer can interrupt a request before any assistant text reaches the rollout.
     # The native reader reconciles these attempts with rendered responses by response ID.
     seen = set()
     start = seed["ts"]
-    rows = records(path, since_ms=start)
-    for row in codex._turn_rows(rows, seed["turn_id"], ""):
+    child = seed.get("agent_id")
+    if child:
+        rows = codex._turn_rows(_codex_child_rows(path), "", "", seed["turn_id"])
+    else:
+        rows = codex._turn_rows(records(path, since_ms=start), seed["turn_id"], "")
+    turn_id = seed["turn_id"]
+    unfinished = set()
+    for row in rows:
+        marker = codex._turn_marker(row)
+        if marker:
+            turn_id = marker
+            unfinished.add(turn_id)
+        if row.get("type") == "event_msg" and row["payload"].get("type") in ("task_complete", "turn_aborted"):
+            unfinished.discard(row["payload"].get("turn_id") or turn_id)
         if row.get("type") != "token_usage_record":
             continue
         payload = row["payload"]
         response = payload.get("response_id")
-        if (not response or response in seen or payload.get("thread_id") != seed["session_id"]
+        if (not response or response in seen or payload.get("thread_id") != (child or seed["session_id"])
                 or payload.get("session_id", seed["session_id"]) != seed["session_id"]
-                or payload.get("turn_id") != seed["turn_id"]):
+                or payload.get("turn_id") != turn_id):
             continue
         seen.add(response)
         end = codex._stamp(row)
@@ -118,22 +157,25 @@ def _codex_attempts(path: Path, seed: dict):
         yield dict(seed, event="model", response_id=response, ts=end, start_ts=start, end_ts=end,
                    model=payload["model"], provider="openai", usage=dict(payload["usage"], input_includes_cache=True))
         start = end
+    if unfinished and status not in STOPPED:
+        raise Unavailable("The Codex rollout has no completion record yet.")
 
 
 def _codex_events(seed: dict, path: Path, turn: Turn, cwd: Path) -> list[dict]:
-    source = [dict(seed, event="turn_start"), *_codex_attempts(path, seed), *_native_events(turn, seed, path, cwd)]
+    source = [dict(seed, event="turn_start"), *_codex_attempts(path, seed, turn.status), *_native_events(turn, seed, path, cwd)]
     prepared = codex.enrich_codex_events(source, attempts=1)
-    interrupted = None
+    interrupted = {}
     for event in prepared:
-        if event["event"] != "model" or event.get("agent_id"):
+        if event["event"] != "model":
             continue
-        if interrupted is not None:
+        agent = event.get("agent_id")
+        previous = interrupted.pop(agent, None)
+        if previous is not None:
             # The next response can inherit the interrupted request's start in the rollout.
-            event["start_ts"] = max(interrupted, event.get("start_ts", interrupted))
-            interrupted = None
+            event["start_ts"] = max(previous, event.get("start_ts", previous))
         if "output" not in event:
             event["is_error"] = True
-            interrupted = event["end_ts"]
+            interrupted[agent] = event["end_ts"]
     return prepared
 
 
@@ -154,7 +196,7 @@ def _usage_matches(turn: Turn, models: list[dict], path: Path) -> bool:
     if not thread["compactions"]:
         return False
     seed = dict(session_id=turn.session, turn_id=turn.native_turn, ts=start)
-    for event in _codex_attempts(path, seed):
+    for event in _codex_attempts(path, seed, turn.status):
         if event["response_id"] in thread["compactions"]:
             inputs += event["usage"].get("input_tokens", 0)
             outputs += event["usage"].get("output_tokens", 0)
@@ -224,7 +266,10 @@ def _native_events(turn: Turn, seed: dict, path: Path, cwd: Path) -> list[dict]:
             for folder in {row["cwd"] for row in prompts if row.get("cwd")}:
                 _check_claude_workspace(Path(folder), cwd)
         event = dict(seed, agent_id=child, parent_agent_id=parent, agent_transcript_path=str(log))
-        events.append(dict(event, event="subagent_start", ts=milliseconds(agent.start)))
+        start = dict(event, event="subagent_start", ts=milliseconds(agent.start))
+        events.append(start)
+        if turn.driver == "codex":
+            events.extend(_codex_attempts(log, start, agent.status))
         events.append(dict(event, event="subagent_end", ts=milliseconds(agent.end), is_error=agent.status not in ("completed", "idle")))
     return events
 
@@ -264,6 +309,28 @@ def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Sessi
     return prepared or [dict(seed, event="turn_start")]
 
 
+def _check_responses(turn: Turn, events: list[dict]) -> None:
+    # A task can close in T3 before the provider writes the final response.
+    last = {e.get("agent_id", ""): e for e in events if e["event"] == "model"}
+    children = {e["agent_id"] for e in events if e["event"] == "subagent_start"}
+    stopped = {a.session or a.ref.rsplit(":", 1)[-1] for a in turn.agents if a.status in STOPPED}
+    if turn.status in STOPPED:
+        stopped.add("")
+        if turn.driver == "antigravity" and not turn.agents:
+            # ACP can record a launch before T3 creates a task for it.
+            stopped.update(children)
+    if turn.driver == "claudeAgent" and any(a.ref not in children and a.status not in STOPPED for a in turn.agents):
+        raise Unavailable("Claude could not verify a native task.")
+    if children - last.keys() - stopped:
+        raise Unavailable("A native child has no complete model records.")
+    if "" not in last and "" not in stopped:
+        raise Unavailable("The native turn has no complete model records.")
+    if turn.driver != "codex":
+        for agent, response in last.items():
+            if agent not in stopped and response.get("tool_calls") and not response.get("is_error"):
+                raise Unavailable("The native log has no final response after a tool request yet.")
+
+
 def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session: Session) -> list[dict]:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn.session):
         raise Unavailable("Invalid native session ID.")
@@ -294,15 +361,8 @@ def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session:
             event.update(start_ts=milliseconds(tool.start), end_ts=milliseconds(tool.end))
         if tool.status == "failed":
             event["is_error"] = True
+    _check_responses(turn, prepared)
     models = [event for event in prepared if event["event"] == "model" and not event.get("agent_id")]
-    children = {e["agent_id"] for e in prepared if e["event"] == "subagent_start"}
-    if turn.driver == "claudeAgent" and any(agent.ref not in children for agent in turn.agents):
-        raise Unavailable("Claude could not verify a native task.")
-    child_calls = {e.get("agent_id") for e in prepared if e["event"] == "model"}
-    if children - child_calls:
-        raise Unavailable("A native child has no complete model records.")
-    if not models and turn.status not in STOPPED:
-        raise Unavailable("The native turn has no complete model records.")
     if turn.tokens and not _usage_matches(turn, models, path):
         raise Unavailable(f"The {turn.driver} transcript does not match the T3 token totals.")
     prepared.append(dict(seed, event="turn_end", ts=milliseconds(turn.end), is_error=turn.status != "completed",

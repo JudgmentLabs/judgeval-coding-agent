@@ -44,6 +44,8 @@ Suppose Codex delegates to Claude and Antigravity. Claude then sends Antigravity
 
 The adapter checks the sender, message, recipient, and run before it links a delivery. It uses a separate T3 span when it cannot match a native tool ID.
 
+If T3 records only the incoming message, the adapter keeps the sender when the source thread has one verified session. It adds no tool link.
+
 The conversation selector shows histories from the selected trace. A tree link selects a span. Use the selector again to change the visible conversation. In **Conversation attributes**, `agent.t3.parent_conversation_id` identifies the parent history when the adapter can verify it.
 
 ## Check Trajectory Store
@@ -65,7 +67,9 @@ GROUP BY conversation_id, harness, agent, parent, parent_history, sender
 ORDER BY conversation_id, sender
 ```
 
-Count distinct conversation IDs. The same conversation can have rows with different senders. The sender identifies the agent whose message started a turn. A message that arrives during a turn has a separate delivery span. Check the recipient's later model input for the message or the result of a thread read.
+Count distinct conversation IDs. The same conversation can have rows with different senders. The sender identifies the agent whose message started a run. All attempts in the run keep the sender. Only the turn that received the message has a delivery link.
+
+A message that arrives during a turn has a separate delivery span. Check the recipient's later model input for the message or the result of a thread read. The original parent can be idle when a native child resumes. The child keeps its parent conversation ID.
 
 Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` for each conversation ID. Compare the agents and the call counts with the T3 task tree and native logs. A healthy history alone cannot identify a missing agent or a missing first call. For a single call, check its input and output directly. Use `list_conversation_health_findings` to identify other affected conversations in the project.
 
@@ -77,7 +81,10 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - The adapter uses the existing capture modes. Sanitized capture can include prompts, instructions, definitions, and tool results. Environment rules can only see variables available to the exporter. Use metadata mode to omit text.
 - Every provider session must permit capture. Each separate worktree needs its own matching `.judgment/tracing.json`. A missing transcript, uncertain link, or conflicting token total blocks the tree.
 - The adapter checks token totals when T3 reports complete usage for the main agent. Codex can include compaction in its totals. A compaction does not add a conversation message.
+- A stopped child without model calls adds no conversation. The watcher checks for a completion record in each completed Codex turn. After a tool request, a completed Claude or Antigravity turn needs a final response.
+- For reconstructed input, the adapter keeps up to 1 MiB of earlier whole turns per agent. The `agent.t3.earlier_turns_omitted` attribute gives the count of older turns outside that window. The original calls stay in the trace. The adapter adds no system instruction.
 - A billed Codex attempt without a reply keeps its usage and has error status with `error.type=IncompleteResponse`. The adapter adds no assistant message. Encrypted task text appears as `[encrypted]`.
 - The watcher retries deferred exports. After a restart, select an older thread explicitly to resume it. The default receipt directory is `~/.local/state/judgment/t3/`.
+- The exporter splits a batch if Judgment returns HTTP 413. If one span still exceeds the limit, the watcher stops exports for that thread. Other threads continue. Check the request size before you retry with `--thread`.
 - A receipt prevents a second upload of the same turn. A follow-up updates the T3 root and adds only new turns. The first sanitized user label stays with the session.
 - A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.

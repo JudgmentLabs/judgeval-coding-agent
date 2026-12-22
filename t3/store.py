@@ -7,6 +7,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import unquote
 
 
 class Unavailable(Exception):
@@ -51,6 +52,9 @@ class Turn:
     start: str
     end: str
     status: str
+    opening_message: str | None
+    delegated_task: str | None
+    sender_thread: str | None
     agents: tuple[NativeAgent, ...] = ()
     worktree: Path | None = None
     tools: tuple[Tool, ...] = ()
@@ -168,7 +172,7 @@ def _delivery(db: sqlite3.Connection, sender: str, link: Link) -> Link | None:
     return replace(link, child_run=run, transport=delivery, target_turn=turn, received_at=received)
 
 
-def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link]) -> list[Link]:
+def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link], turns: list[Turn]) -> list[Link]:
     # A peer can start a new task under the original parent. Only the actual send owns this link.
     links = []
     seen = set()
@@ -220,30 +224,35 @@ def _links(db: sqlite3.Connection, threads: set[str], tasks: dict[str, Link]) ->
             confirmed = _delivery(db, thread, sent)
             if confirmed:
                 links.append(confirmed)
-    # A provider can omit the launch tool ID. An outside follow-up cannot claim a second launch.
+    # T3 can record a follow-up task under the original parent without a matching tool.
     launched = {link.child for link in links if not link.message}
-    return links + [task for task in tasks.values() if task.child not in launched]
+    resumed = {(turn.thread, turn.delegated_task) for turn in turns if turn.delegated_task}
+    return links + [link for link in tasks.values() if link.child not in launched and (link.child, link.task) not in resumed]
 
 
 def _antigravity_inputs(db: sqlite3.Connection, turn: Turn) -> tuple[str | None, tuple[str, ...]]:
     # ACP records these deliveries as USER_INPUT. T3 increments the ordinal only for new turns.
     rows = db.execute("""
-        SELECT json_extract(payload_json, '$.inputIntent'), CASE type
+        SELECT type, json_extract(payload_json, '$.inputIntent'), json_extract(payload_json, '$.messageId'),
+               json_extract(payload_json, '$.id'), CASE type
             WHEN 'notification' THEN coalesce(json_extract(payload_json, '$.source.taskIds[0]'),
                                                json_extract(payload_json, '$.summary'))
             WHEN 'user_message' THEN json_extract(payload_json, '$.text') END
         FROM orchestration_v2_projection_turn_items
-        WHERE thread_id = ? AND run_id = ? AND status = 'completed' AND (
-            (type = 'user_message' AND json_extract(payload_json, '$.inputIntent') IN ('turn_start', 'queued_turn'))
-            OR (provider_turn_id = ? AND type IN ('user_message', 'notification')))
+        WHERE thread_id = ? AND run_id = ? AND status = 'completed' AND type IN ('user_message', 'notification')
+          AND (provider_turn_id IS NULL OR provider_turn_id = ?
+               OR json_extract(payload_json, '$.inputIntent') IN ('turn_start', 'queued_turn'))
         ORDER BY json_extract(payload_json, '$.ordinal')
     """, (turn.thread, turn.run, turn.provider_turn))
     prompt = None
     inline = []
-    for intent, text in rows:
-        if intent in ("turn_start", "queued_turn"):
+    for kind, intent, message, item, text in rows:
+        # A task notification can open a run. Its turn item encodes the message ID.
+        if kind == "notification" and item and item.startswith("turn-item:message:"):
+            message = unquote(item.removeprefix("turn-item:message:"))
+        if intent in ("turn_start", "queued_turn") or (message and message == turn.opening_message):
             prompt = text
-        else:
+        elif kind == "notification" or intent in ("steer", "promoted_queued_to_steer"):
             inline.append(text)
     return prompt, tuple(inline)
 
@@ -254,8 +263,15 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
         SELECT r.thread_id, r.run_id, a.attempt_ordinal, v.provider_turn_id, p.driver,
                json_extract(p.payload_json, '$.nativeThreadRef.nativeId'),
                json_extract(v.payload_json, '$.nativeTurnRef.nativeId'),
-               v.started_at, v.completed_at, v.status, r.completed_at, r.status, a.status, json_extract(v.payload_json, '$.turnTokenUsage')
+               v.started_at, v.completed_at, v.status, json_extract(r.payload_json, '$.userMessageId'),
+               json_extract(r.payload_json, '$.delegatedTaskId'), json_extract(opening.payload_json, '$.senderThreadId'),
+               r.completed_at, r.status, a.status, json_extract(v.payload_json, '$.turnTokenUsage')
         FROM orchestration_v2_projection_runs r
+        LEFT JOIN orchestration_v2_projection_turn_items opening
+          ON opening.thread_id = r.thread_id AND opening.run_id = r.run_id
+          AND opening.type = 'user_message' AND opening.status = 'completed'
+          AND json_extract(r.payload_json, '$.delegatedTaskId') IS NOT NULL
+          AND json_extract(opening.payload_json, '$.messageId') = json_extract(r.payload_json, '$.userMessageId')
         LEFT JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id AND a.thread_id = r.thread_id
         LEFT JOIN orchestration_v2_projection_provider_turns v
           ON v.run_attempt_id = a.attempt_id AND v.thread_id = a.thread_id
@@ -379,4 +395,4 @@ def tree(db: sqlite3.Connection, project: str, root: str) -> tuple[list[Turn], l
         if worktree:
             current = [replace(t, worktree=worktree) for t in current]
         turns.extend(current)
-    return turns, _links(db, seen, tasks)
+    return turns, _links(db, seen, tasks, turns)
