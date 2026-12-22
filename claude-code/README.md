@@ -59,7 +59,7 @@ The sender reads the child transcript from `agent_transcript_path` or the sessio
 
 An asynchronous launch keeps the child open until `SubagentStop`. A late result updates the same trace. When Claude Code starts a new turn for a task notification, its root has `agent.turn_origin=task_notification`. The notification stays in the receiving model's input. The sender ignores internal stops with no agent type, start, or associated launch.
 
-A `SendMessage` call stays with its sender. If Claude Code resumes a child, the next request uses that child's conversation ID. A child prompt cannot change the session's tracing setting.
+A `SendMessage` call stays with its sender. A result with `success: false` marks that attempt as an error. A successful retry has its own tool span. If Claude Code resumes a child, the next request uses that child's conversation ID. A child prompt cannot change the session's tracing setting.
 
 Hook reference: [Claude Code hooks](https://code.claude.com/docs/en/hooks).
 
