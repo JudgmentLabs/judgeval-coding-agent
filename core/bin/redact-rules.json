@@ -284,7 +284,7 @@
       "or runs a command redactCommands matches, is blanked. Its arguments and its result become [REDACTED:custom_path] or",
       "[REDACTED:custom_command] (commands are checked first). The rest of its turn is redacted as any other text.",
       "keys: the tool input members (at any depth) whose strings are read: paths, commands, and patches (Codex's apply_patch",
-      "arrives as {\"input\": patch}). A string tool input is a command. tools: more path keys, by tool name.",
+      "arrives as {\"input\": patch}). A string tool input is a command. Tool names can override the key type.",
       "Paths: every string under a path or command key is split into tokens at the split characters. Of a patch, only the",
       "lines that name a file are read (patch: the prefixes such a line starts with), so a patch whose body mentions a file is kept.",
       "A token matches a glob from the start of the token or after a / or : in it, to its end. In a command a token is a mention:",
@@ -325,6 +325,7 @@
       "diff": "patch"
     },
     "tools": {
+      "exec": {"input": "command"},
       "grep": {"glob": "path"},
       "glob": {"pattern": "path"},
       "find": {"pattern": "path"}
@@ -442,6 +443,8 @@
       "tool_name": "label",
       "tool_call_id": "keep",
       "parent_call_id": "keep",
+      "exec_call_id": "keep",
+      "possible_exec_ids": "keep",
       "is_error": "keep",
       "export_fp": "keep",
       "export_project": "keep",

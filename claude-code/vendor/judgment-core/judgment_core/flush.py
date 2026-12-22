@@ -450,7 +450,7 @@ def _sanitize(state: Path, key: str, events: list[dict], prepared: list[dict], r
     the redacted version is all that stays on disk.
     """
     rs = redactor.rules(events)
-    prepared = redact.redact_events(carry_records(events, prepared, redactor.names), rs, redactor.secrets)
+    prepared = redact.redact_events(prepared, rs, redactor.secrets)
     if not checked:
         # Last, so carry_records cannot put the hook's text back.
         prepared = [redact._unredactable(event) for event in prepared]
@@ -627,13 +627,21 @@ def _replayable(index: dict, key: str, dest: str, prepared: list[dict]) -> list[
 
     A subagent's requests are checked on their own: its transcript holds only the turns that gave it a task.
     """
+    prefix = key.rsplit("\t", 1)[0]
+    allowed = set()
     out = []
     for event in prepared:
         turns = event.get("replay_turns")
         if "input_messages" in event and (not isinstance(turns, list) or _untraced(index, key, dest, turns)):
             event = {name: value for name, value in event.items() if name != "input_messages"}
+        elif "input_messages" in event and key.startswith("codex\t"):
+            allowed.update(turns)
         out.append({name: value for name, value in event.items() if name != "replay_turns"})
-    return out
+    prior = {}
+    for turn in allowed:
+        for agent, hidden in index[f"{prefix}\t{turn}"].get("hidden_calls", {}).items():
+            prior.update({(agent, call): rule for call, rule in hidden.items() if rule in redact.CALL_RULES})
+    return redact.blank_calls(out, redact.Ruleset(()), prior=prior) if prior else out
 
 
 def _history(state: Path, index: dict, key: str, dest: str) -> list[list[dict]]:
@@ -752,11 +760,13 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
             rs = redactor.rules(events)
             assert creds is not None
             dest = f"{creds['JUDGMENT_API_URL']} {creds['JUDGMENT_ORG_ID']} {creds['JUDGMENT_PROJECT_ID']}"
+            if capture != "full":
+                prepared = carry_records(events, prepared, redactor.names)
             # A request keeps its transcript input only when every earlier turn it replays may be replayed here.
             prepared = _replayable(index, key, dest, prepared)
             if capture == "metadata":
                 # Transcript enrichment has already run, so this is what gets sent and kept.
-                prepared = [redact.metadata_event(event, rs, redactor.secrets) for event in carry_records(events, prepared, redactor.names)]
+                prepared = [redact.metadata_event(event, rs, redactor.secrets) for event in prepared]
                 if not checked:
                     prepared = [redact._unredactable(event) for event in prepared]
             elif capture == "sanitized":
@@ -809,6 +819,10 @@ def export_once(state: Path | None = None, env: dict | None = None) -> int:
         item["update_id"] = 0 if update_id is None else update_id
         item["ready"] = False
         _set_replay(state, key, item, not quiet, turn.messages)
+        if key.startswith("codex\t") and not quiet:
+            hidden = redact.hidden_calls(prepared)
+            if hidden:
+                item["hidden_calls"] = hidden
         item["dest"] = dest
         _private_write(state / "index.json", json.dumps(index))
         if not taken:
