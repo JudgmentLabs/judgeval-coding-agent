@@ -40,6 +40,20 @@ def _payload(row: dict) -> dict:
     return row["payload"] if isinstance(row.get("payload"), dict) else {}
 
 
+def rollout_metadata(path: Path) -> dict:
+    """Read only the header. Later tool results can contain the same keys."""
+    try:
+        if not path.is_file():
+            return {}
+        with path.open("rb") as handle:
+            row = parse_line(handle.readline(1024 * 1024)) or {}
+    except (OSError, ValueError):
+        return {}
+    if row.get("type") == "session_meta":
+        return _payload(row)
+    return row if "type" not in row and "agent_path" in row else {}
+
+
 def _stamp(row: dict) -> int | None:
     value = row.get("timestamp")
     if not isinstance(value, str) or not value:

@@ -166,6 +166,24 @@ class ChildRoutingTests(unittest.TestCase):
                 })
                 self.assertEqual(routed_bad["turn_id"], "t2")
 
+    def test_only_child_metadata_can_supply_a_task_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "child.jsonl"
+            for head in (
+                {"type": "session_meta", "payload": {"id": "another", "agent_path": "target"}},
+                {"type": "session_meta", "payload": {"id": "child", "other": {"agent_path": "target"}}},
+                {"type": "response_item", "payload": {"agent_path": "target"}},
+            ):
+                with self.subTest(head=head):
+                    source.write_text(json.dumps(head) + "\n")
+                    fold = Fold()
+                    base = {"harness": "codex", "session_id": "s"}
+                    fold.step({**base, "event": "tool", "turn_id": "old", "bind_task": "target"})
+                    fold.step({**base, "event": "turn_start", "turn_id": "new"})
+                    child, _, _ = fold.step({**base, "event": "subagent_start", "turn_id": "local",
+                                             "agent_id": "child", "agent_transcript_path": str(source)})
+                    self.assertEqual(child["turn_id"], "new")
+
     def test_claude_async_launch_holds_turn_before_start_and_ignores_missing_id_or_duplicate_late_events(self):
         fold = Fold()
         fold.step({"harness": "claude-code", "event": "turn_start", "session_id": "s", "turn_id": "p1", "prompt": "go"})
