@@ -63,6 +63,7 @@ class Session:
     claude_stops: dict[str, int | None] = field(default_factory=dict)
     claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
     children: dict[str, antigravity.Child] = field(default_factory=dict)
+    parent_delivery_ms: dict[int, int] = field(default_factory=dict)
     task_tools: dict = field(default_factory=dict)
     pending_tools: set[str] = field(default_factory=set)
 
@@ -468,7 +469,7 @@ def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session:
         base = home / "userdata/providers/antigravity"
         path = _one_path(base, f"*/antigravity-acp/brain/{turn.session}/.system_generated/logs/transcript_full.jsonl")
         own = [link for link in links if link.provider_turn == turn.provider_turn]
-        prepared = antigravity.events(path, turn, seed, rules, own, session.children, session.task_tools)
+        prepared = antigravity.events(path, turn, seed, rules, own, session)
     else:
         raise Unavailable("No native reader for this T3 provider.")
     # A failed send still has a native tool result. Only successful sends can have a delivery link.

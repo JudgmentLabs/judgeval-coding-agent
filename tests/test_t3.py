@@ -1272,6 +1272,41 @@ class T3Test(unittest.TestCase):
         self.assertLessEqual(int(sender["startTimeUnixNano"]), int(answer["startTimeUnixNano"]))
         self.assertLess(int(answer["startTimeUnixNano"]), (START + 2000) * 1_000_000)
 
+    def background_report(self):
+        child, parent = self.unbound_antigravity_child()
+        self.bind_antigravity_child(child, "boss1", "idle", START + 1410, START + 9800)
+        send = {"name": "send_message", "args": {"Recipient": "boss", "Message": "Counted 17"}}
+        log = self.antigravity_log(child, [notice("boss", "Count")])
+        append_steps(log, iso(START + 7200), response("", send))
+        append_steps(log, iso(START + 8100), {"type": "GENERIC", "source": "MODEL", "content": "Sent"}, response("Done"))
+        return parent, notice(child, "Counted 17")
+
+    def test_antigravity_parent_receives_a_report_in_its_next_turn(self):
+        parent, report = self.background_report()
+        self.turn("boss", "antigravity", "boss:turn:2", ordinal=2)
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET started_at=?, completed_at=? WHERE provider_turn_id='boss2'",
+                        (iso(START + 6800), iso(START + 10000)))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=? WHERE run_id='boss2'", (iso(START + 10000),))
+        append_steps(parent, "2026-01-01T00:00:07Z", request("Check the count"), report, response("Confirmed"))
+        self.trace(thread="boss")
+        send, = [s for s in self.sink.spans() if s["name"] == "send_message"]
+        reply, = [s for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"
+                  and "Confirmed" in attrs(s)["judgment.output"]]
+        self.assertIn("Counted 17", attrs(reply)["judgment.input"])
+        self.assertEqual(int(send["startTimeUnixNano"]), (START + 7200) * 1_000_000)
+        self.assertLessEqual(int(send["startTimeUnixNano"]), int(reply["startTimeUnixNano"]))
+
+    def test_antigravity_report_time_survives_an_export_before_the_reply(self):
+        parent, report = self.background_report()
+        append_steps(parent, iso(START + 7300), report)
+        self.trace(thread="boss")
+        send, = [s for s in self.sink.spans() if s["name"] == "send_message"]
+        self.assertEqual(int(send["startTimeUnixNano"]), (START + 7300) * 1_000_000)
+        self.assertEqual(int(send["endTimeUnixNano"]), (START + 8100) * 1_000_000)
+        append_steps(parent, iso(START + 7600), response("Confirmed"))
+        self.assertIn("model calls 1", self.trace(thread="boss"))
+        self.assertEqual([s for s in self.sink.spans() if s["name"] == "send_message"], [send])
+
     def test_antigravity_child_wake_respects_the_first_export_after_metadata(self):
         child, _ = self.unbound_antigravity_child()
         self.bind_antigravity_child(child, "boss1", "idle", end_ms=START + 6400)
