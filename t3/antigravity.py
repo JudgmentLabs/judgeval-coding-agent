@@ -10,7 +10,7 @@ from pathlib import Path
 
 from judgment_core import antigravity_transcript as ag
 from judgment_core.rows import records
-from t3.store import SEND_TOOLS, STOPPED, Link, NativeAgent, Turn, Unavailable, milliseconds
+from t3.store import SEND_TOOLS, Link, NativeAgent, Turn, Unavailable, milliseconds
 
 
 def _children(output: str, cwd: Path) -> list[str]:
@@ -80,10 +80,10 @@ def _calls(seed: dict, steps: dict, first_step: int, links: list[Link], turn: Tu
         yield dict(seed, event="model_start", ts=when, message_id=str(first))
         for number, call in enumerate(row.get("tool_calls") or [], i + 1):
             result = steps.get(number, {})
-            if not result and turn and turn.status in STOPPED and number > max(steps):
-                # The model requested the tool before the stop. There is no result to add to the history.
+            if not result and number > max(steps):
+                # A stop or a later message can interrupt this request. Never invent a result.
                 yield dict(seed, event="tool_start", message_id=str(number), tool_call_id=f"step-{number}",
-                           tool_name=call["name"], tool_input=call.get("args", {}), ts=milliseconds(turn.end))
+                           tool_name=call["name"], tool_input=call.get("args", {}), ts=end)
                 continue
             if result.get("type") != "GENERIC" or result.get("source") != "MODEL":
                 raise Unavailable("Antigravity has no matching result at the tool step.")

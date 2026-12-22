@@ -310,6 +310,15 @@ class T3Test(unittest.TestCase):
         self.assertEqual(resumed["judgment.parent_agent_id"], "main")
         self.assertEqual(resumed["agent.t3.sender_agent_id"], "review")
 
+    def test_incoming_message_without_a_new_task_identifies_the_sender(self):
+        self.peer()
+        self.db.execute(f"DELETE FROM {PREFIX}subagents WHERE subagent_id='resume'")
+        self.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE type='dynamic_tool' AND thread_id='review'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','note') WHERE run_id='counter2'")
+        self.trace()
+        _, resumed = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(resumed["agent.t3.sender_agent_id"], "review")
+
     def test_retry_in_the_same_run_keeps_the_peer_sender_and_one_delivery(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}turn_items SET provider_turn_id='counter2', "
@@ -700,6 +709,30 @@ class T3Test(unittest.TestCase):
                          ["Remember 17", "17", "Add 4"])
         self.assertIn("21", second["judgment.output"])
 
+    def test_claude_child_can_resume_after_a_receipt_for_an_interrupted_tool(self):
+        child = self.claude_resume()
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        resumed = [json.loads(line) for line in child.read_text().splitlines()][2:]
+        original = [dict(row, agentId="helper", isSidechain=True) for row in rows[:3]]
+        write_log(child, original)
+        self.db.execute(f"DELETE FROM {PREFIX}runs WHERE run_id='review2'")
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='review1'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='review1', status='interrupted' WHERE subagent_id='task'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='review1', provider_turn_id='review1' WHERE node_id='task'")
+        self.trace()
+        before = len(self.sink.spans())
+
+        write_log(child, original + resumed)
+        self.add("runs", "review", "review2", 2, END, "completed", "{}")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='review2', status='completed' WHERE subagent_id='task'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='review2', provider_turn_id='review2' WHERE node_id='task'")
+        self.assertIn("model calls 3", self.trace())
+        calls = [attrs(s) for s in self.sink.spans()[before:] if attrs(s)["judgment.span_kind"] == "llm"]
+        answer, = [c for c in calls if c["judgment.agent_id"] == "helper"]
+        self.assertIn("Add 4", answer["judgment.input"])
+        self.assertIn("21", answer["judgment.output"])
+        self.assertIn("No new turns", self.trace())
+
     def antigravity_follow_up(self, *, incremental):
         self.thread("boss", "antigravity")
         self.turn("boss", "antigravity", "boss:turn:1")
@@ -746,6 +779,28 @@ class T3Test(unittest.TestCase):
 
     def test_antigravity_child_resumes_after_a_receipt(self):
         self.antigravity_follow_up(incremental=True)
+
+    def test_antigravity_child_can_resume_after_a_tool_request_without_a_result(self):
+        self.thread("boss", "antigravity")
+        self.turn("boss", "antigravity", "boss:turn:1")
+        self.turn("boss", "antigravity", "boss:turn:2", ordinal=2)
+        child = "11111111-1111-1111-1111-111111111111"
+        launch = {"conversationId": child, "workspaceUris": [self.box.project.as_uri()]}
+        self.antigravity_log("boss", [
+            request("Start"), response("", {"name": "invoke_subagent", "args": {"Prompt": "Count"}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(launch)}, response("Ready"),
+            request("Continue"), response("", {"name": "send_message", "args": {"Recipient": child, "Message": "Resume"}}),
+            {"type": "GENERIC", "source": "MODEL", "content": "Sent"}, response("Done"),
+        ])
+        self.antigravity_log(child, [notice("boss", "Count"), response("", {"name": "run_command", "args": {}}),
+                                     notice("boss", "Resume"), response("17")])
+        self.trace(thread="boss")
+        first, last = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                       and attrs(s)["judgment.agent_id"] == child]
+        self.assertIn("run_command", first["judgment.output"])
+        self.assertIn("Resume", last["judgment.input"])
+        self.assertNotIn("tool_call_response", last["judgment.input"])
+        self.assertIn("17", last["judgment.output"])
 
     def test_antigravity_launch_without_a_t3_session_binding_respects_child_settings(self):
         self.thread("boss", "antigravity")

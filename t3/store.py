@@ -270,7 +270,6 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict) -> list[Turn]:
         LEFT JOIN orchestration_v2_projection_turn_items opening
           ON opening.thread_id = r.thread_id AND opening.run_id = r.run_id
           AND opening.type = 'user_message' AND opening.status = 'completed'
-          AND json_extract(r.payload_json, '$.delegatedTaskId') IS NOT NULL
           AND json_extract(opening.payload_json, '$.messageId') = json_extract(r.payload_json, '$.userMessageId')
         LEFT JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id AND a.thread_id = r.thread_id
         LEFT JOIN orchestration_v2_projection_provider_turns v

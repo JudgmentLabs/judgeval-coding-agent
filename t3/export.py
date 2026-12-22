@@ -110,9 +110,11 @@ def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
             raise Unavailable("T3 could not verify the child run.")
         _link(link, parent, [by_turn[t.provider_turn] for t in children], by_turn[arrival.provider_turn] if arrival else None)
     # A terminal send can leave only the recipient's opening message. Never invent a source tool.
+    launched_runs = {link.child_run for link in links if not link.message}
     for turn in turns:
         root = by_turn[turn.provider_turn][-1]
-        if not turn.sender_thread or field(root, "agent.t3.message_id"):
+        if (not turn.sender_thread or turn.run in launched_runs or field(root, "judgment.link.source_span_id")
+                or field(root, "agent.t3.message_id")):
             continue
         senders = {t.session for t in turns if t.thread == turn.sender_thread}
         if len(senders) == 1:
@@ -285,6 +287,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             ("agent.t3.attempt", turn.attempt),
         ]))
         result[turn] = built.payload
+    if any(state.pending_tools for state in sessions.values()):
+        raise Unavailable("The native log has no final response after a tool request yet.")
     if any(child.requests for state in sessions.values() for child in state.children.values()):
         raise Unavailable("Antigravity has an unmatched child request.")
     _connect(result, links)

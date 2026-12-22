@@ -48,6 +48,7 @@ class Session:
     claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
     children: dict[str, antigravity.Child] = field(default_factory=dict)
     task_tools: dict = field(default_factory=dict)
+    pending_tools: set[str] = field(default_factory=set)
 
 
 def _one_path(base: Path, *patterns: str) -> Path:
@@ -309,7 +310,7 @@ def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Sessi
     return prepared or [dict(seed, event="turn_start")]
 
 
-def _check_responses(turn: Turn, events: list[dict]) -> None:
+def _check_responses(turn: Turn, events: list[dict], session: Session) -> None:
     # A task can close in T3 before the provider writes the final response.
     last = {e.get("agent_id", ""): e for e in events if e["event"] == "model"}
     children = {e["agent_id"] for e in events if e["event"] == "subagent_start"}
@@ -326,9 +327,11 @@ def _check_responses(turn: Turn, events: list[dict]) -> None:
     if "" not in last and "" not in stopped:
         raise Unavailable("The native turn has no complete model records.")
     if turn.driver != "codex":
-        for agent, response in last.items():
-            if agent not in stopped and response.get("tool_calls") and not response.get("is_error"):
-                raise Unavailable("The native log has no final response after a tool request yet.")
+        # A later turn can resume a child after a tool request. Check its last request across the tree.
+        session.pending_tools.difference_update(last)
+        session.pending_tools.difference_update(stopped)
+        session.pending_tools.update(agent for agent, response in last.items()
+                                     if agent not in stopped and response.get("tool_calls") and not response.get("is_error"))
 
 
 def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session: Session) -> list[dict]:
@@ -361,7 +364,7 @@ def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session:
             event.update(start_ts=milliseconds(tool.start), end_ts=milliseconds(tool.end))
         if tool.status == "failed":
             event["is_error"] = True
-    _check_responses(turn, prepared)
+    _check_responses(turn, prepared, session)
     models = [event for event in prepared if event["event"] == "model" and not event.get("agent_id")]
     if turn.tokens and not _usage_matches(turn, models, path):
         raise Unavailable(f"The {turn.driver} transcript does not match the T3 token totals.")
