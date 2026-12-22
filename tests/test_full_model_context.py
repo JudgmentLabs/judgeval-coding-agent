@@ -7,6 +7,7 @@ import json
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -885,14 +886,19 @@ class ReplayTest(HookCase):
 
     def test_late_child_cannot_make_the_next_turn_lose_its_history(self) -> None:
         path = self.claude(reads_env=False)
-        self.turn("claude-code", path, "p1", "turn one plan", "done first", T0 + 1_000)
-        self.turn("claude-code", path, "p2", "turn two ask", "done second", T0 + 5_000)
+        start = int(time.time() * 1000) - 10_000
+        base = {"v": 1, "harness": "claude-code", "session_id": "s1", "turn_id": "p1",
+                "cwd": str(self.project), "transcript_path": str(path)}
+        child = {**base, "agent_id": "worker", "agent_type": "review"}
+        self.hook({**base, "event": "turn_start", "prompt": "turn one plan", "ts": start})
+        self.hook({**child, "event": "subagent_start", "ts": start + 1_000})
+        self.hook({**base, "event": "turn_end", "output": "done first", "ts": start + 3_000})
+        self.turn("claude-code", path, "p2", "turn two ask", "done second", start + 4_000)
         self.hook({"v": 1, "harness": "claude-code", "session_id": "s2", "turn_id": "other",
-                   "cwd": str(self.project), "event": "turn_end", "output": "independent", "ts": T0 + 6_000})
-        # A late child extended the first turn's grace period past the second turn's deadline.
-        with mock.patch.object(flush, "_waiting", return_value={"claude-code\ts1\tp1"}):
-            self.assertEqual(self.export(), 1)
+                   "cwd": str(self.project), "event": "turn_end", "output": "independent", "ts": start + 5_000})
+        self.assertEqual(self.export(), 1)
         self.assertEqual(set(self.spans()), {"s2"})
+        self.hook({**child, "event": "subagent_end", "ts": start + 8_000})
         self.assertEqual(self.export(), 2)
         first, second = [span for body in Collector.bodies for span in llm_spans(body)]
         self.assertIn("turn one plan", first["judgment.input"])
