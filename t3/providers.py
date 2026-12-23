@@ -112,6 +112,23 @@ def _codex_child_rows(log: Path) -> list[dict]:
     return rows
 
 
+def _ends_codex_turn(row: dict) -> bool:
+    return row.get("type") == "event_msg" and row["payload"].get("type") in ("task_complete", "turn_aborted")
+
+
+def _codex_child_end(rows: list[dict]) -> dict:
+    # A stopped child can lack a terminal record. Ignore later metadata and earlier turns.
+    last_activity = None
+    for row in reversed(rows):
+        if _ends_codex_turn(row):
+            return row
+        if codex._turn_marker(row):
+            return last_activity or row
+        if last_activity is None and row.get("type") in ("response_item", "token_usage_record"):
+            last_activity = row
+    raise Unavailable("A native Codex turn has no start record.")
+
+
 def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]]:
     # T3 moves a resumed child's task to the latest run. Codex keeps the root turn on each request.
     owners = {(t.thread, t.session, t.native_turn): t for t in turns if t.driver == "codex"}
@@ -126,18 +143,26 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
                 root = codex._root_turn(row["payload"]) if child_turn else ""
                 if root and root != child_turn:
                     roots.add(root)
-            for root in roots or {turn.native_turn}:
+            if not roots:
+                children[turn].append(agent)
+                continue
+            for root in roots:
                 owner = owners.get((turn.thread, turn.session, root))
                 if not owner:
                     raise Unavailable("A native Codex task has no matching parent turn.")
-                if owner == turn:
-                    children[owner].append(agent)
-                    continue
+                # Use the same Codex timestamps before and after T3 moves the task to a later run.
                 chunk = codex._turn_rows(rows, "", "", root)
                 if not chunk:
                     raise Unavailable("A native Codex turn has no matching requests.")
-                status = "interrupted" if chunk[-1]["payload"].get("type") == "turn_aborted" else "completed"
-                children[owner].append(replace(agent, start=chunk[0]["timestamp"], end=chunk[-1]["timestamp"], status=status))
+                end = _codex_child_end(chunk)
+                status = agent.status
+                if owner != turn:
+                    # The parent can resume alone. A final child turn without a stop record keeps its T3 status.
+                    if _ends_codex_turn(end):
+                        status = "interrupted" if end["payload"]["type"] == "turn_aborted" else "completed"
+                    elif chunk[-1] is not rows[-1]:
+                        status = "interrupted"
+                children[owner].append(replace(agent, start=chunk[0]["timestamp"], end=end["timestamp"], status=status))
     return children
 
 
@@ -148,14 +173,15 @@ def _codex_attempts(rows: list[dict], seed: dict, status: str):
     start = seed["ts"]
     child = seed.get("agent_id")
     turn_id = seed["turn_id"]
-    unfinished = set()
+    unfinished = None
     for row in rows:
         marker = codex._turn_marker(row)
         if marker:
             turn_id = marker
-            unfinished.add(turn_id)
-        if row.get("type") == "event_msg" and row["payload"].get("type") in ("task_complete", "turn_aborted"):
-            unfinished.discard(row["payload"].get("turn_id") or turn_id)
+            # One parent request can resume the child. Only its last turn can still be open.
+            unfinished = turn_id
+        if _ends_codex_turn(row) and (row["payload"].get("turn_id") or turn_id) == unfinished:
+            unfinished = None
         if row.get("type") != "token_usage_record":
             continue
         payload = row["payload"]

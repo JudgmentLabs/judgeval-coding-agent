@@ -1916,8 +1916,8 @@ class T3Test(unittest.TestCase):
         self.add("turn_items", owner_thread, run, run, "subagent", name, "completed", "{}")
         source = {"subagent": {"thread_spawn": {"parent_thread_id": parent}}}
         events = [("session_meta", {"id": name, "cwd": str(self.box.project), "source": source})]
-        for root in roots:
-            turn = name + root
+        for ordinal, root in enumerate(roots, 1):
+            turn = f"{name}t{ordinal}"
             events.extend([
                 ("event_msg", {"type": "task_started", "turn_id": turn, "root_turn_id": root}),
                 ("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": turn}]}),
@@ -1925,9 +1925,12 @@ class T3Test(unittest.TestCase):
                 ("token_usage_record", {"response_id": turn, "usage": {"input_tokens": 5, "output_tokens": 1}}),
                 ("event_msg", {"type": "task_complete", "turn_id": turn}),
             ])
-        write_log(self.codex.with_name(f"rollout-date-{name}.jsonl"), [
+        path = self.codex.with_name(f"rollout-date-{name}.jsonl")
+        rows = [
             {"timestamp": iso(START + 10 * i), "type": kind, "payload": data} for i, (kind, data) in enumerate(events)
-        ])
+        ]
+        write_log(path, rows)
+        return path, rows
 
     def codex_follow_up(self, ordinal=2):
         turn = f"t{ordinal}"
@@ -1944,15 +1947,69 @@ class T3Test(unittest.TestCase):
         write_log(self.codex, rows)
 
     def test_codex_waits_for_the_child_completion_before_it_writes_receipts(self):
-        self.codex_child("helper", "main", "main", "main1", ["t1"])
-        path = self.codex.with_name("rollout-date-helper.jsonl")
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        path, rows = self.codex_child("helper", "main", "main", "main1", ["t1"])
         write_log(path, rows[:-1])
         self.assertIn("completion", self.trace(success=False))
         self.assertFalse(self.sink.requests)
         write_log(path, rows)
         self.assertIn("conversations in trace 3", self.trace())
         self.assertIn("No new turns", self.trace())
+
+    def test_codex_child_uses_native_times_for_both_turns_after_a_resume(self):
+        self.codex_follow_up()
+        path, rows = self.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
+        stop = next(i for i, row in enumerate(rows) if row["payload"].get("type") == "task_complete")
+        rows[stop]["payload"]["type"] = "turn_aborted"
+        rows.insert(stop + 1, {"timestamp": iso(START + 55), "type": "world_state", "payload": {}})
+        rows.append({"timestamp": END, "type": "world_state", "payload": {}})
+        write_log(path, rows)
+        self.trace()
+        child = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "helper"]
+        intervals = [(int(s["startTimeUnixNano"]) // 1_000_000, int(s["endTimeUnixNano"]) // 1_000_000) for s in child]
+        self.assertEqual(intervals, [(START + 10, START + 50), (START + 60, START + 100)])
+        self.assertEqual(child[0]["status"]["code"], 2)
+
+    def test_stopped_codex_child_without_a_terminal_record_can_resume_after_export(self):
+        path, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t2"])
+        stop = next(i for i, row in enumerate(rows) if row["payload"].get("type") == "task_complete")
+        rows[stop] = {"timestamp": iso(START + 55), "type": "world_state", "payload": {}}
+        write_log(path, rows[:stop + 1])
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='interrupted', completed_at=? WHERE subagent_id='helper'",
+                        (iso(START + 45),))
+        self.trace()
+        first, = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "helper"]
+        self.assertEqual(int(first["endTimeUnixNano"]) // 1_000_000, START + 40)
+        self.assertEqual(first["status"]["code"], 2)
+
+        self.codex_follow_up()
+        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2', status='completed', completed_at=? "
+                        "WHERE subagent_id='helper'", (END,))
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2', provider_turn_id='main2' WHERE node_id='helper'")
+        write_log(path, rows)
+        self.trace()
+        self.assertIn("No new turns", self.trace())
+        calls = [attrs(s) for s in self.sink.spans() if attrs(s).get("judgment.agent_id") == "helper"
+                 and attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual([c["gen_ai.response.id"] for c in calls], ["helpert1", "helpert2"])
+        self.assertEqual(len({c["gen_ai.conversation.id"] for c in calls}), 1)
+
+    def test_stopped_codex_child_does_not_use_an_earlier_completion_in_the_same_parent_turn(self):
+        path, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t1"])
+        rows[-1] = {"timestamp": END, "type": "world_state", "payload": {}}
+        write_log(path, rows)
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='interrupted' WHERE subagent_id='helper'")
+        self.trace()
+        child, = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "helper"]
+        self.assertEqual(int(child["endTimeUnixNano"]) // 1_000_000, START + 90)
+
+    def test_codex_child_can_resume_a_stopped_call_in_the_same_parent_turn(self):
+        path, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t1"])
+        rows.remove(next(row for row in rows if row["payload"].get("type") == "task_complete"))
+        write_log(path, rows)
+        self.trace()
+        calls = [attrs(s)["gen_ai.response.id"] for s in self.sink.spans()
+                 if attrs(s).get("judgment.agent_id") == "helper" and attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(calls, ["helpert1", "helpert2"])
 
     def test_resumed_codex_child_and_grandchild_use_their_original_root_turns(self):
         self.codex_follow_up()
@@ -1970,6 +2027,19 @@ class T3Test(unittest.TestCase):
                  if attrs(s)["judgment.span_kind"] == "llm" and attrs(s)["judgment.agent_id"] in ("helper", "nested")}
         self.assertEqual(calls, {"helpert1": first["spanId"], "helpert2": second["spanId"], "nestedt1": grandchild["spanId"]})
 
+    def test_stopped_codex_grandchild_keeps_its_status_when_only_the_parent_resumes(self):
+        self.codex_follow_up()
+        self.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
+        path, rows = self.codex_child("nested", "helper", "helper-thread", None, ["t1"])
+        write_log(path, rows[:-1])
+        self.assertIn("completion", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='interrupted' WHERE subagent_id='nested'")
+        self.trace()
+        child, = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "nested"]
+        self.assertEqual(child["status"]["code"], 2)
+        self.assertEqual(int(child["endTimeUnixNano"]) // 1_000_000, START + 40)
+
     def test_resumed_grandchild_keeps_its_parent_conversation_when_the_parent_is_idle(self):
         self.codex_follow_up()
         self.codex_child("helper", "main", "main", "main1", ["t1"])
@@ -1983,9 +2053,7 @@ class T3Test(unittest.TestCase):
         self.assertEqual({c["agent.t3.parent_conversation_id"] for c in nested}, {helper})
 
     def test_native_codex_child_keeps_a_billed_attempt_without_a_reply(self):
-        self.codex_child("helper", "main", "main", "main1", ["t1"])
-        path = self.codex.with_name("rollout-date-helper.jsonl")
-        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        path, rows = self.codex_child("helper", "main", "main", "main1", ["t1"])
         rows[-2]["payload"].update(model="gpt-5", session_id="main", thread_id="helper", root_turn_id="t1", turn_id="helpert1")
         attempt = dict(rows[-2]["payload"], response_id="interrupted", usage={"input_tokens": 6, "output_tokens": 1})
         rows.insert(3, {"timestamp": iso(START + 25), "type": "token_usage_record", "payload": attempt})
