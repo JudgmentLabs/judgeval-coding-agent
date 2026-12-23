@@ -112,6 +112,8 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   If T3 has not assigned the send to a provider turn, wait for that assignment. Do not repeat the send.
   If a completed delegation lacks a provider turn, the watcher must wait before it can export the swarm.
   A canceled send or a send outside the swarm needs no delivery link.
+  A queued run can appear in `open_turns` before T3 creates its message record.
+  Other workers can still export. The watcher waits for the record before it links the delivery.
   A canceled queue entry can share its message ID with a later run.
   If that run received the message, the watcher waits for its sender record before the first upload.
   A message inside an existing turn can appear first. Its link stays pending until the sender is known.

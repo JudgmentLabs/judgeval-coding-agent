@@ -262,10 +262,14 @@ def _messages(db: sqlite3.Connection, thread: str):
 def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: list[tuple],
              delegated: set[str]) -> Link | None:
     # T3 can move a message between runs. Its ID, sender, and recipient stay the same.
-    if not targets and stopped_before_start(stopped, link):
-        # Another run can already contain the message before T3 records its sender.
-        if not any(turn.opening_message == link.message for (thread, _), runs in provider_runs.items()
-                   if thread == link.child for turn in runs):
+    if not targets:
+        # T3 creates the queued run before it creates the user_message item. Do not claim delivery yet.
+        openings = [turn for (thread, _), runs in provider_runs.items() if thread == link.child
+                    for turn in runs if turn.opening_message == link.message]
+        if openings and all(t.status == "queued" and not t.provider_turn and not t.end for t in openings):
+            return link
+        # A canceled queue entry cannot hide a run that already opened with this message.
+        if not openings and stopped_before_start(stopped, link):
             return None
     if len(targets) != 1:
         raise Unavailable("T3 could not confirm the message recipient.")

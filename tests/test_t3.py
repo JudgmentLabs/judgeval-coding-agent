@@ -1081,6 +1081,19 @@ class T3Test(unittest.TestCase):
         self.assertEqual(len(agents(self.sink.spans())), 2)
         self.assertNotIn("agent.t3.message_id", self.sink.text())
 
+    def test_a_message_queued_for_the_coordinator_cannot_hide_the_finished_worker(self):
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='running', completed_at=NULL WHERE run_id='main1'")
+        self.add("runs", "main", "queued", 2, None, "queued", '{"userMessageId":"note"}')
+        self.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "nativeItemRef": {"nativeId": "send", "strength": "strong"},
+            "output": {"threadId": "main", "runId": "queued", "messageId": "note", "delivery": "queued"},
+        }))
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertCountEqual([turn["status"] for turn in report["open_turns"]], ["running", "queued"])
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.assertNotIn("agent.t3.message_id", self.sink.text())
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_compact_receipt_for_a_queue_entry_that_never_started(self):
         self.add("runs", "main", "queued", 2, END, "cancelled", '{"userMessageId":"note"}')
         self.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({

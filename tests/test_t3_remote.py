@@ -754,9 +754,9 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "helper", "helper"])
         self.check_late_delivery()
 
-    def check_late_delivery(self):
+    def check_late_delivery(self, delivery="started"):
         latest = {s["spanId"]: s for s in self.mac.sink.spans()}
-        sender, = [s for s in latest.values() if attrs(s).get("agent.t3.delivery") == "started"]
+        sender, = [s for s in latest.values() if attrs(s).get("agent.t3.delivery") == delivery]
         target = latest[attrs(sender)["judgment.link.target_span_id"]]
         self.assertEqual(attrs(target)["judgment.link.source_span_id"], sender["spanId"])
         self.assertIn("No new turns", self.trace("--live"))
@@ -1566,6 +1566,21 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         message, = [s for s in self.mac.sink.spans() if s["name"] == "T3 message"]
         self.assertEqual(attrs(message)["agent.t3.sender_agent_id"], "main")
         self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_queued_run_without_an_item_allows_export_before_delivery(self):
+        self.send("main", delivery="queued")
+        self.set_run(self.dev, "review1", "running")
+        self.dev.add("runs", "review", "review2", 2, None, "queued", '{"userMessageId":"follow"}')
+        self.dev.add("run_attempts", "review", "review2", "review2", 1, '{"providerThreadId":"review"}', "pending")
+        self.assertIn("model calls 1", self.trace("--live"))
+        self.set_run(self.dev, "review1", "completed")
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.assertNotIn("agent.t3.message_id", self.mac.sink.text())
+        self.dev.db.execute(f"DELETE FROM {PREFIX}run_attempts WHERE run_id='review2'")
+        self.dev.db.execute(f"DELETE FROM {PREFIX}runs WHERE run_id='review2'")
+        self.resume("main")
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.check_late_delivery("queued")
 
     def test_remote_follow_up_identifies_its_own_task(self):
         self.follow_up()
