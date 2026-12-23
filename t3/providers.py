@@ -117,13 +117,16 @@ def _ends_codex_turn(row: dict) -> bool:
 
 
 def _codex_child_end(rows: list[dict]) -> dict:
-    # Metadata after completion is outside the turn. Do not use a previous turn's completion after a stop.
+    # A stopped child can lack a terminal record. Ignore later metadata and earlier turns.
+    last_activity = None
     for row in reversed(rows):
         if _ends_codex_turn(row):
             return row
         if codex._turn_marker(row):
-            break
-    return rows[-1]
+            return last_activity or row
+        if last_activity is None and row.get("type") in ("response_item", "token_usage_record"):
+            last_activity = row
+    raise Unavailable("A native Codex turn has no start record.")
 
 
 def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]]:
@@ -154,7 +157,9 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
                 end = _codex_child_end(chunk)
                 status = agent.status
                 if owner != turn:
-                    status = "interrupted" if end["payload"].get("type") == "turn_aborted" else "completed"
+                    # A later turn closes the previous one. At the end of the log, wait for completion.
+                    superseded = not _ends_codex_turn(end) and chunk[-1] is not rows[-1]
+                    status = "interrupted" if superseded or end["payload"].get("type") == "turn_aborted" else "completed"
                 children[owner].append(replace(agent, start=chunk[0]["timestamp"], end=end["timestamp"], status=status))
     return children
 
@@ -166,14 +171,15 @@ def _codex_attempts(rows: list[dict], seed: dict, status: str):
     start = seed["ts"]
     child = seed.get("agent_id")
     turn_id = seed["turn_id"]
-    unfinished = set()
+    unfinished = None
     for row in rows:
         marker = codex._turn_marker(row)
         if marker:
             turn_id = marker
-            unfinished.add(turn_id)
-        if _ends_codex_turn(row):
-            unfinished.discard(row["payload"].get("turn_id") or turn_id)
+            # One parent request can resume the child. Only its last turn can still be open.
+            unfinished = turn_id
+        if _ends_codex_turn(row) and (row["payload"].get("turn_id") or turn_id) == unfinished:
+            unfinished = None
         if row.get("type") != "token_usage_record":
             continue
         payload = row["payload"]
