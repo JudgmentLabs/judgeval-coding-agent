@@ -157,9 +157,11 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
                 end = _codex_child_end(chunk)
                 status = agent.status
                 if owner != turn:
-                    # A later turn closes the previous one. At the end of the log, wait for completion.
-                    superseded = not _ends_codex_turn(end) and chunk[-1] is not rows[-1]
-                    status = "interrupted" if superseded or end["payload"].get("type") == "turn_aborted" else "completed"
+                    # The parent can resume alone. A final child turn without a stop record keeps its T3 status.
+                    if _ends_codex_turn(end):
+                        status = "interrupted" if end["payload"]["type"] == "turn_aborted" else "completed"
+                    elif chunk[-1] is not rows[-1]:
+                        status = "interrupted"
                 children[owner].append(replace(agent, start=chunk[0]["timestamp"], end=end["timestamp"], status=status))
     return children
 

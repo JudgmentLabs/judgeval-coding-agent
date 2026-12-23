@@ -1980,6 +1980,19 @@ class T3Test(unittest.TestCase):
                  if attrs(s)["judgment.span_kind"] == "llm" and attrs(s)["judgment.agent_id"] in ("helper", "nested")}
         self.assertEqual(calls, {"helpert1": first["spanId"], "helpert2": second["spanId"], "nestedt1": grandchild["spanId"]})
 
+    def test_stopped_codex_grandchild_keeps_its_status_when_only_the_parent_resumes(self):
+        self.codex_follow_up()
+        self.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
+        path, rows = self.codex_child("nested", "helper", "helper-thread", None, ["t1"])
+        write_log(path, rows[:-1])
+        self.assertIn("completion", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='interrupted' WHERE subagent_id='nested'")
+        self.trace()
+        child, = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "nested"]
+        self.assertEqual(child["status"]["code"], 2)
+        self.assertEqual(int(child["endTimeUnixNano"]) // 1_000_000, START + 40)
+
     def test_resumed_grandchild_keeps_its_parent_conversation_when_the_parent_is_idle(self):
         self.codex_follow_up()
         self.codex_child("helper", "main", "main", "main1", ["t1"])
