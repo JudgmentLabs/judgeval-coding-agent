@@ -1551,6 +1551,22 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual([call.get("agent.t3.sender_agent_id") for call in calls], [None, None, "main", "main"])
         self.assertIn("No new turns", self.trace("--live"))
 
+    def test_a_promoted_steer_can_leave_an_item_in_the_canceled_queue(self):
+        self.mac.codex_follow_up()
+        self.set_run(self.mac, "main2", "running")
+        self.send("main", delivery="queued", runId="retired")
+        self.dev.add("runs", "review", "retired", 2, END, "cancelled", '{"userMessageId":"follow"}')
+        self.dev.add("turn_items", "review", "retired", None, "user_message", None, "pending",
+                     json.dumps({"messageId": "follow", "linkedSender": self.parent, "inputIntent": "queued_turn"}))
+        self.dev.add("turn_items", "review", "review1", "review1", "user_message", None, "completed", json.dumps({
+            "messageId": "follow", "linkedSender": self.parent, "inputIntent": "promoted_queued_to_steer",
+            "startedAt": iso(START + 3000),
+        }))
+        self.assertIn("model calls 3", self.trace("--live"))
+        message, = [s for s in self.mac.sink.spans() if s["name"] == "T3 message"]
+        self.assertEqual(attrs(message)["agent.t3.sender_agent_id"], "main")
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_remote_follow_up_identifies_its_own_task(self):
         self.follow_up()
         self.resume("main")

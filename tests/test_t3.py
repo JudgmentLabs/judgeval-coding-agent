@@ -2170,7 +2170,9 @@ class T3Test(unittest.TestCase):
         with mock.patch.dict(os.environ, self.box.env, clear=True), \
                 mock.patch.object(cli.export, "_native_receipts", return_value={}):
             cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False)
+        self.use_policy_receipt(driver, session, turn)
 
+    def use_policy_receipt(self, driver, session, turn):
         receipt = self.box.state / "t3" / cli.spans._ident(32, driver, session, turn)
         receipt.write_text(receipt.read_text().splitlines()[0])
 
@@ -2243,6 +2245,25 @@ class T3Test(unittest.TestCase):
         latest = {s["spanId"]: s for s in self.sink.spans()}
         self.assertEqual(attrs(latest[message])["agent.t3.sender_agent_id"], "helper")
         self.assertEqual(attrs(latest[message])["judgment.link.source_span_id"], original["spanId"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_policy_only_recipient_keeps_a_pending_steer_during_a_launch_upgrade(self):
+        self.background_claude_send()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_set(payload_json,
+            '$.output.structuredContent.threadId','main','$.output.structuredContent.runId','main1',
+            '$.output.structuredContent.delivery','steered','$.startedAt',?,'$.completedAt',?),
+            '$.output.structuredContent.taskId') WHERE thread_id='review' AND type='dynamic_tool'""",
+            (iso(START + 1000), iso(START + 1500)))
+        self.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE run_id='counter2' AND type='user_message'")
+        self.add("turn_items", "main", "main1", "main1", "user_message", None, "completed", json.dumps({
+            "messageId": "note", "senderThreadId": "review", "inputIntent": "steer", "startedAt": iso(START + 1500),
+        }))
+        original = self.export_legacy_claude_send()
+        self.use_policy_receipt("codex", "main", "t1")
+        message = attrs(original)["judgment.link.target_span_id"]
+        self.assertIn("model calls 0", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        self.assertEqual(attrs(latest[message]).get("judgment.link.source_span_id"), original["spanId"])
         self.assertIn("No new turns", self.trace("--live"))
 
     def test_claude_send_message_moves_the_task_but_keeps_both_child_requests(self):

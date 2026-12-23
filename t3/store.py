@@ -470,11 +470,15 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
         provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
     stopped = [row for row in stopped if row[:2] not in provider_runs]
     canceled = {(thread, run) for thread, run, _ in stopped}
-    opened = {(turn.thread, turn.opening_message) for turn in turns if turn.opening_message} if stopped else set()
+    received = {(turn.thread, turn.opening_message) for turn in turns if turn.opening_message} if stopped else set()
     for thread in calls:
-        for item in _messages(db, thread):
-            # The canceled queue item can remain visible after another run receives the same message.
-            if (thread, item.run) in canceled and (thread, item.message) in opened:
+        messages = _messages(db, thread)
+        if canceled:
+            # A promoted message joins an active turn without changing its opening message.
+            messages = list(messages)
+            received.update((thread, item.message) for item in messages if (thread, item.run) in provider_runs)
+        for item in messages:
+            if (thread, item.run) in canceled and (thread, item.message) in received:
                 continue
             if item.sender_environment or item.sender not in calls:
                 incoming.append(item)

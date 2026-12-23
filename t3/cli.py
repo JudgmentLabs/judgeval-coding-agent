@@ -184,11 +184,6 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
         for span in group:
             key = span["spanId"]
             kind = export.field(span, "judgment.span_kind")
-            if span.pop("pendingSource", False) and previous and previous.get(key):
-                # Wait for the sender before replacing either end of a stored delivery.
-                versions[key] = previous[key].removesuffix(":partial")
-                unchanged.add(key)
-                continue
             if previous and key in previous and kind == "agent" and span is not group[-1] and turn.driver == "claudeAgent":
                 # Claude moves the task to the resumed turn. Its log cannot restore the earlier stop time or status.
                 versions[key] = previous[key]
@@ -197,10 +192,16 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
             version = export.link_version(span) if kind in ("tool", "span", "agent") else ""
             if span is group[-1] and export.uses_legacy_links(previous, span):
                 version = "legacy-" + version
+            recorded = previous is not None and (not previous or key in previous)
+            if span.pop("pendingSource", False) and recorded:
+                # A policy-only recipient can already have a source link. Keep it until the sender is known.
+                versions[key] = previous.get(key, "").removesuffix(":partial") or version
+                unchanged.add(key)
+                continue
             versions[key] = version
             if previous and kind == "agent" and ids != previous.keys():
                 continue
-            if legacy and (not previous or key in previous):
+            if legacy and recorded:
                 # Save the sender even when only the incoming message identifies it.
                 if (export.field(span, "judgment.link.source_span_id") or export.field(span, "judgment.link.target_span_id")
                         or export.field(span, "agent.t3.sender_agent_id") or (migrate_tools and kind in ("tool", "span"))):
