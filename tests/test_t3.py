@@ -2275,11 +2275,25 @@ class T3Test(unittest.TestCase):
         self.check_pending_claude_send()
 
     def test_an_interrupted_claude_helper_can_send_before_its_result(self):
+        self.interrupt_claude_send()
+        self.check_pending_claude_send()
+
+    def interrupt_claude_send(self):
         self.background_claude_send()
         child = self.claude.parent / "review/subagents/agent-helper.jsonl"
         rows = [json.loads(line) for line in child.read_text().splitlines()]
         write_log(child, rows[:2] + rows[4:])
-        self.check_pending_claude_send()
+
+    def test_a_resumed_claude_helper_cannot_hold_a_later_parent_send(self):
+        self.interrupt_claude_send()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.startedAt',?,'$.completedAt',?) WHERE thread_id='review' AND type='dynamic_tool'""",
+                        (iso(START + 4500), iso(START + 5000)))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 0)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, "review"])
+        self.assertIn("No new turns", self.trace())
 
     def check_pending_claude_send(self):
         self.trace("--live")

@@ -90,6 +90,7 @@ class Session:
     claude_rows: dict[str, list[dict]] = field(default_factory=dict)
     claude_deliveries: dict[tuple[str, str], int | None] = field(default_factory=dict)
     claude_result_times: dict[tuple[str, str], int] = field(default_factory=dict)
+    claude_command_ends: dict[tuple[str, str], int] = field(default_factory=dict)
     claude_prompts: dict[str, tuple[list[dict], str]] = field(default_factory=dict)
     claude_peers: dict = field(default_factory=dict)
     claude_path: Path | None = None
@@ -514,22 +515,36 @@ def _claude_children(session: Session, turns: list[Turn], cwd: Path) -> None:
                 _check_claude_workspace(Path(folder), workspace)
         # A second delivery can share the first prompt ID. The next call cannot precede that delivery.
         pending = None
+        unanswered = set()
         for row in rows:
-            content = claude._message(row).get("content")
-            if isinstance(content, list) and claude._role(row) == "user":
+            message = claude._message(row)
+            content = message.get("content")
+            if claude._role(row) == "assistant":
+                unanswered.update(call["id"] for call in claude._tool_uses(message) if call["id"])
+            elif isinstance(content, list) and claude._role(row) == "user":
                 stamp = claude._timestamp_ms(row)
                 for block in content:
                     if not isinstance(block, dict) or block.get("type") != "tool_result":
                         continue
                     if stamp is not None and block.get("tool_use_id"):
-                        session.claude_result_times[child, str(block["tool_use_id"])] = stamp
+                        call = str(block["tool_use_id"])
+                        session.claude_result_times[child, call] = stamp
+                        unanswered.discard(call)
             if claude._is_prompt(row) and not row.get("queueTranscriptOnly"):
+                # A resume moves the T3 task. Its new stop time cannot extend an earlier interrupted command.
+                if unanswered and (stamp := claude._timestamp_ms(row)) is not None:
+                    for call in unanswered:
+                        session.claude_command_ends[child, call] = stamp
+                    unanswered.clear()
                 pending = row
             elif pending and claude._role(row) == "assistant":
-                message = claude._message_id(row) or claude._request_id(row)
-                if message:
-                    session.claude_deliveries[child, message] = claude._timestamp_ms(pending)
+                message_id = claude._message_id(row) or claude._request_id(row)
+                if message_id:
+                    session.claude_deliveries[child, message_id] = claude._timestamp_ms(pending)
                 pending = None
+        if agent.end:
+            for call in unanswered:
+                session.claude_command_ends[child, call] = milliseconds(agent.end)
         if pending and agent.end and agent.status not in STOPPED:
             raise Unavailable("A Claude native task has no reply to its last message yet.")
         session.claude_logs[agent] = log

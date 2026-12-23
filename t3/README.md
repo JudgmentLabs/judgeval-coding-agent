@@ -118,7 +118,8 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   A canceled queue entry can share its message ID with a later run.
   If that run received the message, the watcher waits for its sender record before the first upload.
   A message inside an existing turn can appear first. Its link stays pending until the sender is known.
-  A correction can restart a worker. The watcher holds the new attempt if T3 identifies neither the author nor the sender.
+  A correction can restart a worker. The watcher checks the sender and author before it exports the new attempt.
+  An agent prompt without a sender, creation source or scheduled task needs more evidence.
   People, scheduled prompts and external clients can have an author without a sender thread.
   If T3 records a send from the swarm, the watcher still checks the sender on the receiving worker.
   Check that `awaiting_link` and `awaiting_sender` both reach zero before you close the swarm.
@@ -230,7 +231,7 @@ If the adapter cannot verify which helper issued the command, live mode holds th
 Other workers can still export. The default mode waits for a complete tree.
 
 A helper can stop after a command starts and before the result reaches its log.
-The adapter checks the command against the helper's recorded stop time or the next Antigravity request.
+The adapter checks the command against the helper's recorded stop time or the next request.
 A Codex script that returned a cell ID can still run after a canceled `wait`.
 Collect the result with `wait` and the original cell ID.
 

@@ -233,7 +233,8 @@ def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]
         if name == "wait" and isinstance(args, dict):
             key = turn.session, agent, str(args.get("cell_id"))
             # Codex can record the wait cancellation as a result. The cell can still run.
-            aborted = isinstance(output, str) and re.fullmatch(r"aborted by user(?: after \d+(?:\.\d+)?s)?", output.strip())
+            aborted = isinstance(output, str) and re.fullmatch(
+                r"aborted (?:before dispatch|by user(?: after \d+(?:\.\d+)?s)?)", output.strip())
             if key in cells and (event["event"] == "tool_start" or aborted):
                 continue
             pending = cells.pop(key, None)
@@ -823,14 +824,9 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     commands = {}
     cells = {}
     claude_turns = defaultdict(list)
-    claude_ends = defaultdict(dict)
     for turn in turns:
         if turn.driver == "claudeAgent":
             claude_turns[turn.session].append(turn)
-            for agent in turn.agents:
-                if agent.end:
-                    # T3 can move the task to a later turn. Only that turn has the actual stop time.
-                    claude_ends[turn.session][agent.ref] = milliseconds(agent.end)
     for name, related in claude_turns.items():
         providers.prepare_claude(sessions["claudeAgent", name], related, cwd)
     for turn in turns:
@@ -851,13 +847,13 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             if not command.interrupted:
                 continue
             if not command.agent:
-                command.end = milliseconds(turn.end)
+                command.end = command.end or milliseconds(turn.end)
             elif turn.driver == "codex":
                 helper = session_state.codex_children[command.agent]
                 stop = helper.command_ends.get(command.call, helper.task_end)
                 command.end = milliseconds(stop) if stop else None
             elif turn.driver == "claudeAgent":
-                command.end = claude_ends[turn.session].get(command.agent)
+                command.end = session_state.claude_command_ends.get((command.agent, command.call))
         compaction_usage = events[0].pop("compaction_usage", [])
         compacted = events[0].get("turn_origin") == "compaction"
         if page or turn.driver == "antigravity":

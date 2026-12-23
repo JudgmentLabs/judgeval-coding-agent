@@ -794,6 +794,9 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
     def test_a_codex_wait_abort_does_not_end_the_helpers_cell(self):
         self.interrupt_helper_wait("aborted by user after 0.1s")
 
+    def test_a_wait_aborted_before_dispatch_does_not_end_the_helpers_cell(self):
+        self.interrupt_helper_wait("aborted before dispatch")
+
     def interrupt_helper_wait(self, output):
         self.remove_native_launch()
         pending = self.yield_helper_command({"taskId": "launch", "remoteChild": self.child})
@@ -1160,10 +1163,16 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("No new turns", self.trace("--live"))
 
     def test_a_promoted_restart_can_finish_before_both_sender_records_arrive(self):
+        self.check_late_restart_author({})
+
+    def test_an_agent_restart_without_a_source_waits_for_the_sender(self):
+        self.check_late_restart_author({"createdBy": "agent"})
+
+    def check_late_restart_author(self, author):
         self.trace("--live")
         self.restart_review("main")
-        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_set(payload_json,
-            '$.inputIntent','promoted_queued_to_steer'),'$.linkedSender') WHERE node_id='retry'""")
+        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_patch(payload_json, ?),
+            '$.linkedSender') WHERE node_id='retry'""", (json.dumps(dict(inputIntent="promoted_queued_to_steer", **author)),))
         receipt = {"threadId": "review", "messageId": "follow", "runId": "retired", "delivery": "queued"}
         pending = self.yield_helper_command(receipt)
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)

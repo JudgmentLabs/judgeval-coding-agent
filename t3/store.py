@@ -636,7 +636,8 @@ def _restart_inputs(db: sqlite3.Connection, thread: str) -> dict:
         SELECT a.run_id, a.attempt_ordinal, i.type, json_extract(i.payload_json, '$.id'), json_extract(i.payload_json, '$.messageId'),
                coalesce(json_extract(i.payload_json, '$.linkedSender.threadId'),
                         json_extract(i.payload_json, '$.senderThreadId')), json_extract(i.payload_json, '$.text'),
-               json_extract(i.payload_json, '$.createdBy'), json_extract(i.payload_json, '$.inputIntent')
+               json_extract(i.payload_json, '$.createdBy'), json_extract(i.payload_json, '$.inputIntent'),
+               coalesce(json_extract(i.payload_json, '$.scheduledTaskId'), json_extract(i.payload_json, '$.creationSource'))
         FROM orchestration_v2_projection_run_attempts a
         JOIN orchestration_v2_projection_runs r ON r.thread_id = a.thread_id AND r.run_id = a.run_id
         LEFT JOIN orchestration_v2_projection_turn_items i ON i.thread_id = a.thread_id AND i.run_id = a.run_id
@@ -651,14 +652,15 @@ def _restart_inputs(db: sqlite3.Connection, thread: str) -> dict:
           )
     """, (thread, thread))
     starts = {}
-    for run, attempt, kind, item, raw_message, sender, prompt, creator, intent in rows:
+    for run, attempt, kind, item, raw_message, sender, prompt, creator, intent, source in rows:
         message = _message_id(kind, item, raw_message)
         attempts = starts.setdefault(run, {})
         if attempt in attempts or not message:
             raise Unavailable("T3 could not identify the input for a restarted attempt.")
         # A scheduled prompt or an external client can have an author without a sender thread.
         # A matching send receipt still requires sender confirmation in delivery().
-        unconfirmed = (attempt > 1 and kind == "user_message" and creator is None and not sender
+        unknown_author = creator is None or (creator == "agent" and not source)
+        unconfirmed = (attempt > 1 and kind == "user_message" and unknown_author and not sender
                        and intent in ("steer", "promoted_queued_to_steer"))
         attempts[attempt] = (message, sender, prompt, unconfirmed)
     return starts
