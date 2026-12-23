@@ -408,7 +408,7 @@ def _t3_calls(db: sqlite3.Connection, thread: str, native_sender: str | None = N
 
 def _native_calls(db: sqlite3.Connection, turns: list[Turn], tasks: dict[str, Link]):
     # T3 can put a command on a native child thread without a run. The task stays on the app thread.
-    by_turn = {t.provider_turn: t for t in turns}
+    by_turn = {t.provider_turn: t for t in turns if t.provider_turn}
     for parent in turns:
         for agent in parent.agents:
             if not agent.thread:
@@ -418,6 +418,8 @@ def _native_calls(db: sqlite3.Connection, turns: list[Turn], tasks: dict[str, Li
             for _, call, start, end, name, result, environment, sender, native_turn in commands:
                 # A send can carry the original launch task even after the sender has changed sessions.
                 task = tasks.get(result.get("taskId")) if name == "delegate_task" else None
+                if task and not task.provider_turn:
+                    raise Pending("T3 has not assigned the native launch to a provider turn yet.")
                 owner = by_turn.get(task.provider_turn) if task else None
                 if owner and owner.session != parent.session:
                     raise Unavailable("A native command belongs to another provider session.")
@@ -664,19 +666,21 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         ORDER BY r.ordinal, a.attempt_ordinal, v.ordinal
     """, (thread,))
     tools = {}
-    for item, turn_id, call, start, end, status, stopped_task in db.execute("""
+    for item, turn_id, call, start, end, status, stopped_output in db.execute(f"""
         SELECT rowid, provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
                    THEN json_extract(payload_json, '$.nativeItemRef.nativeId') END,
                json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.completedAt'), status,
                CASE WHEN type = 'dynamic_tool' AND status IN ('cancelled', 'interrupted')
-                   THEN json_extract(payload_json, '$.output.taskId') END
+                    AND json_extract(payload_json, '$.toolName') IN ({','.join('?' for _ in T3_TOOLS)})
+                   THEN json_extract(payload_json, '$.output') END
         FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ? AND type IN ('dynamic_tool', 'command_execution', 'file_change')
-    """, (thread,)):
+    """, (*T3_TOOLS, thread)):
         # The MCP transport can succeed when the application rejects the request.
         if item in rejected:
             status = "failed"
-        tools.setdefault(turn_id, []).append(Tool(call, start, end, status, stopped_task))
+        task = tool_receipt(stopped_output).get("taskId") if stopped_output else None
+        tools.setdefault(turn_id, []).append(Tool(call, start, end, status, task if isinstance(task, str) else None))
     compactions = {row[0] for row in db.execute("""
         SELECT provider_turn_id FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ? AND type = 'compaction' AND status = 'completed'

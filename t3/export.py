@@ -35,6 +35,10 @@ def binding(turn: Turn) -> str:
     return spans._ident(32, "t3-binding", turn.thread, turn.run, turn.provider_turn, turn.driver, turn.session, turn.native_turn)
 
 
+def primary_delivery(turn: Turn, key: str) -> str:
+    return spans._ident(32, "t3-primary", turn.thread, turn.session, turn.provider_turn, key)
+
+
 def field(span: dict, name: str) -> str:
     return next((attr["value"].get("stringValue", "") for attr in span["attributes"] if attr["key"] == name), "")
 
@@ -209,8 +213,27 @@ def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]
             yield command
 
 
+def _receipt_owner(turn: Turn, start: int | None, matches: list[_Command], pending: list[_Command]) -> list | None:
+    # A second agent can repeat the receipt before the original script returns.
+    if start is not None:
+        active = [c for c in matches if c.start <= start and (c.end is None or c.end >= start)]
+        if active:
+            matches = active
+            pending = [c for c in pending if c.start <= start]
+            # A receipt returned in the launch turn takes precedence over an older script's later echo.
+            if any(c.turn == turn.provider_turn and not c.yielded for c in matches):
+                matches = [c for c in matches if c.turn == turn.provider_turn or not c.yielded]
+                pending = [c for c in pending if c.turn == turn.provider_turn]
+    first = min(matches, key=lambda c: c.start)
+    if any(c.agent != first.agent and (first.end is None or c.start <= first.end) for c in chain(matches, pending)):
+        return None
+    # A background script can echo a receipt that the same agent already returned in the T3 turn.
+    owner = next((c for c in matches if c.turn == turn.provider_turn and c.agent == first.agent), first)
+    return [owner.turn, None if owner.wrapped else owner.call, owner.agent or turn.session]
+
+
 def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], background: list[_Command],
-                     codex_owners: dict) -> dict:
+                     codex_owners: dict, verified: frozenset[str]) -> dict:
     calls = {}
     if turn.driver == "antigravity":
         # ACP can publish a step before T3 records the corresponding command.
@@ -238,12 +261,15 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
             continue
         matches = []
         sender_turns = set()
+        primary = not link.native_sender and primary_delivery(turn, key) in verified
         unverified = False
-        pending_script = False
+        pending = []
         # T3 can assign a command to a newer parent turn before the helper returns its receipt.
         start = milliseconds(link.start) if link.start else None
         end = milliseconds(link.end) if link.end else None
         for command in chain(commands, background):
+            if primary and command.agent:
+                continue
             if link.native_sender and command.agent != link.native_sender:
                 continue
             overlap = ((end is None or command.start <= end)
@@ -256,8 +282,8 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
                     continue
                 if overlap and command.agent:
                     unverified = True
-                elif command.turn != turn.provider_turn and command.end is None:
-                    pending_script = True
+                if command.end is None:
+                    pending.append(command)
             elif bool(link.message) != (command.name in SEND_TOOLS):
                 continue
             elif link.call_id and command.call == link.call_id:
@@ -280,19 +306,13 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
                     matches.append(command)
                     break
         if matches:
-            first = min(matches, key=lambda c: c.start)
-            if any(c.agent != first.agent and (first.end is None or c.start <= first.end) for c in matches):
-                calls[key] = None
-            else:
-                # A background script can echo a receipt that the same agent already returned in the T3 turn.
-                owner = next((c for c in matches if c.turn == turn.provider_turn and c.agent == first.agent), first)
-                calls[key] = [owner.turn, None if owner.wrapped else owner.call, owner.agent or turn.session]
+            calls[key] = _receipt_owner(turn, start, matches, pending)
         elif link.native_sender:
             # T3 identified the helper but omitted the turn. A later resume can have its own commands.
             calls[key] = [sender_turns.pop(), link.call_id, link.native_sender] if len(sender_turns) == 1 else None
         elif unverified:
             calls[key] = None
-        elif pending_script:
+        elif any(c.turn != turn.provider_turn for c in pending):
             # The coordinator is known. Only the source turn must wait for the script's result.
             calls[key] = [None, None, turn.session]
     return calls
@@ -437,6 +457,11 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
         _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival),
               parent.session, deferred.get(parent, []), sent.get(parent, {}))
     for turn, group in groups.items():
+        # Previews and uploads must both account for the spans in the last accepted graph.
+        if previous := sent.get(turn):
+            missing = previous.keys() - {s["spanId"] for s in group}
+            if missing:
+                raise Unavailable(f"An exported turn lost a recorded span. Check span {min(missing)}.")
         root = group[-1]
         root.pop("nativeReceipts", None)
         # The parent belongs to the thread. The task belongs to one run, including its retries.
@@ -612,7 +637,8 @@ def _redact_events(events: list[dict], rules, secrets) -> list[dict]:
 
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
           config: dict, creds: dict, user: str, environment: str = "", *,
-          page: LivePage | None = None, verified: frozenset[str] = frozenset()) -> tuple[dict[Turn, dict], dict[str, Path]]:
+          page: LivePage | None = None, verified: frozenset[str] = frozenset(),
+          published: frozenset[str] = frozenset()) -> tuple[dict[Turn, dict], dict[str, Path]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
     trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
@@ -631,7 +657,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     # A resume moves the native task to the open turn. Earlier calls still belong to the closed turns.
     closed = {(t.driver, t.session) for t in turns if t.end}
     turns = [t for t in turns if (t.driver, t.session) in closed]
-    sessions = defaultdict(providers.Session)
+    sessions = defaultdict(lambda: providers.Session(published_spans=published))
     children = providers.codex_children(turns, cwd, sessions)
     by_turn = defaultdict(list)
     for link in links:
@@ -756,7 +782,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     for turn, tools in commands.items():
         earlier = background[turn.thread, turn.session]
         receipts = _native_receipts(tools, turn, by_turn[turn.provider_turn], earlier,
-                                    sessions[turn.driver, turn.session].codex_owners)
+                                    sessions[turn.driver, turn.session].codex_owners, verified)
         earlier.extend(c for c in tools if c.agent or c.yielded)
         if receipts:
             trace_spans(result[turn])[-1]["nativeReceipts"] = receipts

@@ -157,8 +157,6 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
         previous = sent.get(turn)
         group = export.trace_spans(body)
         ids = {s["spanId"] for s in group}
-        if previous and not previous.keys() <= ids:
-            raise store.Unavailable(f"An exported turn lost a recorded span. Check span {min(previous.keys() - ids)}.")
         # Earlier releases kept only the policy and, for Antigravity, the span IDs.
         legacy = previous is not None and not any(previous.values())
         versions = {}
@@ -194,14 +192,17 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
     return pending, unchanged
 
 
+def _possible_helper_senders(swarm: store.Tree) -> set[str]:
+    # ACP can start a helper before T3 records it. Other providers can resume a helper from an earlier turn.
+    return {t.thread for t in swarm.turns if t.native_tasks or t.driver == "antigravity"}
+
+
 def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unverified: set[str]) -> tuple[dict, dict, bool, set[str]]:
     hints = {t: export.trace_spans(body)[-1].pop("livePage", None) for t, body in groups.items()}
     if None in hints.values():
         raise store.Unavailable("Use the same live exporter on all machines.")
     # A native helper can own the launch or send. The stored model call cannot change its parent later.
-    # ACP can resume a helper before T3 has created its native task.
-    # A background helper can act in a later turn of the same session.
-    senders = {t.thread for t in swarm.turns if t.native_tasks or t.driver == "antigravity"}
+    senders = _possible_helper_senders(swarm)
     unknown = {t.provider_turn for t in swarm.turns if not t.end and t.thread in senders and t.provider_turn}
     openings = set()
     launches = set()
@@ -240,9 +241,18 @@ def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unv
     return accepted, deferred, more, waiting
 
 
-def _remember_sessions(checkpoint: Path, saved: dict, groups: dict, policy: str, environment: str) -> None:
+def _remember_sessions(checkpoint: Path, saved: dict, groups: dict, policy: str, environment: str, swarm: store.Tree) -> None:
     # A session can change while its sender is open or before Judgment acknowledges the first upload.
     verified = {machine: set(keys) for machine, keys in saved.get("verified", {}).items()}
+    # A helper that appears later in this same turn cannot claim a delivery we saw before it existed.
+    senders = _possible_helper_senders(swarm)
+    primary = {t.provider_turn: t for t in swarm.turns if not t.end and t.provider_turn and t.session and t.thread not in senders}
+    if primary:
+        for link, _, arrival in export.deliveries(swarm):
+            sender = primary.get(link.provider_turn)
+            if sender and arrival in groups and not link.native_sender and not link.awaiting_task:
+                machine = spans._ident(32, "t3-environment", swarm.machines.get(sender.thread, environment))
+                verified.setdefault(machine, set()).add(export.primary_delivery(sender, export.delivery_id(link)))
     for turn, body in groups.items():
         if turn.driver == "antigravity":
             root = export.trace_spans(body)[-1]
@@ -373,7 +383,8 @@ def _fragments(home: Path, data: dict) -> dict:
         for root, tree in trees.items():
             groups, logs = export.build(home, cwd, data["session"], tree.turns, tree.links + tree.outgoing,
                                         options, creds, "", data["environment"],
-                                        page=page, verified=frozenset(data.get("verified", ())))
+                                        page=page, verified=frozenset(data.get("verified", ())),
+                                        published=frozenset(data.get("published", ())))
             sessions.update(logs)
             result[root] = remote.encode(tree, groups)
         if any(_read(db, project, root, source, live=live) != trees[root] for root, source in sources.items()):
@@ -387,17 +398,19 @@ def _fragments(home: Path, data: dict) -> dict:
 def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, watched: dict | None = None,
             hosts: dict[str, remote.Host] | None = None, live: bool = False) -> int:
     total = 0
+    restored: dict[str, set[str]] = {}
     while True:
-        plan = export.LivePage({}, preview, coordinator=root) if live else None
+        plan = export.LivePage({}, preview) if live else None
         count = None
         while count is None:
-            count, more = _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan)
+            count, more = _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan, restored)
         total += count
         if not more or watched is not None:
             return total
 
 
-def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: export.LivePage | None) -> tuple[int | None, bool]:
+def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: export.LivePage | None,
+                  restored: dict[str, set[str]]) -> tuple[int | None, bool]:
     """Return the number of uploaded turns, or None to rebuild this page with the revised plan."""
     live = plan is not None
     options, creds = _settings(cwd, preview)
@@ -420,12 +433,12 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
     folder = optin.state_dir() / "t3"
     # Key receipts by native identity so an overlapping subtree cannot claim the same turn.
     receipts = {turn: _receipt(folder, turn) for turn in turns}
-    sent = _sent_turns(receipts, policy)
+    _sent_turns(receipts, policy)
     # A cancellation or a new launch can change links without a new completed turn.
     generation = hash((tuple(tree.turns), tuple(tree.links), tuple(tree.outgoing),
                        tuple(tree.incoming), tuple(tree.stopped), tuple(tree.attachment_tasks), tree.active_tasks))
     if not preview and not (plan and (plan.accepted or plan.refresh or plan.held)):
-        if not distributed and len(sent) == len(turns) and not any(sent.values()):
+        if not distributed and not turns:
             return 0, False
         # A remote worker or Antigravity can wake without a new turn on the parent machine.
         if watched and root in watched:
@@ -453,7 +466,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         if not plan:
             return None
         key = spans._ident(32, "t3-environment", machine)
-        return replace(plan, accepted={**plan.accepted, **index.get("turns", {}).get(key, {})})
+        return replace(plan, coordinator=root, accepted={**plan.accepted, **index.get("turns", {}).get(key, {})})
 
     sessions = store.session_ids(tree.turns)
     _check_sessions(cwd, tree.turns, options, sessions)
@@ -464,6 +477,8 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
             page = page_for(target)
             data = dict(environment=target, sources={k: asdict(v) for k, v in sources.items()}, rules=_rules(options),
                         policy=policy, session=session, live=live, summary=summary, verified=verified(target))
+            if target in restored:
+                data["published"] = sorted(restored[target])
             if page:
                 data.update(accepted=page.accepted, refresh=sorted(page.refresh), held=sorted(page.held))
             if target == environment:
@@ -492,11 +507,26 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         if not preview and checkpoint.exists() and json.loads(checkpoint.read_text()) != saved:
             raise store.Pending("Another watcher updated the T3 trace.")
         sent = _sent_turns(receipts, policy)
+        # The previous exporter stored Antigravity span IDs without link versions.
+        # Only the original machine can match those IDs to its ACP steps.
+        # A delegation back to this machine also produces a fragment before we read its receipts.
+        strong = {link.provider_turn for link in swarm.links if link.call_id}
+        retry = False
+        for turn, ids in sent.items():
+            if turn.driver == "antigravity" and turn.provider_turn in strong and not any(ids.values()):
+                machine = swarm.machines.get(turn.thread, environment)
+                published = restored.setdefault(machine, set())
+                if not ids.keys() <= published:
+                    published.update(ids)
+                    retry |= turn in children
+        if retry:
+            return None, True
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
         groups, logs = export.build(home, cwd, session, tree.turns, tree.links + tree.outgoing,
                                     options, creds, user, environment,
-                                    page=page_for(environment), verified=frozenset(verified(environment)))
+                                    page=page_for(environment), verified=frozenset(verified(environment)),
+                                    published=frozenset(restored.get(environment, ())))
         sessions.update(logs)
         # New text in an open turn cannot change a closed Codex or Claude turn. ACP can append late replies.
         open_logs = set()
@@ -520,7 +550,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
             if saved.get("policy") != policy:
                 saved.pop("verified", None)
                 saved.pop("turns", None)
-            _remember_sessions(checkpoint, saved, groups, policy, environment)
+            _remember_sessions(checkpoint, saved, groups, policy, environment, swarm)
         if plan and not preview:
             # A prior export can leave receipts beyond this page without an index. Recover their links
             # and replay rules before any new upload. A receipt alone cannot prove exact history.

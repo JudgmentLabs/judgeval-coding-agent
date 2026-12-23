@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from judgment_core import antigravity_transcript as ag
+from judgment_core import spans
 from judgment_core.rows import records
 from t3.store import SEND_TOOLS, STOPPED, Link, NativeAgent, Turn, Unavailable, milliseconds, tool_receipt
 
@@ -83,7 +84,7 @@ def _send_time(request_ms, invocation, notice) -> int:
 
 
 def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent | None,
-           *, child: Child | None = None, deliveries: dict[int, int] | None = None):
+           *, child: Child | None = None, deliveries: dict[int, int] | None = None, published: frozenset[str] = frozenset()):
     tools = {tool.call_id: tool for tool in turn.tools} if isinstance(turn, Turn) else {}
     results = {i for i, row in steps.items() if row.get("type") == "GENERIC" and row.get("source") == "MODEL"}
     ready = max(seed["ts"], child.next_request_ms) if child else seed["ts"]
@@ -135,6 +136,11 @@ def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent 
             body = result_body(output)
             failed = result.get("status") in ("FAILED", "ERROR", "CANCELED")
             call_id, rejected = _tool_result(call, body, number, [] if failed else links)
+            if published and call_id != f"step-{number}":
+                # A T3 launch can appear after the step has already reached Judgment.
+                trace = spans._ident(32, "trace", seed["harness"], seed["session_id"], seed["turn_id"])
+                if spans._ident(16, trace, "tool", seed.get("agent_id", ""), f"step-{number}") in published:
+                    call_id = f"step-{number}"
             timing = tools.get(call_id)
             # A rounded result cannot precede the model call that requested the tool.
             step_start = max(when, milliseconds(result["created_at"]))
@@ -236,7 +242,7 @@ def _tree_calls(seed, steps, links, turn, session):
     tasks = {agent.session: agent for agent in turn.agents if agent.session}
     active = set()
     sent = defaultdict(deque)
-    calls = _calls(seed, steps, links, turn, deliveries=session.parent_delivery_ms)
+    calls = _calls(seed, steps, links, turn, deliveries=session.parent_delivery_ms, published=session.published_spans)
     for request_ms, invocation, event in _completed_tools(calls, group):
         sender = event.get("agent_id", seed["session_id"])
         targets = ag.bound_agents(event)
@@ -277,7 +283,7 @@ def _tree_calls(seed, steps, links, turn, session):
                     group.append(dict(agent, event="subagent_start"))
                     active.add(child)
                 if request.steps:
-                    group.extend(_calls(agent, request.steps, links, timing, child=task))
+                    group.extend(_calls(agent, request.steps, links, timing, child=task, published=session.published_spans))
     if any(queue for (recipient, _, _), queue in sent.items() if recipient in children):
         raise Unavailable("Antigravity could not match a child delivery to the sender.")
     if len(active) < len(turn.agents) or not tasks.keys() <= active:

@@ -450,17 +450,20 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         report = json.loads(self.trace("--live", "--dry-run"))
         self.assertEqual((report["links"], report["awaiting_link"]), (1, 0))
 
-    def test_a_background_script_cannot_move_a_launch_by_repeating_its_receipt(self):
-        self.start_coordinator_script()
+    def return_receipt_in_second_turn(self, receipt):
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
             '$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""", (iso(START + 75), iso(START + 76)))
         rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
-        receipt = json.dumps({"taskId": "launch", "remoteChild": self.child})
         rows[-3:-3] = [
             dict(rows[3], timestamp=iso(START + 71), payload=dict(rows[3]["payload"], call_id="launch-now")),
             dict(rows[4], timestamp=iso(START + 78), payload=dict(rows[4]["payload"], call_id="launch-now", output=receipt)),
         ]
         local.write_log(self.mac.codex, rows)
+
+    def test_a_background_script_cannot_move_a_launch_by_repeating_its_receipt(self):
+        self.start_coordinator_script()
+        receipt = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        self.return_receipt_in_second_turn(receipt)
         self.trace("--live")
         self.mac.codex_follow_up(3)
         self.poll_coordinator_script(receipt)
@@ -468,6 +471,26 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         launch, = [s for s in self.mac.sink.spans() if s["name"] == "T3 delegation"]
         owner = next(s for s in agents(self.mac.sink.spans()) if s["spanId"] == launch["parentSpanId"])
         self.assertEqual(attrs(owner)["agent.t3.run_id"], cli.spans._ident(32, "t3-run", "main2"))
+
+    def test_an_older_helper_cannot_claim_the_coordinators_launch_or_send(self):
+        self.start_coordinator_script()
+        self.send("main", delivery="started")
+        self.resume("main")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id='main2',run_id='main2'
+                                WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
+        receipt = json.dumps([{"taskId": "launch", "remoteChild": self.child},
+                              {"messageId": "follow", "threadId": "review", "runId": "review2"}])
+        self.return_receipt_in_second_turn(receipt)
+        log, helper, _ = self.yield_helper_command("Pending")
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["links"], 2)
+        self.collect_helper_receipt(log, helper, receipt, ordinal=3)
+        self.trace("--live")
+        self.check_late_delivery()
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["links"], 2)
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c.get("judgment.parent_agent_id") for c in calls], ["main"] * 4)
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "main", "main"])
 
     def test_a_coordinator_receipt_in_a_third_turn_releases_a_launch_that_overlaps_a_helper(self):
         self.start_coordinator_script()
@@ -499,7 +522,8 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
 
     def test_a_helper_receipt_cannot_replace_a_verified_interrupted_launch(self):
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET status='cancelled',
-            payload_json=json_set(payload_json,'$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""",
+            payload_json=json_set(payload_json,'$.startedAt',?,'$.completedAt',?,
+            '$.output',json_object('structuredContent',json_extract(payload_json,'$.output'))) WHERE type='dynamic_tool'""",
                             (iso(START + 30), iso(START + 40)))
         log, rows = self.wrapped_helper({"taskId": "launch", "remoteChild": self.child})
         for i, row in enumerate(rows):
@@ -511,6 +535,18 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(attrs(spans[launch["parentSpanId"]])["judgment.agent_id"], "main")
         calls = [attrs(s) for s in spans.values() if s["name"] == "claude-sonnet-5-5"]
         self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["main", "main"])
+
+    def test_a_helper_echo_during_a_pending_launch_waits_for_the_original_receipt(self):
+        self.start_coordinator_script()
+        log, rows = self.wrapped_helper({"taskId": "launch", "remoteChild": self.child}, turn=2)
+        for index, row in enumerate(rows):
+            row["timestamp"] = iso(START + 35 + index)
+        local.write_log(log, rows)
+        self.trace("--live")
+        self.assertNotIn("Review this", self.mac.sink.text())
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.mac.codex_follow_up(3)
+        self.collect_coordinator_launch()
 
     def test_a_helper_in_a_later_turn_cannot_take_an_interrupted_launch(self):
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET status='cancelled',
@@ -784,17 +820,33 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
 
     def test_an_open_weak_turn_can_resume_a_helper_while_a_remote_worker_finishes(self):
         self.mac.codex_follow_up()
-        log, rows = self.mac.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
+        log, rows = self.mac.codex_child("helper", "main", "main", "main1", ["t1", "t2"])
         local.write_log(log, rows[:-1])
         self.set_run(self.mac, "main2", "running")
         self.mac.db.execute(f"UPDATE {PREFIX}provider_turns SET completed_at=NULL, status='running', "
                             "payload_json=json_set(payload_json,'$.nativeTurnRef.strength','weak') "
                             "WHERE provider_turn_id='main2'")
-        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=NULL, status='running' WHERE subagent_id='helper'")
+        # The rollout can advance before T3 moves the task.
         self.assertIn("model calls 4", self.trace("--live"))
         self.assertIn("helpert1", self.mac.sink.text())
         self.assertNotIn("helpert2", self.mac.sink.text())
         self.assertIn("Review this", self.mac.sink.text())
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2',completed_at=NULL,status='running' WHERE subagent_id='helper'")
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2',provider_turn_id='main2' WHERE node_id='helper'")
+        self.assertIn("No new turns", self.trace("--live"))
+        self.mac.add("run_attempts", "main", "main2", "retry", 2, '{"nativeThreadId":"main"}', "running")
+        self.mac.add("provider_turns", "main", "main", "retry", "retry-turn", 3, "running", iso(START + 5000), None,
+                     '{"nativeTurnRef":{"nativeId":"pending","driver":"codex","strength":"weak"}}')
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_native_launch_without_a_turn_does_not_belong_to_a_queued_run(self):
+        self.mac.codex_child("helper", "main", "main", "main1", ["t1"])
+        self.mac.add("runs", "main", "queued", 2, None, "queued", "{}")
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET provider_turn_id=NULL WHERE node_id='launch'")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET thread_id='helper-thread',run_id=NULL,
+            provider_turn_id='helpert1' WHERE type='dynamic_tool'""")
+        with self.assertRaisesRegex(store.Pending, "native launch"):
+            store.tree(self.mac.db, "p", "main", live=True)
 
     def test_a_helper_status_query_cannot_claim_a_launch_without_proof(self):
         self.wrapped_helper({"taskId": "launch", "status": "completed"})

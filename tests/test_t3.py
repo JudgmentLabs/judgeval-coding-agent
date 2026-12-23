@@ -162,6 +162,16 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(child)["judgment.link.source_span_id"], invocation["spanId"])
         self.assertNotIn("Review this", self.box.state_text())
 
+    def test_a_thread_link_keeps_the_first_prompt_across_live_exports(self):
+        link = "t3-thread://v2/env/main"
+        self.trace("--live", thread=link)
+        self.codex_follow_up()
+        self.trace("--live", thread=link)
+        first, last = map(attrs, roots(self.sink.spans()))
+        self.assertEqual(first["judgment.input"], "Check the number")
+        self.assertEqual(last["judgment.input"], first["judgment.input"])
+        self.assertEqual(last["judgment.output"], "Done")
+
     def test_waits_for_the_entire_tree(self):
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE thread_id='review'")
         self.assertIn("active", self.trace(success=False))
@@ -452,9 +462,22 @@ class T3Test(unittest.TestCase):
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='main2'")
         self.trace("--live")
         self.assertTrue(any(s["name"] == "T3 send" for s in self.sink.spans()))
-        self.codex_child("late", "main", "main", "main2", ["t2"])
+        log, rows = self.codex_child("late", "main", "main", "main2", ["t2"])
         self.assertIn("No new turns", self.trace("--live"))
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 0)
+        rows[3:3] = [
+            dict(rows[3], payload=dict(type="custom_tool_call", name="exec", call_id="files", input="list()")),
+            dict(rows[3], payload=dict(type="custom_tool_call_output", call_id="files", output="README.md")),
+        ]
+        write_log(log, rows)
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?,status='completed' WHERE run_id='main2'", (END,))
+        checkpoint, = (self.box.state / "t3/checkpoints").iterdir()
+        checkpoint.unlink()
+        self.trace("--live")
+        workers = {s["spanId"]: attrs(s) for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "counter"}
+        self.assertEqual([w.get("judgment.parent_agent_id") for w in workers.values()], ["main", "main"])
+        self.assertCountEqual([w.get("agent.t3.sender_agent_id") for w in workers.values()], [None, "review"])
+        self.assertIn("No new turns", self.trace("--live"))
 
     def test_a_missing_page_index_does_not_remove_an_accepted_peer_delivery(self):
         self.peer()
@@ -1374,6 +1397,7 @@ class T3Test(unittest.TestCase):
         self.antigravity_log("planner", rows)
         self.trace(thread="planner")
         self.antigravity_log("planner", rows[:2])
+        self.assertIn("lost a recorded span", self.trace("--live", "--dry-run", thread="planner", success=False))
         self.assertIn("lost a recorded span", self.trace(thread="planner", success=False))
         self.antigravity_log("planner", rows)
         self.assertIn("No new turns", self.trace(thread="planner"))
@@ -2920,19 +2944,56 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(sender)["judgment.link.target_span_id"], delivery["spanId"])
         self.assertEqual(attrs(sender)["agent.t3.message_id"], attrs(delivery)["agent.t3.message_id"])
 
-    def test_a_stronger_antigravity_tool_id_keeps_the_published_step_in_later_requests(self):
+    def test_a_local_upgrade_connects_a_late_send_between_two_accepted_turns(self):
+        self.trace()
+        for receipt in (self.box.state / "t3").iterdir():
+            if receipt.is_file() and len(receipt.name) == 32:
+                receipt.write_text(receipt.read_text().splitlines()[0])
+        self.steer_review("main")
+        self.assertIn("model calls 0", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        delivery, = [s for s in latest.values() if s["name"] == "T3 message"]
+        sender = latest[attrs(delivery)["judgment.link.source_span_id"]]
+        self.assertEqual(attrs(sender)["judgment.link.target_span_id"], delivery["spanId"])
+
+    def antigravity_planner(self):
         self.thread("planner", "antigravity")
         self.turn("planner", "antigravity", "planner:turn:1")
-        self.db.execute(f"UPDATE {PREFIX}threads SET payload_json=json_set(payload_json,'$.lineage.parentThreadId','planner') "
-                        "WHERE thread_id='review'")
-        self.launch("planner", "review", "native-id")
-        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak') "
-                        "WHERE thread_id='planner' AND type='dynamic_tool'")
         result = {"taskId": "native-id", "childThreadId": "review", "childRunId": "review1"}
-        log = self.antigravity_log("planner", [
+        return self.antigravity_log("planner", [
             request("Ask"), response("", {"name": "mcp_t3-code_delegate_task", "args": {}}),
             {"type": "GENERIC", "source": "MODEL", "content": "Duration: 0.42s\n" + json.dumps(result)}, response("17"),
         ])
+
+    def launch_from_planner(self):
+        self.db.execute(f"UPDATE {PREFIX}threads SET payload_json=json_set(payload_json,'$.lineage.parentThreadId','planner') "
+                        "WHERE thread_id='review'")
+        self.launch("planner", "review", "native-id")
+
+    def test_an_antigravity_upgrade_preserves_the_step_before_t3_confirms_the_launch(self):
+        self.antigravity_planner()
+        self.trace(thread="planner")
+        # The previous release only stored the policy and the span IDs for this turn.
+        state = self.box.state / "t3"
+        for folder in ("checkpoints", "revisions"):
+            entry, = (state / folder).iterdir()
+            entry.unlink()
+        receipt = state / cli.spans._ident(32, "antigravity", "planner", "planner:turn:1")
+        original = [line.partition(":")[0] for line in receipt.read_text().splitlines()]
+        receipt.write_text("\n".join(original))
+        self.launch_from_planner()
+        self.assertIn("model calls 2", self.trace("--live", thread="planner"))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        first, linked = [s for s in self.sink.spans() if s["name"] == "mcp_t3-code_delegate_task"]
+        self.assertEqual(linked["spanId"], first["spanId"])
+        self.assertIn("judgment.link.target_span_id", attrs(linked))
+
+    def test_a_stronger_antigravity_tool_id_keeps_the_published_step_in_later_requests(self):
+        log = self.antigravity_planner()
+        self.launch_from_planner()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak') "
+                        "WHERE thread_id='planner' AND type='dynamic_tool'")
         self.trace("--live", thread="planner")
         self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong') "
                         "WHERE thread_id='planner' AND type='dynamic_tool'")

@@ -79,6 +79,7 @@ class Session:
     codex_children: dict[str, CodexChild] = field(default_factory=dict)
     codex_owners: dict[tuple[str, str], str | None] = field(default_factory=dict)
     antigravity: antigravity.Transcript | None = None
+    published_spans: frozenset[str] = frozenset()
     children: dict[str, antigravity.Child] = field(default_factory=dict)
     parent_delivery_ms: dict[int, int] = field(default_factory=dict)
     task_tools: dict = field(default_factory=dict)
@@ -172,10 +173,12 @@ def _codex_child_end(rows: list[dict]) -> dict:
 
 def codex_children(turns: list[Turn], cwd: Path, sessions: dict) -> dict[Turn, list[NativeAgent]]:
     # T3 moves a resumed child's task to the latest run. Codex keeps the root turn on each request.
-    owners = {(t.thread, t.session, t.native_turn): t for t in turns if t.driver == "codex"}
-    children = {turn: [] for turn in owners.values()}
+    # Open attempts can share a missing native ID. Each can still have a task from an earlier turn.
+    children = {turn: [] for turn in turns if turn.driver == "codex"}
+    owners = {(t.thread, t.session, t.native_turn): t for t in children if t.native_turn}
+    waiting = {(t.thread, t.session) for t in children if not t.end and not t.native_turn}
     claimed = set()
-    for turn in owners.values():
+    for turn in children:
         for agent in turn.agents:
             try:
                 log = _codex_child(agent, turn, turn.worktree or cwd)
@@ -214,7 +217,7 @@ def codex_children(turns: list[Turn], cwd: Path, sessions: dict) -> dict[Turn, l
                 owner = owners.get((turn.thread, turn.session, root))
                 # A resumed helper can log its new root before T3 confirms the open turn ID.
                 # Export only the work that belongs to a verified closed turn.
-                if not owner and not turn.end and not turn.native_turn:
+                if not owner and (turn.thread, turn.session) in waiting:
                     continue
                 if not owner:
                     raise Unavailable("A native Codex task has no matching parent turn.")
