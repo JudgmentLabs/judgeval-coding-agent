@@ -256,7 +256,13 @@ def _messages(db: sqlite3.Connection, thread: str):
         WHERE i.thread_id = ? AND i.type = 'user_message'
           AND (json_extract(i.payload_json, '$.senderThreadId') IS NOT NULL
                OR json_extract(i.payload_json, '$.linkedSender') IS NOT NULL
-               OR json_extract(i.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer'))
+               OR json_extract(i.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
+               OR EXISTS (
+                   SELECT 1 FROM orchestration_v2_projection_run_attempts a
+                   WHERE a.thread_id = i.thread_id AND a.run_id = i.run_id AND a.attempt_ordinal > 1
+                     AND json_extract(a.payload_json, '$.reason') = 'steering_restart'
+                     AND json_extract(a.payload_json, '$.rootNodeId') = i.node_id
+               ))
     """, (thread,))
     for row in rows:
         yield Message(*row)
