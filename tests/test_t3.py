@@ -265,6 +265,25 @@ class T3Test(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["conversations"]["long"]["calls"], 2800)
         self.assertFalse(self.sink.requests)
 
+    def test_live_preview_reads_a_resumed_codex_helper_once(self):
+        self.codex_follow_up()
+        self.codex_follow_up(3)
+        log, _ = self.codex_child("helper", "main", "main", "main3", ["t1", "t2", "t3"])
+        self.db.commit()
+        providers = cli.export.providers
+        with mock.patch.dict(os.environ, self.box.env, clear=True), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch.object(providers, "records", wraps=providers.records) as read, \
+                mock.patch.object(providers.codex, "_records", side_effect=AssertionError("Repeated transcript read")):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", True, live=True)
+        self.assertEqual(read.call_args_list.count(mock.call(log.resolve())), 1)
+        self.assertEqual(sum(c["calls"] for c in json.loads(out.getvalue())["conversations"].values()), 8)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if attrs(s).get("judgment.agent_id") == "helper"
+                 and attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual([c["gen_ai.response.id"] for c in calls], ["helpert1", "helpert2", "helpert3"])
+        self.assertIn("helpert1", calls[-1]["judgment.input"])
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_live_watcher_finds_a_rollout_after_codex_archives_it(self):
         active = self.codex.parents[1] / "sessions/2026/01/01" / self.codex.name
         active.parent.mkdir(parents=True)
@@ -1589,12 +1608,14 @@ class T3Test(unittest.TestCase):
     def test_new_claude_helper_without_a_log_does_not_block_an_earlier_reply(self):
         self.turn("review", "claudeAgent", "next", ordinal=2)
         self.claude_child(self.box.project)
-        (self.claude.parent / "review/subagents/agent-inspector.jsonl").unlink()
+        log = self.claude.parent / "review/subagents/agent-inspector.jsonl"
+        log.unlink()
         self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='review2',provider_turn_id='review2' WHERE node_id='inspect'")
         self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='review2',status='running',completed_at=NULL "
                         "WHERE subagent_id='inspect'")
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='review2'")
         self.assertIn("model calls 3", self.trace("--live"))
+        log.touch()
         self.assertEqual(set(json.loads(self.trace("--live", "--dry-run"))["conversations"]), {"main", "review"})
 
     def test_stopped_child_without_a_reply_does_not_block_a_later_turn(self):
@@ -2476,6 +2497,8 @@ class T3Test(unittest.TestCase):
         self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=NULL,status='running' WHERE subagent_id='helper'")
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?,status='completed' WHERE run_id='review1'", (END,))
         self.assertIn("model calls 2", self.trace("--live"))
+        path.touch()
+        self.assertIn("No new turns", self.trace("--live"))
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?,status='completed' WHERE run_id='main2'", (END,))
         self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=?,status='completed' WHERE subagent_id='helper'", (END,))
         self.assertIn("transcript", self.trace("--live", success=False))
@@ -2830,7 +2853,7 @@ class T3Test(unittest.TestCase):
         result = {"taskId": "native-id", "childThreadId": "review", "childRunId": "review1"}
         log = self.antigravity_log("planner", [
             request("Ask"), response("", {"name": "mcp_t3-code_delegate_task", "args": {}}),
-            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(result)}, response("17"),
+            {"type": "GENERIC", "source": "MODEL", "content": "Duration: 0.42s\n" + json.dumps(result)}, response("17"),
         ])
         self.trace("--live", thread="planner")
         self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong') "
@@ -2847,6 +2870,7 @@ class T3Test(unittest.TestCase):
         calls = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
         parts = [part for msg in json.loads(calls[-1]["judgment.input"]) for part in msg["parts"]]
         self.assertEqual([p["id"] for p in parts if p["type"].startswith("tool_call")], ["step-2", "step-2"])
+        self.assertIn("Duration: 0.42s", calls[-1]["judgment.input"])
 
     def test_antigravity_wrapper_links_only_the_first_send_to_the_recipient(self):
         self.thread("sender", "antigravity", "main")

@@ -99,6 +99,7 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   The watcher adds both directions of the link when it can verify both spans.
 - If a native helper can own a launch or send, the recipient waits for the sender's tool record.
   Later turns in that conversation also wait. The preview reports the number of affected turns in `awaiting_sender`.
+  Check `held_turns` for the affected machine, thread and run.
   This count includes attachment deliveries that still need a task ID or a run ID.
   Other workers can still export. A message inside a turn can appear before the watcher can verify the sender.
   Antigravity can start a helper before T3 records its task. Its recipients wait until the sender closes the turn.
@@ -129,8 +130,8 @@ Fetch every `span_id` from `conversations.observations` for each conversation in
 Read all pages. Sort each list of IDs and concatenate them without separators. Compare each SHA-256 hex digest with the corresponding `span_ids_sha256`.
 
 To verify the parent and delivery target of every span, create one line per span.
-Use `span_id:parent_span_id:target_span_id` with a final line feed on each line.
-Use `judgment.link.target_span_id` for the target. Leave absent fields empty. Include the T3 root.
+Use `span_id:parent_span_id:target_span_id:source_span_id` with a final line feed on each line.
+Use `judgment.link.target_span_id` and `judgment.link.source_span_id` for the last two fields. Leave absent fields empty. Include the T3 root.
 Sort the lines by span ID. Compare the SHA-256 hex digest of the concatenated lines with `graph_sha256`.
 Check that each target has the matching `judgment.link.source_span_id`.
 
@@ -181,11 +182,14 @@ The adapter checks the sender, message, recipient, and run before it links a del
 
 For a command inside Codex `exec`, return the full T3 result to the caller. The adapter can then verify the native helper.
 One wrapper can issue several commands. Each command has its own delivery span.
-If the adapter cannot verify which helper issued the command, it defers the export for that swarm.
+If the adapter cannot verify which helper issued the command, live mode holds the affected recipient.
+Other workers can still export. The default mode waits for a complete tree.
 
 T3 can shorten a tool result to a set of IDs. The adapter checks those IDs against the task and the message on the recipient thread. A rejected tool request has no delivery link, even if the MCP call completed.
 
-If T3 records only the incoming message, the adapter keeps the sender when the source thread has one verified session. It adds no tool link.
+If T3 records only the incoming message, a single verified session can identify the sender.
+Live mode waits for a receipt when a helper could have issued the command.
+When the receipt arrives, the adapter adds both links without a second model observation.
 
 The conversation selector lists histories by ID. The first history can belong to a child. A tree link selects a span. Use the selector again to change the visible conversation. In **Conversation attributes**, `agent.t3.parent_conversation_id` identifies the parent history when the adapter can verify it.
 

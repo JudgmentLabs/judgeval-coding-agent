@@ -161,36 +161,40 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool, live: boo
         ids = {s["spanId"] for s in group}
         if previous and not previous.keys() <= ids:
             raise store.Unavailable(f"An exported turn lost a recorded span. Check span {min(previous.keys() - ids)}.")
-        # An idle Antigravity turn can wake with a new send while the recipient still runs.
-        provisional = active and (previous is None or any(previous.values()) or ids != previous.keys())
+        # Legacy final receipts contain only span IDs. Do not resend a settled turn on upgrade.
+        if previous and not any(previous.values()) and previous.keys() == ids:
+            continue
         versions = {}
         for span in group:
             key = span["spanId"]
             kind = export.field(span, "judgment.span_kind")
             version = _link_version(span) if kind in ("tool", "span", "agent") else ""
-            versions[key] = version if provisional else ""
+            versions[key] = version
             if previous and key in previous:
-                if previous[key] and previous[key] != version:
+                if previous[key] and previous[key].removesuffix(":partial") != version:
                     continue
                 if kind == "agent" and ids != previous.keys():
                     continue
                 unchanged.add(key)
-        if not live and not provisional and previous is None and turn.driver != "antigravity":
+        if not live and previous is None and turn.driver != "antigravity":
             versions.clear()
+        elif active and versions != previous:
+            # Finalize the host once the swarm settles. Keep link versions for late receipts.
+            versions[group[-1]["spanId"]] += ":partial"
         if versions != previous:
             lines = [key + (":" + value if value else "") for key, value in versions.items()]
             pending[turn] = "\n".join([policy, *sorted(lines)])
     return pending, unchanged
 
 
-def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool) -> tuple[dict, dict, bool, set[str]]:
+def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unverified: set[str]) -> tuple[dict, dict, bool, set[str]]:
     hints = {t: export.trace_spans(body)[-1].pop("livePage", None) for t, body in groups.items()}
     if None in hints.values():
         raise store.Unavailable("Use the same live exporter on all machines.")
     # A native helper can own the launch or send. The stored model call cannot change its parent later.
     # ACP can resume a helper before T3 has created its native task.
     # A background helper can act in a later turn of the same session.
-    senders = {t.thread for t in swarm.turns if not t.end and (t.native_tasks or t.driver == "antigravity")}
+    senders = {t.thread for t in swarm.turns if t.native_tasks or t.driver == "antigravity"}
     unknown = {t.provider_turn for t in swarm.turns if not t.end and t.thread in senders and t.provider_turn}
     openings = set()
     launches = set()
@@ -198,7 +202,7 @@ def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool) -> 
     for link in swarm.links:
         if link.transport != "steered":
             openings.add((link.child, link.received_run or link.child_run))
-        if link.awaiting_task or link.provider_turn in unknown:
+        if link.awaiting_task or link.provider_turn in unknown or export.delivery_id(link) in unverified:
             if not link.message:
                 launches.add(link.child)
             elif link.transport != "steered":
@@ -246,12 +250,12 @@ def _remember_sessions(checkpoint: Path, saved: dict, groups: dict, policy: str,
         flush._private_write(checkpoint, json.dumps(saved))
 
 
-def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict, waiting: int, environment: str) -> dict:
+def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict, waiting: set[str], environment: str) -> dict:
     """Report native call coverage without prompts. A receipt does not prove conversation storage."""
     trace = spans._ident(32, "t3-trace", session)
     host = spans._ident(16, trace, "host")
     span_ids = [host] if groups else []
-    graph = [f"{host}::\n"] if groups else []
+    graph = [f"{host}:::\n"] if groups else []
     links = 0
     conversations = {}
     for turn, body in groups.items():
@@ -261,7 +265,8 @@ def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict, waiting
             target = export.field(span, "judgment.link.target_span_id")
             links += bool(target)
             parent = host if span is group[-1] else span["parentSpanId"]
-            graph.append(f"{span['spanId']}:{parent}:{target}\n")
+            source = export.field(span, "judgment.link.source_span_id")
+            graph.append(f"{span['spanId']}:{parent}:{target}:{source}\n")
             if export.field(span, "judgment.span_kind") != "llm":
                 continue
             conversation = export.field(span, "gen_ai.conversation.id")
@@ -276,19 +281,22 @@ def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict, waiting
         ids = sorted(row["calls"])
         row["calls"] = len(ids)
         row["span_ids_sha256"] = hashlib.sha256("".join(ids).encode("ascii")).hexdigest()
-    active = []
+    active, held = [], []
     for turn in swarm.turns:
-        if not turn.end:
-            active.append({
-                "driver": turn.driver, "thread": spans._ident(32, "t3-thread", turn.thread),
-                "machine": spans._ident(32, "t3-environment", swarm.machines.get(turn.thread, environment)),
-                "run": spans._ident(32, "t3-run", turn.run), "status": turn.status, "started_at": turn.start,
-                "tools": turn.tool_count, "failed_tools": turn.failed_tools, "last_tool_at": turn.last_tool_at,
-            })
+        if turn.end and export.binding(turn) not in waiting:
+            continue
+        row = {
+            "driver": turn.driver, "thread": spans._ident(32, "t3-thread", turn.thread),
+            "machine": spans._ident(32, "t3-environment", swarm.machines.get(turn.thread, environment)),
+            "run": spans._ident(32, "t3-run", turn.run), "status": turn.status, "started_at": turn.start,
+            "tools": turn.tool_count, "failed_tools": turn.failed_tools, "last_tool_at": turn.last_tool_at,
+        }
+        (held if turn.end else active).append(row)
     return {"trace_id": trace, "session_id": session, "spans": len(span_ids), "links": links,
             "span_ids_sha256": hashlib.sha256("".join(sorted(span_ids)).encode("ascii")).hexdigest(),
             "graph_sha256": hashlib.sha256("".join(sorted(graph)).encode("ascii")).hexdigest(),
-            "completed_turns": len(groups), "awaiting_sender": waiting, "active_tasks": swarm.active_tasks, "open_turns": active,
+            "completed_turns": len(groups), "awaiting_sender": len(held), "held_turns": held,
+            "active_tasks": swarm.active_tasks, "open_turns": active,
             "conversations": conversations}
 
 
@@ -480,7 +488,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
         groups, logs = export.build(home, cwd, session, tree.turns, tree.links + tree.outgoing,
-                                    options, creds, user, environment if distributed or live else "",
+                                    options, creds, user, environment,
                                     page=page_for(environment), verified=frozenset(verified(environment)))
         sessions.update(logs)
         # New text in an open turn cannot change a closed Codex or Claude turn. ACP can append late replies.
@@ -512,10 +520,14 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
             if recover:
                 plan.accepted.update(dict.fromkeys(recover, False))
                 return None, True
-        accepted, deferred, more, waiting = _select_page(groups, swarm, sent, summary) if live else ({}, {}, False, set())
+        unverified = {key for body in groups.values()
+                      for key, match in export.trace_spans(body)[-1].get("nativeReceipts", {}).items() if match is None}
+        if unverified and not live:
+            raise store.Unavailable("T3 cannot confirm which native helper issued this request.")
+        accepted, deferred, more, waiting = _select_page(groups, swarm, sent, summary, unverified) if live else ({}, {}, False, set())
         export.connect(groups, swarm, deferred, sent)
         if summary:
-            print(json.dumps(_progress(session, swarm, groups, sent, len(waiting), environment), sort_keys=True))
+            print(json.dumps(_progress(session, swarm, groups, sent, waiting, environment), sort_keys=True))
             return len(groups), False
         if preview:
             sent.clear()

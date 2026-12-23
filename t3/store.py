@@ -510,9 +510,9 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
         if link.child in launched:
             continue
         # A stop during delegate_task can leave only the task. The remote reader verifies its first run.
-        launch = replace(link, inferred_launch=True) if link.environment else _launch_without_run(db, link)
+        launch = link if link.environment else _launch_without_run(db, link)
         if launch:
-            links.append(launch)
+            links.append(replace(launch, inferred_launch=True))
             launched.add(launch.child)
     # A later queued turn can complete a task after the launch run stopped before provider start.
     for link in links:
@@ -594,7 +594,8 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
     rows = db.execute("""
         SELECT r.thread_id, r.run_id, a.attempt_ordinal, v.provider_turn_id, p.driver,
                json_extract(a.payload_json, '$.nativeThreadId'),
-               json_extract(v.payload_json, '$.nativeTurnRef.nativeId'),
+               CASE WHEN p.driver != 'codex' OR json_extract(v.payload_json, '$.nativeTurnRef.strength') = 'strong'
+                    THEN json_extract(v.payload_json, '$.nativeTurnRef.nativeId') END,
                v.started_at, v.completed_at, v.status, json_extract(r.payload_json, '$.userMessageId'),
                json_extract(r.payload_json, '$.delegatedTaskId'),
                coalesce(json_extract(opening.payload_json, '$.linkedSender.threadId'),
@@ -615,7 +616,6 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
           AND p.owner_node_id IS NULL
           AND json_extract(p.payload_json, '$.nativeThreadRef.strength') = 'strong'
           AND json_extract(p.payload_json, '$.nativeThreadRef.driver') = p.driver
-          AND (p.driver != 'codex' OR json_extract(v.payload_json, '$.nativeTurnRef.strength') = 'strong')
           AND (json_extract(a.payload_json, '$.nativeThreadId') = json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
                OR (p.driver = 'antigravity' AND json_extract(a.payload_json, '$.providerThreadId') = v.provider_thread_id
                    AND json_extract(v.payload_json, '$.nativeTurnRef.nativeId') =

@@ -44,6 +44,11 @@ def _children(output: str, cwd: Path) -> list[str]:
     return children
 
 
+def result_body(output: str) -> str:
+    # ACP puts the duration before the result. Keep that header in the model's history.
+    return output.partition("\n")[2] if output.startswith("Duration: ") else output
+
+
 def _tool_result(call: dict, output: str, step: int, links: list[Link]) -> tuple[str, bool]:
     # A T3 result identifies the native invocation even when ACP omits the tool ID.
     fallback = f"step-{step}"
@@ -127,7 +132,7 @@ def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent 
                 raise Unavailable("Antigravity has no matching result at the tool step.")
             results.remove(number)
             output = ag._GENERIC_META.sub("", result.get("content") or "")
-            body = output.partition("\n")[2] if output.startswith("Duration: ") else output
+            body = result_body(output)
             failed = result.get("status") in ("FAILED", "ERROR", "CANCELED")
             call_id, rejected = _tool_result(call, body, number, [] if failed else links)
             timing = tools.get(call_id)

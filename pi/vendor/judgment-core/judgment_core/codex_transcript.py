@@ -134,19 +134,20 @@ def _root_turn(payload: dict) -> str:
     return str(payload.get("root_turn_id") or attribution.get("root_turn_id") or "")
 
 
-def _turn_rows(rows: list[dict], turn_id: str, prompt: str, root_turn_id: str = "") -> list[dict]:
-    """Rows of one turn. ``task_started`` and ``turn_context`` open it. A resumed or forked rollout holds older turns.
-
-    With ``root_turn_id``, the rows of every turn a child ran for that parent turn. A child given a second task runs it as another turn.
-    """
+def _turn_chunks(rows: list[dict]) -> list[tuple[str, str, list[dict]]]:
     turns: list[tuple[str, str, list[dict]]] = []
     for row in rows:
-        payload = _payload(row)
-        own = str(payload.get("turn_id") or "")
-        if own and (row.get("type") == "turn_context" or payload.get("type") == "task_started") and (not turns or turns[-1][0] != own):
-            turns.append((own, _root_turn(payload), []))
+        own = _turn_marker(row)
+        if own and (not turns or turns[-1][0] != own):
+            turns.append((own, _root_turn(_payload(row)), []))
         if turns:
             turns[-1][2].append(row)
+    return turns
+
+
+def _turn_rows(rows: list[dict], turn_id: str, prompt: str, root_turn_id: str = "") -> list[dict]:
+    """Select one turn or all the child turns that belong to one root turn."""
+    turns = _turn_chunks(rows)
     if not turns:
         if turn_id or root_turn_id:
             return []
@@ -734,6 +735,7 @@ def enrich_codex_events(
     attempts: int = 20,
     pause: float = 0.1,
     parent: dict | None = None,
+    child_threads: dict[str, dict] | None = None,
 ) -> list[dict]:
     if not any(event.get("harness") == "codex" for event in events):
         return events
@@ -776,8 +778,11 @@ def enrich_codex_events(
     for agent_id, mine in children.items():
         stopped = any(event.get("event") == "subagent_end" for event in mine)
         want = sum(1 for event in mine if event.get("event") == "model" and not event.get("is_error"))
-        child_path = _child_path(mine, agent_id, parent_path)
-        child = _read(child_path, "", "", attempts if stopped else 1, pause, want, root_turn_id=turn_id) if child_path else None
+        if child_threads is None:
+            child_path = _child_path(mine, agent_id, parent_path)
+            child = _read(child_path, "", "", attempts if stopped else 1, pause, want, root_turn_id=turn_id) if child_path else None
+        else:
+            child = child_threads[agent_id]
         name = (child["task_name"] if child else "") or names.get(agent_id, "")
         asked = next((str(event["prompt"]) for event in mine if event.get("event") == "subagent_prompt" and event.get("prompt")), "")
         task = (child["task"] if child else "") or asked

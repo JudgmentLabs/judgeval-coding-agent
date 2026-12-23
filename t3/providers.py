@@ -54,6 +54,13 @@ class AgentHistory:
 
 
 @dataclass
+class CodexChild:
+    path: Path
+    rows: list[dict]
+    by_root: dict[str, list[dict]]
+
+
+@dataclass
 class Session:
     """The native agents and earlier requests of one provider session in this export."""
 
@@ -69,6 +76,7 @@ class Session:
     claude_path: Path | None = None
     rows: list[dict] | None = None
     chunks: dict[str, list[dict]] = field(default_factory=dict)
+    codex_children: dict[str, CodexChild] = field(default_factory=dict)
     antigravity: antigravity.Transcript | None = None
     children: dict[str, antigravity.Child] = field(default_factory=dict)
     parent_delivery_ms: dict[int, int] = field(default_factory=dict)
@@ -86,7 +94,10 @@ def _one_path(base: Path, *patterns: str) -> Path:
         raise _MissingTranscript("The native transcript is missing.")
     if len(files) != 1 or base.is_symlink() or not next(iter(files)).is_relative_to(base.resolve()):
         raise Unavailable("The native transcript is missing or ambiguous.")
-    return files.pop()
+    path = files.pop()
+    if not path.stat().st_size:
+        raise _MissingTranscript("The native transcript is empty.")
+    return path
 
 
 def _codex_file(session: str, cwd: Path) -> Path:
@@ -117,13 +128,15 @@ def _codex_child(agent: NativeAgent, turn: Turn, cwd: Path) -> Path:
     return log
 
 
-def _codex_child_turns(rows: list[dict], agent: NativeAgent, turn: Turn, owners: dict) -> dict[str, str]:
-    # Match the first marker for each turn, as the Codex reader does. Ignore copies of parent turns.
+def _codex_child_turns(chunks: list[tuple[str, str, list[dict]]], agent: NativeAgent,
+                       turn: Turn, owners: dict) -> dict[str, str]:
+    # Ignore copies of parent turns before the child starts.
     turns = {}
-    for row in rows:
-        native = codex._turn_marker(row)
-        if native and (turn.thread, turn.session, native) not in owners:
-            turns.setdefault(native, codex._root_turn(row["payload"]))
+    for native, root, _ in chunks:
+        if (turn.thread, turn.session, native) in owners:
+            continue
+        if turns.setdefault(native, root) != root:
+            raise Unavailable("A native Codex turn has two parent turns.")
 
     # T3 can close a task before Codex appends its last turn. A receipt would hide the late calls.
     if any(turn_id not in turns for turn_id in agent.expected_turn_ids):
@@ -137,15 +150,6 @@ def _codex_child_turns(rows: list[dict], agent: NativeAgent, turn: Turn, owners:
                 and agent.status == "completed" and turn.native_turn not in roots):
             raise Unavailable("The Codex rollout is missing the resumed child turn.")
     return turns
-
-
-def _codex_child_rows(log: Path) -> list[dict]:
-    # A fork can copy its parent's earlier turns before its own history starts.
-    rows = records(log)
-    first = codex.rollout_metadata(log).get("subagent_history_start_ordinal")
-    if type(first) is int and first > 0:
-        return [row for row in rows if type(row.get("ordinal")) is int and row["ordinal"] >= first]
-    return rows
 
 
 def _ends_codex_turn(row: dict) -> bool:
@@ -165,7 +169,7 @@ def _codex_child_end(rows: list[dict]) -> dict:
     raise Unavailable("A native Codex turn has no start record.")
 
 
-def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]]:
+def codex_children(turns: list[Turn], cwd: Path, sessions: dict) -> dict[Turn, list[NativeAgent]]:
     # T3 moves a resumed child's task to the latest run. Codex keeps the root turn on each request.
     owners = {(t.thread, t.session, t.native_turn): t for t in turns if t.driver == "codex"}
     children = {turn: [] for turn in owners.values()}
@@ -178,9 +182,16 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
                 if turn.end or agent.end or agent.expected_turn_ids:
                     raise
                 continue
-            rows = _codex_child_rows(log)
+            # Keep the fork prefix for full requests. Only the child's own turns count toward its usage.
+            child = CodexChild(log, records(log), {})
+            sessions[turn.driver, turn.session].codex_children[agent.ref] = child
+            rows = child.rows
+            first = codex.rollout_metadata(log).get("subagent_history_start_ordinal")
+            if type(first) is int and first > 0:
+                rows = [r for r in rows if type(r.get("ordinal")) is int and r["ordinal"] >= first]
             roots = set()
-            for child_turn, root in _codex_child_turns(rows, agent, turn, owners).items():
+            chunks = codex._turn_chunks(rows)
+            for child_turn, root in _codex_child_turns(chunks, agent, turn, owners).items():
                 key = (turn.session, child_turn)
                 if key in claimed:
                     raise Unavailable("Two Codex child logs claim the same turn.")
@@ -188,16 +199,22 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
                 if root and root != child_turn:
                     roots.add(root)
             if not roots:
+                child.by_root[turn.native_turn] = codex._turn_rows(rows, "", "", turn.native_turn)
                 children[turn].append(agent)
                 continue
+            for native, root, chunk in chunks:
+                if root in roots and native != root:
+                    child.by_root.setdefault(root, []).extend(chunk)
             for root in roots:
                 owner = owners.get((turn.thread, turn.session, root))
                 if not owner:
                     raise Unavailable("A native Codex task has no matching parent turn.")
                 if not owner.end:
                     continue
+                if (owner.worktree or cwd) != (turn.worktree or cwd):
+                    raise Unavailable("The Codex rollout belongs to another workspace.")
                 # Use the same Codex timestamps before and after T3 moves the task to a later run.
-                chunk = codex._turn_rows(rows, "", "", root)
+                chunk = child.by_root.get(root)
                 if not chunk:
                     raise Unavailable("A native Codex turn has no matching requests.")
                 end = _codex_child_end(chunk)
@@ -247,8 +264,17 @@ def _codex_attempts(rows: list[dict], seed: dict, status: str):
         raise Unavailable("The Codex rollout has no completion record yet.")
 
 
-def _codex_events(seed: dict, path: Path, turn: Turn, cwd: Path, session: Session, compact: bool) -> list[dict]:
-    logs = {agent: _codex_child(agent, turn, cwd) for agent in turn.agents}
+def _codex_events(seed: dict, path: Path, turn: Turn, session: Session, compact: bool) -> list[dict]:
+    logs = {}
+    chunks = {}
+    child_threads = {}
+    for agent in turn.agents:
+        child = session.codex_children[agent.ref]
+        logs[agent] = child.path
+        chunks[agent] = child.by_root[turn.native_turn]
+        source = child.rows[:1] + chunks[agent] if compact else child.rows
+        identity = agent.ref.rsplit(":", 1)[-1]
+        child_threads[identity] = codex.read_thread(child.path, root_turn_id=turn.native_turn, rows=source)
     if session.rows is None:
         session.rows = records(path)
         current = None
@@ -275,7 +301,8 @@ def _codex_events(seed: dict, path: Path, turn: Turn, cwd: Path, session: Sessio
             start.update(turn_origin="compaction", prompt=turn.opening_prompt or "")
     elif turn.compacted:
         raise Unavailable("The Codex rollout has no compaction record yet.")
-    prepared = codex.enrich_codex_events([start, *attempts, *_native_events(seed, logs)], attempts=1, parent=thread)
+    prepared = codex.enrich_codex_events([start, *attempts, *_native_events(seed, logs, chunks)], attempts=1,
+                                         parent=thread, child_threads=child_threads)
     interrupted = {}
     for event in prepared:
         if event["event"] != "model":
@@ -459,7 +486,7 @@ def _claude_children(session: Session, turns: list[Turn], cwd: Path) -> None:
         session.claude_rows[child] = rows
 
 
-def _native_events(seed: dict, logs: dict[NativeAgent, Path]) -> list[dict]:
+def _native_events(seed: dict, logs: dict[NativeAgent, Path], chunks: dict | None = None) -> list[dict]:
     events = []
     for agent, log in logs.items():
         # The Codex reference is the spawn call and the child ID. Claude stores the child ID alone.
@@ -468,9 +495,8 @@ def _native_events(seed: dict, logs: dict[NativeAgent, Path]) -> list[dict]:
         event = dict(seed, agent_id=child, parent_agent_id=parent, agent_transcript_path=str(log))
         start = dict(event, event="subagent_start", ts=milliseconds(agent.start))
         events.append(start)
-        if seed["harness"] == "codex":
-            rows = codex._turn_rows(_codex_child_rows(log), "", "", seed["turn_id"])
-            events.extend(_codex_attempts(rows, start, agent.status))
+        if chunks is not None:
+            events.extend(_codex_attempts(chunks[agent], start, agent.status))
         if agent.end:
             events.append(dict(event, event="subagent_end", ts=milliseconds(agent.end),
                                is_error=agent.status not in ("completed", "idle")))
@@ -581,7 +607,7 @@ def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session:
     if turn.driver == "codex":
         path = _codex_file(turn.session, cwd)
         seed.update(harness="codex", transcript_path=str(path))
-        prepared = _codex_events(seed, path, turn, cwd, session, compact)
+        prepared = _codex_events(seed, path, turn, session, compact)
     elif turn.driver == "claudeAgent":
         prepared = _claude_events(turn, seed, cwd, session, compact)
     elif turn.driver == "antigravity":

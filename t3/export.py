@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from collections import defaultdict, deque
@@ -119,15 +120,24 @@ def _host_span(group: list[dict], name: str, identity: str, start: str, end: str
     return span
 
 
-def _native_results(output, wrapped: bool) -> list[dict]:
-    # Codex prefixes native results with an execution header. An exec wrapper can print several receipts.
+def _native_results(output, wrapped: bool) -> Iterator[dict]:
     if isinstance(output, str):
         output = re.sub(r"^(?:Script completed\n)?Wall time:? [0-9.]+ seconds\nOutput:\n", "", output)
-        if wrapped and "\n" in output and not output.strip().startswith("["):
-            records = [tool_receipt(line) for line in output.splitlines() if line.startswith("{") and line.endswith("}")]
-            if records:
-                return records
-    return [tool_receipt(output)]
+    if not wrapped or not isinstance(output, str):
+        yield tool_receipt(output)
+        return
+    # Codex can join adjacent text blocks without a separator. Read complete JSON values only.
+    decoder = json.JSONDecoder()
+    start = re.compile(r"[\[{]")
+    position = 0
+    while match := start.search(output, position):
+        try:
+            value, position = decoder.raw_decode(output, match.start())
+        except (ValueError, RecursionError):
+            break
+        for item in value if isinstance(value, list) else [value]:
+            if isinstance(item, dict):
+                yield item.get("structuredContent") if isinstance(item.get("structuredContent"), dict) else item
 
 
 def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
@@ -148,28 +158,38 @@ def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
         name = T3_TOOLS.get(tool, tool)
         if name == "tool_call" and tool in T3_TOOLS and isinstance(event.get("tool_input"), dict):
             name = event["tool_input"].get("name")
-        wrapped = turn.driver == "codex" and name in ("exec", "wait")
-        if wrapped and not helpers:
-            continue
+        wrapped = helpers and turn.driver == "codex" and name in ("exec", "wait")
         if not wrapped and name not in ("delegate_task", *SEND_TOOLS):
             continue
-        for result in _native_results(event.get("tool_output"), wrapped):
+        output = event.get("tool_output")
+        if turn.driver == "antigravity" and isinstance(output, str):
+            output = antigravity.result_body(output)
+        for result in _native_results(output, wrapped):
             if wrapped:
                 name = "t3_thread_send" if result.get("messageId") else "delegate_task"
             for link in missing:
-                # A status query can echo a task ID. Require the child on a wrapped launch.
-                if wrapped and not link.message and not (result.get("childThreadId") or result.get("remoteChild")):
-                    continue
+                if wrapped:
+                    # An unrelated command is not evidence. A later status query can echo the task ID.
+                    if link.message:
+                        if result.get("messageId") != link.message:
+                            continue
+                    elif not link.task or result.get("taskId") != link.task:
+                        continue
+                    if link.end and event.get("start_ts", event["ts"]) > milliseconds(link.end):
+                        continue
+                    if not link.message and not (result.get("childThreadId") or result.get("remoteChild")):
+                        if event.get("agent_id"):
+                            unverified.add(link)
+                        continue
                 if link.matches_receipt(name, result):
                     candidates[link].append((event, wrapped))
                     break
-            else:
-                if event.get("agent_id"):
-                    unverified.update(("delegate_task", *SEND_TOOLS) if wrapped else (name,))
+                if not wrapped and event.get("agent_id") and not result and bool(link.message) == (name in SEND_TOOLS):
+                    unverified.add(link)
     calls = {}
     for link in missing:
         matches = candidates[link]
-        key = _delivery_id(link)
+        key = delivery_id(link)
         if matches:
             # Native events are grouped by agent. An idempotent retry must not take the first caller's link.
             first, wrapped = min(matches, key=lambda m: m[0].get("start_ts", m[0]["ts"]))
@@ -178,12 +198,12 @@ def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
                 calls[key] = None
             else:
                 calls[key] = [first.get("tool_call_id"), first.get("agent_id") or turn.session, wrapped]
-        elif unverified.intersection(SEND_TOOLS if link.message else ("delegate_task",)):
+        elif link in unverified and not link.inferred_launch:
             calls[key] = None
     return calls
 
 
-def _delivery_id(link: Link) -> str:
+def delivery_id(link: Link) -> str:
     if link.message:
         return spans._ident(32, "t3-message", link.message)
     return spans._ident(32, "t3-task", link.task)
@@ -198,7 +218,7 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
     verified = source_turn[-1].get("nativeReceipts", {}) if source_turn else {}
     match = verified.get(message or task, (link.call_id, None, False))
     if match is None:
-        raise Unavailable("T3 cannot confirm which native helper issued this request.")
+        return
     call_id, agent, wrapped = match
     source = next((s for s in source_turn if agent and field(s, "judgment.agent_id") == agent
                    and field(s, "judgment.span_kind") == "agent"), None)
@@ -487,12 +507,12 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     logs = {}
     preview = page is not None and page.preview
     if verified:
-        links = [replace(link, call_id=None) if link.call_id and _delivery_id(link) in verified else link for link in links]
+        links = [replace(link, call_id=None) if link.call_id and delivery_id(link) in verified else link for link in links]
     # A resume moves the native task to the open turn. Earlier calls still belong to the closed turns.
     closed = {(t.driver, t.session) for t in turns if t.end}
     turns = [t for t in turns if (t.driver, t.session) in closed]
-    children = providers.codex_children(turns, cwd)
     sessions = defaultdict(providers.Session)
+    children = providers.codex_children(turns, cwd, sessions)
     claude_turns = defaultdict(list)
     for turn in turns:
         if turn.driver == "claudeAgent":
