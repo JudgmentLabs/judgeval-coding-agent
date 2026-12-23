@@ -211,6 +211,23 @@ def _receipt(folder: Path, turn: store.Turn) -> Path:
     return folder / spans._ident(32, turn.driver, turn.session, turn.native_turn)
 
 
+def _reserve_revision(checkpoint: Path, saved: dict, group: list[dict], size: int) -> int:
+    # A lost acknowledgment can leave an older task status in Judgment. Only identical updates can reuse a revision.
+    updates = [span for span in group if export.field(span, "judgment.span_kind") in ("agent", "tool", "span")]
+    digest = hashlib.sha256()
+    for span in updates:
+        digest.update(json.dumps(span, sort_keys=True).encode())
+    attempt = digest.hexdigest()
+    revision = saved.get("revision", 0)
+    if saved.get("attempt") != attempt:
+        # Older releases use the span count.
+        revision = max(size, revision + 1)
+        flush._private_write(checkpoint, json.dumps(dict(saved, revision=revision, attempt=attempt)))
+    for span in updates:
+        span["attributes"].append(spans._attr("judgment.update_id", revision))
+    return revision
+
+
 def _rules(options: dict) -> str:
     return spans._ident(32, "t3-rules", json.dumps([options, redact.rules()], sort_keys=True))
 
@@ -365,11 +382,8 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
             for body in groups.values() for s in export.trace_spans(body)
             if export.field(s, "judgment.span_kind") == "llm"
         }
-        # Older releases use the span count. A link update can keep that count unchanged.
-        size = sum(len(export.trace_spans(body)) for body in groups.values())
-        revision = max(size, saved.get("revision", 0) + 1)
         payload = export.thread_trace(groups, set(pending), unchanged, coordinator=root, active=active,
-                                      environment=options["environment"], revision=revision)
+                                      environment=options["environment"])
         group = export.trace_spans(payload)
         calls = sum(export.field(s, "judgment.span_kind") == "llm" for s in group)
         if _settings(cwd, preview) != (options, creds):
@@ -378,6 +392,8 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
         if not preview:
             if not label.exists():
                 flush._private_write(label, export.field(group[-1], "judgment.customer_user_id"))
+            size = sum(len(export.trace_spans(body)) for body in groups.values())
+            revision = _reserve_revision(checkpoint, saved, group, size)
             _send(folder, payload, creds)
             for turn, record in pending.items():
                 flush._private_write(receipts[turn], record)

@@ -204,7 +204,7 @@ def _attribute_calls(group: list[dict]) -> None:
 
 
 def thread_trace(turns: dict[Turn, dict], pending: set[Turn], unchanged: set[str], *,
-                 coordinator: str, active: bool, environment: str, revision: int) -> dict:
+                 coordinator: str, active: bool, environment: str) -> dict:
     """Send new calls and refresh the spans that contain them."""
     groups = {turn: trace_spans(body) for turn, body in turns.items()}
     if len({s["spanId"] for group in groups.values() for s in group}) != sum(map(len, groups.values())):
@@ -222,7 +222,6 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn], unchanged: set[str
             ("judgment.input", field(closed[0], "judgment.input") if closed else None),
             ("judgment.output", field(closed[-1], "judgment.output") if closed else None),
             ("agent.t3.snapshot", "partial" if active else None),
-            ("judgment.update_id", revision),
         ]),
     )
     # T3 can finish a launch before the child returns. Keep the actual tool and agent intervals.
@@ -236,8 +235,6 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn], unchanged: set[str
                     continue
                 if span.get("summaryOnly"):
                     raise Unavailable("A previously accepted model call has no matching receipt.")
-                if field(span, "judgment.span_kind") in ("agent", "tool", "span"):
-                    span["attributes"].append(spans._attr("judgment.update_id", revision))
                 additions.append(span)
     spans._contain([group[-1] for group in groups.values()] + [host])
     # A remote child can finish before the first local turn. Its fragment has no resource.

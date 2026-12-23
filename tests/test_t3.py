@@ -1112,6 +1112,21 @@ class T3Test(unittest.TestCase):
         self.assertEqual(roots(self.sink.spans())[1], rejected)
         self.assertEqual(len(roots(self.sink.spans())), 2)
 
+    def test_live_retry_increases_the_version_when_the_task_status_changes(self):
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE thread_id='review'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=NULL, status='running'")
+        self.sink.status = 400
+        self.assertIn("400", self.trace("--live", success=False))
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=?, status='failed'", (END,))
+        self.sink.status = 200
+        self.trace("--live")
+        before, after = [s for s in self.sink.spans() if s["name"] == "delegate_task"]
+        self.assertEqual(before["spanId"], after["spanId"])
+        self.assertEqual(attrs(before)["agent.t3.task_status"], "running")
+        self.assertEqual(attrs(after)["agent.t3.task_status"], "failed")
+        self.assertGreater(int(attrs(after)["judgment.update_id"]), int(attrs(before)["judgment.update_id"]))
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_watcher_keeps_the_start_time_when_the_database_is_locked(self):
         self.db.commit()
         with ExitStack() as stack:
