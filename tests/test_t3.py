@@ -767,6 +767,24 @@ class T3Test(unittest.TestCase):
             dict(rows[3], payload={"type": "custom_tool_call_output", "call_id": "script", "output": "Done"}),
         ]
         write_log(log, rows)
+        return log
+
+    def test_an_unanswered_codex_script_can_own_a_later_launch(self):
+        log = self.run_helper_script()
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        del rows[4]
+        write_log(log, rows)
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.nativeItemRef.strength','weak','$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""",
+                        (iso(START + 1000), iso(START + 1500)))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.trace("--live")
+        self.assertNotIn("Review this", self.sink.text())
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE type='dynamic_tool'""")
+        self.trace("--live")
+        review, = [s for s in agents(self.sink.spans()) if attrs(s).get("judgment.agent_id") == "review"]
+        self.assertEqual(attrs(review)["judgment.parent_agent_id"], "main")
 
     def test_a_launch_canceled_before_start_needs_no_helper_receipt(self):
         self.thread("late", "codex", "main")
@@ -2243,13 +2261,43 @@ class T3Test(unittest.TestCase):
 
     def test_a_background_claude_helper_can_send_during_its_parents_next_turn(self):
         self.background_claude_send()
+        self.check_pending_claude_send()
+
+    def test_an_interrupted_claude_helper_can_send_before_its_result(self):
+        self.background_claude_send()
+        child = self.claude.parent / "review/subagents/agent-helper.jsonl"
+        rows = [json.loads(line) for line in child.read_text().splitlines()]
+        write_log(child, rows[:2] + rows[4:])
+        self.check_pending_claude_send()
+
+    def check_pending_claude_send(self):
         self.trace("--live")
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.assertEqual(sum(s["name"] == "gemini-4-carbon-high" for s in self.sink.spans()), 1)
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
             WHERE thread_id='review' AND type='dynamic_tool'""")
         self.trace("--live")
         calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, "helper"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_recorded_send_waits_for_the_helper_without_losing_its_span(self):
+        self.background_claude_send()
+        self.db.commit()
+        with mock.patch.dict(os.environ, self.box.env, clear=True), \
+                mock.patch.object(cli.export, "_native_receipts", return_value={}):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False, live=True)
+        original, = [s for s in self.sink.spans() if s["name"] == "T3 send"]
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_link"], 1)
+        self.trace("--live")
+        self.assertIn("No new turns", self.trace("--live"))
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.assertIn("model calls 0", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        send = latest[original["spanId"]]
+        self.assertEqual(attrs(latest[send["parentSpanId"]])["judgment.agent_id"], "helper")
+        self.assertEqual(attrs(latest[attrs(send)["judgment.link.target_span_id"]])["judgment.link.source_span_id"], send["spanId"])
         self.assertIn("No new turns", self.trace("--live"))
 
     def export_without_native_receipts(self, driver, session, turn):
@@ -2512,6 +2560,24 @@ class T3Test(unittest.TestCase):
         call, = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
                  and attrs(s)["gen_ai.conversation.id"] == "worker"]
         self.assertEqual(call["judgment.parent_agent_id"], child)
+
+    def test_an_antigravity_child_can_launch_a_worker_before_the_result(self):
+        child = self.resumed_antigravity_child()
+        self.antigravity_log(child, [
+            notice("boss", "Count"), response("", {"name": "mcp_t3-code_delegate_task", "args": {"task": "Do work"}}),
+            notice("boss", "Resume"), response("17"),
+        ])
+        self.thread("worker", "antigravity", "boss")
+        self.turn("worker", "antigravity", "worker:turn:1")
+        self.launch("boss", "worker", "work")
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,'$.nativeItemRef')
+            WHERE thread_id='boss' AND type='dynamic_tool'""")
+        self.antigravity_log("worker", [request("Do work"), response("42")])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='boss2'")
+        report = json.loads(self.trace("--live", "--dry-run", thread="boss"))
+        self.assertEqual(report["awaiting_sender"], 1)
+        self.trace("--live", thread="boss")
+        self.assertNotIn("worker", [attrs(s).get("gen_ai.conversation.id") for s in self.sink.spans()])
 
     def test_antigravity_child_can_resume_after_a_tool_request_without_a_result(self):
         child = self.resumed_antigravity_child()

@@ -186,9 +186,34 @@ class _Command:
         return self.name in ("exec", "wait")
 
 
-def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]:
+def _command_tools(events: list[dict], driver: str) -> Iterator[dict]:
+    """Include interrupted helper requests in attribution without adding tool results to the trace."""
+    unfinished = set()
     for event in events:
-        if event["event"] != "tool" or event.get("is_error"):
+        agent = event.get("agent_id")
+        if event["event"] == "tool":
+            # Codex emits a tool with an empty output even when the rollout has no result.
+            if (agent, event.get("tool_call_id")) in unfinished:
+                yield dict(event, end_ts=None)
+            else:
+                yield event
+        elif agent and driver == "antigravity" and event["event"] == "tool_start" and "native_interval" in event:
+            yield event
+        elif agent and driver != "antigravity" and event["event"] == "model" and event.get("tool_calls"):
+            answered = {r["id"] for r in event.get("tool_results", [])}
+            for call in event["tool_calls"]:
+                if call["id"] in answered:
+                    continue
+                if driver == "codex":
+                    unfinished.add((agent, call["id"]))
+                else:
+                    yield dict(agent_id=agent, tool_name=call["name"], tool_call_id=call["id"],
+                               tool_input=call.get("arguments"), ts=event.get("end_ts") or event["ts"], end_ts=None)
+
+
+def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]:
+    for event in _command_tools(events, turn.driver):
+        if event.get("is_error"):
             continue
         tool = event.get("tool_name")
         name = T3_TOOLS.get(tool, tool)
@@ -275,8 +300,8 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
             owner = codex_owners[native]
             calls[key] = [owner, link.call_id, link.native_sender] if owner else None
             continue
-        if link.call_id and any(c.call == link.call_id and (not link.native_sender or c.agent == link.native_sender)
-                                for c in commands):
+        if link.call_id and any(c.call == link.call_id and c.end is not None
+                                and (not link.native_sender or c.agent == link.native_sender) for c in commands):
             continue
         matches = []
         sender_turns = set()
@@ -485,6 +510,7 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
     tasks = {}
     openings = set()
     peer_sources = {}
+    transfers = {}
     for link, children, arrival in deliveries(tree):
         if link.message and (not link.provider_turn or link.awaiting_recipient):
             pending_links += 1
@@ -510,7 +536,18 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
         verified = source[-1].get("nativeReceipts", {}) if source else {}
         key = delivery_id(link)
         if key in verified:
+            name = "T3 send" if link.message else "T3 delegation"
+            host = spans._ident(16, source[-1]["traceId"], name, key)
+            published = sent.get(parent, {})
             if verified[key] is None:
+                # An older exporter could assign this command to the projected turn.
+                if host in published and link.start and link.end:
+                    saved = _host_span(source, name, key, link.start, link.end, link.status)
+                    saved["pendingSource"] = True
+                if link.call_id and published:
+                    for span in source:
+                        if span["spanId"] in published and field(span, "gen_ai.tool.call.id") == link.call_id:
+                            span["pendingSource"] = True
                 if link.transport == "steered" and arrival in groups:
                     # A message inside a turn can arrive before the helper's receipt.
                     target = _steered_message(link, groups[arrival])
@@ -532,8 +569,11 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
             issuer = by_turn.get(provider_turn)
             if not issuer or issuer.thread != parent.thread or issuer.session != parent.session:
                 raise Unavailable("A T3 command belongs to another provider session.")
-            # A policy-only receipt on the projected turn can own an old host link for this helper.
-            if previous != {}:
+            if issuer != parent and host in published:
+                # Keep the host ID when the actual helper belongs to an earlier turn.
+                transfers[parent, host] = issuer
+            elif previous != {}:
+                # A policy-only receipt on the projected turn can own an old host link for this helper.
                 previous = sent.get(issuer)
             parent = issuer
             link = replace(link, call_id=call, native_sender=agent)
@@ -545,6 +585,10 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
         # Previews and uploads must both account for the spans in the last accepted graph.
         if previous := sent.get(turn):
             missing = previous.keys() - {s["spanId"] for s in group}
+            for key in list(missing):
+                owner = transfers.get((turn, key))
+                if owner in groups and any(s["spanId"] == key for s in groups[owner]):
+                    missing.remove(key)
             if missing:
                 raise Unavailable(f"An exported turn lost a recorded span. Check span {min(missing)}.")
         root = group[-1]
