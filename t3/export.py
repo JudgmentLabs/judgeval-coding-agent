@@ -12,6 +12,7 @@ from pathlib import Path
 
 from judgment_core import __version__, flush, redact, spans
 from judgment_core.assemble import turn_key
+from judgment_core.codex_transcript import running_cell
 from judgment_core.messages import text_message
 from t3 import antigravity, providers
 from t3.store import SEND_TOOLS, STOPPED, T3_TOOLS, Link, Tree, Turn, Unavailable, milliseconds, tool_receipt
@@ -141,91 +142,129 @@ def _native_results(output, wrapped: bool) -> Iterator[dict]:
             break
         for item in value if isinstance(value, list) else [value]:
             if isinstance(item, dict):
-                yield tool_receipt(item)
+                # An exec can also print unrelated MCP responses with several independent text blocks.
+                try:
+                    yield tool_receipt(item.get("text") if item.get("type") == "text" else item)
+                except Unavailable:
+                    continue
 
 
-def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
-    # A strong T3 ID can name a command inside a wrapper. Verify the native owner before redaction.
-    own = [link for link in links if link.provider_turn == turn.provider_turn]
-    if not own:
-        return {}
-    tools = [e for e in events if e["event"] == "tool" and not e.get("is_error")]
-    bound = {e["tool_call_id"] for e in tools if e.get("tool_call_id")}
-    missing = [link for link in own if link.call_id not in bound]
-    if not missing:
-        return {}
-    codex_helpers = turn.driver == "codex" and any(e.get("agent_id") for e in tools)
-    scripts = {(e.get("agent_id"), e["tool_call_id"]): e for e in tools
-               if e.get("tool_name") == "exec" and e.get("tool_call_id")}
-    candidates = defaultdict(list)
-    unverified = set()
-    for event in tools:
+@dataclass
+class _Command:
+    """Only the fields needed to identify a T3 delivery. A later wait can complete a script."""
+
+    turn: str
+    name: str
+    call: str | None
+    agent: str | None
+    start: int
+    end: int | None
+    results: list[dict]
+
+    @property
+    def wrapped(self) -> bool:
+        return self.name in ("exec", "wait")
+
+
+def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]:
+    for event in events:
+        if event["event"] != "tool" or event.get("is_error"):
+            continue
         tool = event.get("tool_name")
         name = T3_TOOLS.get(tool, tool)
-        if name == "tool_call" and tool in T3_TOOLS and isinstance(event.get("tool_input"), dict):
-            name = event["tool_input"].get("name")
-        wrapped = codex_helpers and name in ("exec", "wait")
+        args = event.get("tool_input")
+        if name == "tool_call" and tool in T3_TOOLS and isinstance(args, dict):
+            name = args.get("name")
+        wrapped = turn.driver == "codex" and name in ("exec", "wait")
         if not wrapped and name not in ("delegate_task", *SEND_TOOLS):
             continue
-        if wrapped:
-            # A wait can collect a receipt after the T3 command ends. Use its original script's start.
-            script = scripts.get((event.get("agent_id"), event.get("exec_call_id")))
-            if script:
-                event = dict(event, start_ts=script.get("start_ts", script["ts"]))
-            if event.get("agent_id"):
-                start = event.get("start_ts", event["ts"])
-                end = event.get("end_ts", event["ts"])
-                # An interrupted launch can leave a task without a completed T3 command.
-                # In that case, only a matching receipt implicates the helper.
-                unverified.update(link for link in missing
-                                  if not link.inferred_launch and (not link.end or start <= milliseconds(link.end))
-                                  and (not link.start or end >= milliseconds(link.start)))
+        agent = event.get("agent_id")
         output = event.get("tool_output")
         if turn.driver == "antigravity" and isinstance(output, str):
             output = antigravity.result_body(output)
+        command = _Command(turn.provider_turn, name, event.get("tool_call_id"), agent, event.get("start_ts", event["ts"]),
+                           event.get("end_ts", event["ts"]), [])
+        if wrapped:
+            # An exec can yield more than once. A later turn can collect its receipt.
+            if name == "wait" and isinstance(args, dict):
+                command = cells.pop((turn.session, agent, str(args.get("cell_id"))), command)
+                command.end = event.get("end_ts", event["ts"])
+            cell = running_cell(output) if isinstance(output, str) else None
+            if cell:
+                command.end = None
+                cells[turn.session, agent, cell] = command
         for result in _native_results(output, wrapped):
-            if wrapped:
-                name = "t3_thread_send" if result.get("messageId") else "delegate_task"
-            for link in missing:
-                if wrapped:
-                    # An unrelated command is not evidence. A later status query can echo the task ID.
-                    if link.message:
-                        if result.get("messageId") != link.message:
-                            continue
-                    elif not link.task or result.get("taskId") != link.task:
-                        continue
-                    if link.end and event.get("start_ts", event["ts"]) > milliseconds(link.end):
-                        continue
+            if isinstance(result.get("messageId") or result.get("taskId"), str):
+                command.results.append({k: result[k] for k in ("taskId", "childThreadId", "childRunId", "remoteChild",
+                                                               "threadId", "messageId") if k in result})
+        yield command
+
+
+def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], helpers: dict) -> dict:
+    calls = {}
+    if turn.driver == "antigravity":
+        # ACP can publish a step before T3 records the corresponding command.
+        for command in commands:
+            if command.call and command.call.startswith("step-"):
+                for result in command.results:
+                    key = _delivery_id(result.get("messageId"), result.get("taskId"))
+                    calls.setdefault(key, [command.turn, command.call, command.agent or turn.session])
+    direct_launch = any(c.name == "delegate_task" and not c.agent for c in commands)
+    for link in links:
+        key = delivery_id(link)
+        calls.pop(key, None)
+        if link.call_id and any(c.call == link.call_id and (not link.native_sender or c.agent == link.native_sender)
+                                for c in commands):
+            continue
+        matches = []
+        unverified = False
+        # T3 can assign a background command to a newer parent turn. Require a matching native receipt.
+        other = [c for c in helpers.get((turn.thread, turn.session, key), ()) if c.turn != turn.provider_turn
+                 and (c.end is None or not link.start or c.end >= milliseconds(link.start))]
+        for command in [*commands, *other]:
+            if link.native_sender and command.agent != link.native_sender:
+                continue
+            if command.wrapped:
+                # A later status query can echo a task ID. Only the original command owns the link.
+                if link.end and command.start > milliseconds(link.end):
+                    continue
+                overlap = command.end is None or not link.start or command.end >= milliseconds(link.start)
+                if command.agent and overlap and not (link.inferred_launch and direct_launch):
+                    unverified = True
+            elif command.agent and not command.results and bool(link.message) == (command.name in SEND_TOOLS):
+                unverified = True
+            for result in command.results:
+                name = command.name
+                if command.wrapped:
+                    name = "t3_thread_send" if result.get("messageId") else "delegate_task"
                     if not link.message and not (result.get("childThreadId") or result.get("remoteChild")):
-                        if event.get("agent_id"):
-                            unverified.add(link)
+                        if command.agent and link.task and result.get("taskId") == link.task:
+                            unverified = True
                         continue
                 if link.matches_receipt(name, result):
-                    candidates[link].append((event, wrapped))
+                    matches.append(command)
                     break
-                if not wrapped and event.get("agent_id") and not result and bool(link.message) == (name in SEND_TOOLS):
-                    unverified.add(link)
-    calls = {}
-    for link in missing:
-        matches = candidates[link]
-        key = delivery_id(link)
         if matches:
-            # Native events are grouped by agent. An idempotent retry must not take the first caller's link.
-            first, wrapped = min(matches, key=lambda m: m[0].get("start_ts", m[0]["ts"]))
-            if any(e.get("agent_id") != first.get("agent_id") and
-                   e.get("start_ts", e["ts"]) <= first.get("end_ts", first["ts"]) for e, _ in matches):
+            first = min(matches, key=lambda c: c.start)
+            if any(c.agent != first.agent and (first.end is None or c.start <= first.end) for c in matches):
                 calls[key] = None
             else:
-                calls[key] = [first.get("tool_call_id"), first.get("agent_id") or turn.session, wrapped]
-        elif link in unverified:
+                calls[key] = [first.turn, None if first.wrapped else first.call, first.agent or turn.session]
+        elif link.native_sender:
+            # T3 records the command on its native child thread even when exec prints no result.
+            calls[key] = ([turn.provider_turn, link.call_id, link.native_sender]
+                          if any(c.agent == link.native_sender for c in commands) else None)
+        elif unverified:
             calls[key] = None
     return calls
 
 
+def _delivery_id(message: str | None, task: str) -> str:
+    return spans._ident(32, "t3-message", message) if message else spans._ident(32, "t3-task", task)
+
+
 def delivery_id(link: Link) -> str:
-    if link.message:
-        return spans._ident(32, "t3-message", link.message)
-    return spans._ident(32, "t3-task", link.task)
+    return _delivery_id(link.message, link.task)
 
 
 def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None, owner: str,
@@ -234,14 +273,10 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
     message = spans._ident(32, "t3-message", link.message) if link.message else None
     source_turn = parent or deferred
     name = "T3 send" if message else "T3 delegation"
-    verified = source_turn[-1].get("nativeReceipts", {}) if source_turn else {}
-    match = verified.get(message or task, (link.call_id, None, False))
-    if match is None:
-        return
-    call_id, agent, wrapped = match
+    call_id, agent = link.call_id, link.native_sender
     source = next((s for s in source_turn if agent and field(s, "judgment.agent_id") == agent
                    and field(s, "judgment.span_kind") == "agent"), None)
-    if agent and not source:
+    if agent and source_turn and not source:
         raise Unavailable("T3 cannot verify the native owner of a command.")
     matches = [s for s in source_turn if call_id and field(s, "gen_ai.tool.call.id") == call_id
                and (not source or s["parentSpanId"] == source["spanId"])]
@@ -250,10 +285,10 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
     invocation = matches[0] if matches else None
     if invocation:
         source = next(s for s in source_turn if s["spanId"] == invocation["parentSpanId"])
+        # One wrapper can run multiple commands. Keep a separate host span for each delivery.
         if field(source_turn[-1], "agent.harness") == "codex" and field(invocation, "gen_ai.tool.name") in ("exec", "wait"):
-            wrapped = True
-    # One wrapper can run multiple commands. Keep a separate host span for each delivery.
-    if wrapped or (previous and spans._ident(16, source_turn[-1]["traceId"], name, message or task) in previous):
+            invocation = None
+    if previous and spans._ident(16, source_turn[-1]["traceId"], name, message or task) in previous:
         invocation = None
     if not invocation and parent and link.end:
         outcome = link.transport if arrival and link.transport else link.status
@@ -334,6 +369,18 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
                 raise Unavailable("Two T3 tasks claim the same run.")
         if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
+        source = groups.get(parent) or deferred.get(parent)
+        verified = source[-1].get("nativeReceipts", {}) if source else {}
+        key = delivery_id(link)
+        if key in verified:
+            if verified[key] is None:
+                continue
+            provider_turn, call, agent = verified[key]
+            issuer = by_turn.get(provider_turn)
+            if not issuer or issuer.thread != parent.thread or issuer.session != parent.session:
+                raise Unavailable("A T3 command belongs to another provider session.")
+            parent = issuer
+            link = replace(link, call_id=call, native_sender=agent)
         _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival),
               parent.session, deferred.get(parent, []), sent.get(parent, {}))
     for turn, group in groups.items():
@@ -532,6 +579,11 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     turns = [t for t in turns if (t.driver, t.session) in closed]
     sessions = defaultdict(providers.Session)
     children = providers.codex_children(turns, cwd, sessions)
+    by_turn = defaultdict(list)
+    for link in links:
+        by_turn[link.provider_turn].append(link)
+    commands = {}
+    cells = {}
     claude_turns = defaultdict(list)
     for turn in turns:
         if turn.driver == "claudeAgent":
@@ -553,7 +605,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         compact = preview or deferred or (summary and previous)
         events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
                                   links, session_state, compact=compact)
-        receipts = _native_receipts(events, turn, links)
+        if turn.driver == "antigravity" or turn.provider_turn in by_turn or cells or native.agents:
+            commands[turn] = list(_commands(events, turn, cells))
         compaction_usage = events[0].pop("compaction_usage", [])
         compacted = events[0].get("turn_origin") == "compaction"
         if page or turn.driver == "antigravity":
@@ -597,8 +650,6 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             raise Unavailable("The native turn has no usable spans.")
         replay["hidden_calls"] = redact.hidden_calls(events)
         group = trace_spans(built.payload)
-        if receipts:
-            group[-1]["nativeReceipts"] = receipts
         if audit is not None and not summary:
             spans._apply_redaction(edit_inputs(group) if packer else group, group[-1], audit)
         _annotate_agents(group, events, session_state)
@@ -646,6 +697,17 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             elif previous is None:
                 page.remaining -= packer.packed_input_bytes + sum(len(field(s, "judgment.input").encode()) for s in group)
         result[turn] = built.payload
+    helpers = defaultdict(list)
+    for turn, tools in commands.items():
+        for command in tools:
+            if turn.driver == "codex" and command.agent and command.turn == turn.provider_turn:
+                for receipt in command.results:
+                    key = _delivery_id(receipt.get("messageId"), receipt.get("taskId"))
+                    helpers[turn.thread, turn.session, key].append(command)
+    for turn, tools in commands.items():
+        receipts = _native_receipts(tools, turn, by_turn[turn.provider_turn], helpers)
+        if receipts:
+            trace_spans(result[turn])[-1]["nativeReceipts"] = receipts
     # T3 moves an interrupted helper to the open turn that resumed it.
     for turn in turns:
         if not turn.end:
@@ -658,4 +720,6 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         if state.pending_tools:
             raise Unavailable("The native log has no final response after a tool request yet.")
         logs.update((child, task.path) for child, task in state.children.items())
+        logs.update((ref.rsplit(":", 1)[-1], child.path) for ref, child in state.codex_children.items())
+        logs.update((agent.ref, path) for agent, path in state.claude_logs.items())
     return result, logs

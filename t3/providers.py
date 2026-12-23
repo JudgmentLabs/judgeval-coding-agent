@@ -469,6 +469,10 @@ def _claude_children(session: Session, turns: list[Turn], cwd: Path) -> None:
             continue
         rows = records(log)
         prompts = [row for row in rows if claude._is_prompt(row)]
+        if not prompts and not agent.end and all(row.get("agentId") in (None, child)
+                                                 and row.get("sessionId") in (None, parent) for row in rows):
+            # A fork reference can appear before the first prompt.
+            continue
         if not prompts or any(row.get("agentId") != child or row.get("sessionId") != parent for row in prompts):
             raise Unavailable("Claude could not verify a native task.")
         for folder in {row["cwd"] for row in prompts if row.get("cwd")}:

@@ -179,6 +179,9 @@ Suppose Codex delegates to Claude and Antigravity. Claude then sends Antigravity
 - A failed send has no delivery link. A host acknowledgment alone cannot show that the recipient used a message.
 
 The adapter checks the sender, message, recipient, and run before it links a delivery. It uses a separate T3 span when it cannot match a native tool ID.
+T3 can record the task on the coordinator and the tool on a native helper thread.
+The adapter checks both records. The delivery starts under the helper that issued the command.
+The recipient keeps its original parent. Its new model calls identify the helper in `agent.t3.sender_agent_id`.
 
 For a command inside Codex `exec`, return the full T3 result to the caller. The adapter can then verify the native helper.
 One wrapper can issue several commands. Each command has its own delivery span.

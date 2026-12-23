@@ -282,9 +282,11 @@ class T3Test(unittest.TestCase):
                  and attrs(s)["judgment.span_kind"] == "llm"]
         self.assertEqual([c["gen_ai.response.id"] for c in calls], ["helpert1", "helpert2", "helpert3"])
         self.assertIn("helpert1", calls[-1]["judgment.input"])
+        watched = {}
         with mock.patch.dict(os.environ, self.box.env, clear=True), \
                 mock.patch.object(providers.codex, "read_thread", wraps=providers.codex.read_thread) as render:
-            self.assertEqual(cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False, live=True), 0)
+            self.assertEqual(cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False, watched, live=True), 0)
+        self.assertIn(log.resolve(), watched["main"][1])
         # Each accepted request needs only its own rows and the session metadata.
         lengths = [len(c.kwargs["rows"]) for c in render.call_args_list if c.args[0] == log.resolve()]
         self.assertEqual(lengths, [6, 6, 6])
@@ -608,7 +610,7 @@ class T3Test(unittest.TestCase):
         self.assertEqual(tool["status"]["code"], 2)
         self.assertNotIn("judgment.link.target_span_id", attrs(tool))
 
-    def test_compact_attachment_receipt_uses_the_verified_start_task(self):
+    def compact_attachment(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','note','delegatedTaskId','resume') "
                         "WHERE run_id='counter2'")
@@ -617,12 +619,26 @@ class T3Test(unittest.TestCase):
         self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.toolName', "
                         "'t3-code.t3_thread_send_attachments') WHERE type='dynamic_tool' AND thread_id='review'")
         self.encode_receipts("review", lambda result: {k: result[k] for k in ("threadId", "messageId")})
+
+    def test_compact_attachment_receipt_uses_the_verified_start_task(self):
+        self.compact_attachment()
         self.trace()
         spans = self.sink.spans()
         send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery")]
         target = next(s for s in spans if s["spanId"] == send["judgment.link.target_span_id"])
         self.assertEqual(send["agent.t3.task_id"], attrs(target)["agent.t3.task_id"])
         self.assertEqual(send["agent.t3.task_status"], "completed")
+
+    def test_local_attachment_can_arrive_before_the_task_status(self):
+        self.compact_attachment()
+        self.db.execute(f"DELETE FROM {PREFIX}subagents WHERE subagent_id='resume'")
+        self.assertIn("model calls 5", self.trace("--live"))
+        self.add("subagents", "main", "main1", "resume", "counter", None, "app_owned", "completed",
+                 "acknowledged", iso(START), END, "{}")
+        self.assertIn("model calls 0", self.trace("--live"))
+        send = [attrs(s) for s in self.sink.spans() if attrs(s).get("agent.t3.delivery")][-1]
+        self.assertEqual(send["agent.t3.task_status"], "completed")
+        self.assertIn("No new turns", self.trace("--live"))
 
     def test_compact_queued_attachment_waits_for_the_recipient_task(self):
         self.peer()
@@ -1622,6 +1638,10 @@ class T3Test(unittest.TestCase):
         self.assertIn("model calls 3", self.trace("--live"))
         log.touch()
         self.assertEqual(set(json.loads(self.trace("--live", "--dry-run"))["conversations"]), {"main", "review"})
+        write_log(log, [{"type": "fork-context-ref"}])
+        self.assertIn("No new turns", self.trace("--live"))
+        write_log(log, [{"type": "fork-context-ref", "sessionId": "unrelated"}])
+        self.assertIn("native task", self.trace("--live", success=False))
 
     def test_stopped_child_without_a_reply_does_not_block_a_later_turn(self):
         self.claude_child(self.box.project)

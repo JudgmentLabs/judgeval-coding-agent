@@ -42,6 +42,7 @@ class NativeAgent:
     status: str
     session: str | None = None
     expected_turn_ids: tuple[str, ...] = ()
+    thread: str | None = None
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,7 @@ class Link:
     attachments: bool = False
     inferred_launch: bool = False
     awaiting_task: bool = False
+    native_sender: str | None = None
 
     def matches_receipt(self, name: str, result: dict) -> bool:
         if self.message:
@@ -365,7 +367,7 @@ def tool_receipt(value, depth: int = 0) -> dict:
     return value
 
 
-def _t3_calls(db: sqlite3.Connection, thread: str) -> tuple[list, set]:
+def _t3_calls(db: sqlite3.Connection, thread: str, native_sender: str | None = None) -> tuple[list, set]:
     rows = db.execute(f"""
         SELECT rowid, provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
                    THEN json_extract(payload_json, '$.nativeItemRef.nativeId') END,
@@ -389,8 +391,30 @@ def _t3_calls(db: sqlite3.Connection, thread: str) -> tuple[list, set]:
         if result.get("isError"):
             rejected.add(item)
         elif result:
-            calls.append((turn, call, start, end, name, result, environment))
+            calls.append((turn, call, start, end, name, result, environment, native_sender))
     return calls, rejected
+
+
+def _native_calls(db: sqlite3.Connection, turns: list[Turn], tasks: dict[str, Link]):
+    # T3 can put a command on a native child thread without a run. The task stays on the app thread.
+    by_turn = {t.provider_turn: t for t in turns}
+    for parent in turns:
+        for agent in parent.agents:
+            if not agent.thread:
+                continue
+            sender = agent.session or agent.ref.rsplit(":", 1)[-1]
+            commands, _ = _t3_calls(db, agent.thread, sender)
+            for _, call, start, end, name, result, environment, sender in commands:
+                task = tasks.get(result.get("taskId"))
+                owner = by_turn.get(task.provider_turn) if task else None
+                if owner and owner.session != parent.session:
+                    raise Unavailable("A native command belongs to another provider session.")
+                if not owner:
+                    # A taskless peer send can precede a resume. The native receipt must confirm the helper.
+                    candidates = [t for t in turns if t.session == parent.session and start and t.start
+                                  and t.start <= start and (not t.end or start <= t.end)]
+                    owner = candidates[0] if len(candidates) == 1 else parent
+                yield owner.provider_turn, call, start, end, name, result, environment, sender
 
 
 def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: list[Turn], stopped: list[tuple]) -> Tree:
@@ -413,7 +437,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
         provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
     stopped = [row for row in stopped if row[:2] not in provider_runs]
     for thread in sorted(calls):
-        for turn, call, start, end, name, result, environment in calls[thread]:
+        for turn, call, start, end, name, result, environment, native_sender in calls[thread]:
             task = result.get("taskId")
             # A host span represents the tool call. Its task can last much longer.
             tool_times = {"start": start, "end": end} if start and end else {}
@@ -443,7 +467,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                     raise Unavailable("The T3 launch does not match the provider turn.")
                 seen.add(identity)
                 matched_tasks.add(task)
-                links.append(replace(launch, call_id=call, **tool_times))
+                links.append(replace(launch, call_id=call, native_sender=native_sender, **tool_times))
                 continue
             child, run, message = result.get("threadId"), result.get("runId"), result.get("messageId")
             if not child:
@@ -460,6 +484,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 continue
             seen.add(identity)
             sent = Link(turn, task or "", child, "completed", None, start, end, child_run=run, call_id=call,
+                        native_sender=native_sender,
                         message=message, transport=result.get("delivery"), attachments=name == "t3_thread_send_attachments")
             if child not in calls:
                 # The matching delivery can be in another part of this swarm. A send cannot select a new thread.
@@ -484,7 +509,8 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                     SELECT json_extract(payload_json, '$.delegatedTaskId')
                     FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id = ?
                 """, (child, confirmed.child_run)).fetchone()
-                task = source[0] if source else None
+                # A recipient can record its task before the sender projects the task status.
+                task = source[0] if source and source[0] in tasks else None
             if task:
                 owner = tasks.get(task)
                 if not owner or owner.child != child:
@@ -774,7 +800,7 @@ def _native_descendants(db, project, parent, child, owner, seen, live):
         if remote or origin != "provider_native" or strength != "strong" or not ref:
             raise Unavailable("A nested task has no verified native identity.")
         yield NativeAgent(ref, caller or owner, launch.start, launch.end, launch.status, session,
-                          tuple(json.loads(turn_ids)) if turn_ids else ())
+                          tuple(json.loads(turn_ids)) if turn_ids else (), launch.child)
         yield from _native_descendants(db, project, child, launch.child, ref, seen, live)
 
 
@@ -812,7 +838,7 @@ def tree(db: sqlite3.Connection, project: str, root: str, source: Origin | None 
                     children.add(launch.child)
             elif origin == "provider_native" and strength == "strong" and ref:
                 agent = NativeAgent(ref, owner, launch.start, launch.end, launch.status, session,
-                                    tuple(json.loads(turn_ids)) if turn_ids else ())
+                                    tuple(json.loads(turn_ids)) if turn_ids else (), launch.child)
                 group = agents.setdefault(launch.provider_turn, [])
                 group.append(agent)
                 group.extend(_native_descendants(db, project, thread, launch.child, ref, seen, live))
@@ -821,6 +847,8 @@ def tree(db: sqlite3.Connection, project: str, root: str, source: Origin | None 
         pending.extend((child, thread) for child in sorted(children))
         calls[thread], rejected = _t3_calls(db, thread)
         current = _turns(db, thread, agents, rejected, stopped, live)
+        calls[thread].extend(_native_calls(db, current, tasks))
+        calls[thread].sort(key=lambda row: row[2] or "")
         if source and thread == root:
             launch_run, status = _remote_launch(db, root, source, current)
             if not current and status in STOPPED:

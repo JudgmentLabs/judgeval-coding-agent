@@ -403,6 +403,11 @@ def _earlier_turns(rows: list[dict], mine: set[int], turn_id: str, root_turn_id:
     return sorted(found)
 
 
+def running_cell(result: str) -> str | None:
+    match = re.match(r"Script running with cell ID (\S+)", result)
+    return match[1] if match else None
+
+
 def _exec_windows(rows: list[dict], mine: set[int]) -> tuple[dict, dict]:
     """A yielded exec can run commands until the final wait. Cell IDs connect the calls across turns."""
     windows = {}
@@ -433,9 +438,9 @@ def _exec_windows(rows: list[dict], mine: set[int]) -> tuple[dict, dict]:
             if not script:
                 continue
             result = _content_text(payload.get("output"))
-            running = re.match(r"Script running with cell ID (\S+)", result)
+            running = running_cell(result)
             if running:
-                cells[running[1]] = script
+                cells[running] = script
             elif script in windows:
                 windows[script] = (windows[script][0], _stamp(row))
     return windows, waits
