@@ -395,7 +395,11 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
             if not child:
                 continue
             if not message:
-                raise Unavailable("The T3 send has no message ID.")
+                if child in calls:
+                    raise Unavailable("The T3 send has no message ID.")
+                # An out-of-tree send matters only if a verified remote launch selects its recipient.
+                outgoing.append(Link(turn, task or "", child, "completed", None, start, end, environment=environment))
+                continue
             # A retry can return a different run after T3 moves the same message.
             identity = (thread, child, message)
             if identity in seen:
@@ -625,6 +629,9 @@ def _remote_launch(db, root: str, source: Origin, turns: list[Turn]) -> tuple[st
     if turns and turns[0].run == run:
         message = turns[0].opening_message
     opening = [m for m in _messages(db, root) if m.message == message and m.run == run]
+    if not opening and status in STOPPED and not any(turn.run == run for turn in turns):
+        # T3 can stop before it creates a message. The thread and launch run still identify the parent.
+        return run, status
     if len(opening) != 1 or (opening[0].sender_environment, opening[0].sender) != (source.environment, source.thread):
         raise Unavailable("T3 could not verify the remote launch sender.")
     return run, status

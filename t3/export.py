@@ -260,6 +260,37 @@ def _failed_calls(events: list[dict], group: list[dict]) -> None:
             span["status"]["message"] = "Antigravity recorded an error without a reply for this attempt."
 
 
+def _envelopes(event: dict):
+    for key in redact.MESSAGE_FIELDS:
+        value = event.get(key)
+        for message in value if isinstance(value, list) else [value]:
+            if isinstance(message, dict):
+                yield message
+                yield from message.get("parts", ())
+    yield from event.get("tool_calls") or ()
+    yield from event.get("tool_results") or ()
+
+
+def _redact_events(events: list[dict], rules, secrets) -> list[dict]:
+    # The readers build the GenAI envelopes. A literal match must only change the data inside them.
+    cleaned = redact.redact_events(events, rules, secrets)
+    for raw, event in zip(events, cleaned):
+        if event.get("redaction_error") or not event.get("redactions"):
+            continue
+        for source, envelope in zip(_envelopes(raw), _envelopes(event)):
+            # The shared scrubber preserves member order but can redact a key such as "arguments".
+            if source.keys() != envelope.keys():
+                if len(source) != len(envelope):
+                    raise Unavailable("Redaction changed the T3 message structure.")
+                fields = list(envelope.values())
+                envelope.clear()
+                envelope.update(zip(source, fields))
+            for field in ("role", "type", "id"):
+                if field in source:
+                    envelope[field] = source[field]
+    return cleaned
+
+
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
           config: dict, creds: dict, user: str, environment: str = "") -> tuple[dict[Turn, dict], dict[str, Path]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
@@ -299,7 +330,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         if capture == "metadata":
             events = [redact.metadata_event(event, rules, secrets) for event in events]
         elif capture == "sanitized":
-            events = redact.redact_events(events, rules, secrets)
+            events = _redact_events(events, rules, secrets)
         elif user:
             events[0]["customer_user_id"] = redact.redact_event({"customer_user_id": user}, rules, secrets).get("customer_user_id", "")
         if turn.driver == "antigravity" and capture == "sanitized":

@@ -6,7 +6,7 @@ import json
 import re
 import subprocess
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
 
 from judgment_core import redact, spans
@@ -67,26 +67,71 @@ def encode(tree: store.Tree, groups: dict) -> dict:
     }
 
 
+def _payload(value, pairs: list, counts: Counter):
+    """A tool's data can contain a secret in either a key or a value."""
+    if isinstance(value, dict):
+        clean = {redact.apply_counted(k, pairs, counts): _payload(v, pairs, counts) for k, v in value.items()}
+        if len(clean) != len(value):
+            raise store.Unavailable("Two remote tool fields have the same key after redaction.")
+        return clean
+    if isinstance(value, list):
+        return [_payload(item, pairs, counts) for item in value]
+    return redact.apply_counted(value, pairs, counts) if isinstance(value, str) else value
+
+
+def _redact_text(key: str, text: str, model: bool, pairs: list, counts: Counter) -> str:
+    # The envelope identifies the speaker and the tool. Only the payload contains the message text.
+    if not model:
+        return redact.apply_counted(text, pairs, counts)
+    value = json.loads(text)
+    if key == "gen_ai.tool.definitions":
+        value = redact._strings(value, pairs, counts)
+    else:
+        for item in value:
+            for part in item.get("parts", [item]):
+                for field in ("content", "arguments", "response", "uri", "name"):
+                    if field in part:
+                        part[field] = _payload(part[field], pairs, counts)
+    return json.dumps(value, ensure_ascii=False)
+
+
 def protect(groups: dict, options: dict, creds: dict) -> None:
     """Apply the coordinator's environment rules without sharing its secret values with a worker."""
     if options["capture"] == "full":
         return
     allow = redact.ruleset(options).allow
-    # The worker has already serialized messages and nested tool arguments into OTLP strings.
-    secrets = {(name, redact.escaped(value, depth))
-               for name, value in redact.env_secrets(api_key=creds.get("JUDGMENT_API_KEY", "")) if value not in allow
-               for depth in range(redact.rules()["limits"]["depth"] + 2)}
+    # Tool arguments can contain JSON strings within strings. Match literals without reinterpreting their content.
+    secrets = []
+    for name, value in redact.env_secrets(api_key=creds.get("JUDGMENT_API_KEY", "")):
+        if value in allow:
+            continue
+        rule = "env:" + name
+        # A provider can write JSON with either literal Unicode or ASCII escapes.
+        variants = {value, json.dumps(value)[1:-1]}
+        for depth in range(redact.rules()["limits"]["depth"] + 2):
+            secrets.extend(redact.Pair(redact.escaped(v, depth), redact.placeholder(rule), rule) for v in variants)
+    secrets = redact._order(secrets)
+    if not secrets:
+        return
+    text_keys = (*spans._TEXT_KEYS, "judgment.llm.tool_calls", "gen_ai.tool.name",
+                 "judgment.agent_class_name", "agent.workspace_name")
     for body in groups.values():
         group = export.trace_spans(body)
-        text = "\n".join(redact.blob_items(group))
-        matches = sorted((name, value) for name, value in secrets if value in text)
-        if not matches:
+        counts = Counter()
+        for span in group:
+            kind = export.field(span, "judgment.span_kind")
+            if kind == "tool" or (kind == "agent" and span is not group[-1]):
+                span["name"] = redact.apply_counted(span["name"], secrets, counts)
+            for attr in span["attributes"]:
+                key = attr["key"]
+                if key not in text_keys:
+                    continue
+                text = attr["value"]["stringValue"]
+                if any(pair.found in text for pair in secrets):
+                    attr["value"]["stringValue"] = _redact_text(key, text, kind == "llm", secrets, counts)
+        if not counts:
             continue
-        try:
-            clean, records = redact.scrub_fields({"remote_spans": group}, redact.Ruleset(()), matches, redact.sender_budget())
-        except redact.RedactionLimit:
-            raise store.Unavailable("The coordinator could not redact a remote turn.") from None
-        group[:] = clean["remote_spans"]
+        records = [{"rule": rule, "field": "remote_spans", "count": n} for rule, n in counts.items() if rule]
         previous = json.loads(export.field(group[-1], "judgment.redactions") or "[]")
         for span in group:
             span["attributes"] = [a for a in span["attributes"] if a["key"] not in
@@ -173,6 +218,8 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, list[store
     for link in sends:
         if link.child not in machines:
             continue
+        if not link.message:
+            raise store.Unavailable("The T3 send has no message ID.")
         if link.environment and link.environment != machines[link.child]:
             raise store.Unavailable("The T3 send refers to the wrong environment.")
         sender = by_turn[link.provider_turn].thread

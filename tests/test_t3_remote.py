@@ -331,8 +331,71 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertNotEqual(original["agent.t3.task_id"], resumed["agent.t3.task_id"])
         self.assertEqual(resumed["agent.t3.sender_agent_id"], "main")
 
+    def test_secret_values_cannot_change_the_telemetry_protocol(self):
+        self.mac.box.env.update(DB_PASSWORD="judgment", CHAT_API_KEY="assistant", TOOL_API_KEY="tool_call",
+                                INPUT_API_KEY="arguments", OUTPUT_API_KEY="response")
+        path = self.dev.claude
+        path.write_text(path.read_text().replace("Review this", "Review judgment by the assistant"))
+        self.assertIn("model calls 3 · conversations in trace 2", self.trace())
+        seen = []
+        for span in self.mac.sink.spans():
+            data = attrs(span)
+            if data["judgment.span_kind"] == "llm":
+                messages = json.loads(data["judgment.input"]) + json.loads(data["judgment.output"])
+                self.assertTrue(all(m["role"] in ("user", "assistant", "tool") for m in messages))
+                for message in messages:
+                    for part in message["parts"]:
+                        seen.append(part["type"])
+                        if part["type"] == "tool_call":
+                            self.assertIn("arguments", part)
+                        if part["type"] == "tool_call_response":
+                            self.assertIn("response", part)
+        self.assertIn("tool_call", seen)
+        self.assertIn("tool_call_response", seen)
+        self.assertNotIn("Review judgment", self.mac.sink.text())
+        self.assertIn("[REDACTED:env:CHAT_API_KEY]", self.mac.sink.text())
+        self.assertIn("No new turns", self.trace())
+
+    def test_nested_tool_text_does_not_block_an_unrelated_secret(self):
+        value = "opaque-parent-test-value"
+        self.mac.box.env["WAREHOUSE_API_KEY"] = value
+        path = self.dev.claude
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[0]["message"]["content"] = value
+        nested = 'a quoted "item"'
+        for _ in range(4):
+            nested = json.dumps({"nested": nested})
+        rows[-1]["message"]["content"][0]["text"] = nested
+        local.write_log(path, rows)
+        self.trace()
+        self.assertNotIn(value, self.mac.sink.text())
+        self.assertEqual(attrs(agents(self.mac.sink.spans())[-1])["judgment.output"], nested)
+
+    def test_cancel_before_the_opening_message_keeps_a_later_follow_up(self):
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled'")
+        self.dev.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE thread_id='review'")
+        self.dev.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE thread_id='review'")
+        self.dev.db.execute(f"UPDATE {PREFIX}runs SET status='interrupted' WHERE thread_id='review'")
+        self.follow_up()
+        self.dev.turn("review", "claudeAgent", "final", ordinal=2)
+        self.dev.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','follow')
+                                WHERE run_id='review2'""")
+        self.incoming("review", "review2", "follow", self.parent)
+        self.trace()
+        spans = self.mac.sink.spans()
+        launch, = [attrs(s) for s in spans if s["name"] == "delegate_task"]
+        self.assertNotIn("judgment.link.target_span_id", launch)
+        _, child = agents(spans)
+        self.assertEqual(attrs(child)["agent.t3.parent_conversation_id"], "main")
+        self.assertEqual(attrs(child)["agent.t3.sender_agent_id"], "main")
+
+    def test_live_remote_launch_requires_an_opening_sender(self):
+        self.dev.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE thread_id='review'")
+        self.assertIn("launch sender", self.trace(success=False))
+        self.assertFalse(self.mac.sink.requests)
+
     def test_coordinator_environment_secrets_are_redacted_in_remote_history(self):
-        secret = 'opaque-"value"-with' + chr(92) + 'slashes'
+        secret = 'opaque-"valüe"-with' + chr(92) + 'slashes'
         self.mac.box.env["WAREHOUSE_API_KEY"] = secret
         path = self.dev.claude
         rows = [json.loads(line) for line in path.read_text().splitlines()]
