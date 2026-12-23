@@ -1073,13 +1073,23 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "helper", "helper"])
         self.assertIn("No new turns", self.trace("--live"))
 
-    def test_a_human_correction_can_restart_a_worker_without_an_agent_sender(self):
+    def check_restart_without_sender_thread(self, **author):
         self.restart_review("main")
-        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_set(payload_json,
-            '$.inputIntent','promoted_queued_to_steer','$.createdBy','user'),'$.linkedSender') WHERE node_id='retry'""")
+        correction = dict(messageId="follow", inputIntent="promoted_queued_to_steer", **author)
+        self.dev.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=? WHERE node_id='retry'", (json.dumps(correction),))
         self.assertIn("model calls 5", self.trace("--live"))
         self.assertIn("Add 4", self.mac.sink.text())
+        self.assertFalse(any(attrs(s).get("agent.t3.sender_agent_id") for s in self.mac.sink.spans()))
         self.assertIn("No new turns", self.trace())
+
+    def test_a_human_correction_can_restart_a_worker_without_an_agent_sender(self):
+        self.check_restart_without_sender_thread(createdBy="user")
+
+    def test_a_scheduled_prompt_can_restart_a_worker_without_a_sender_thread(self):
+        self.check_restart_without_sender_thread(createdBy="agent", scheduledTaskId="daily")
+
+    def test_an_external_mcp_client_can_restart_a_worker_without_a_sender_thread(self):
+        self.check_restart_without_sender_thread(createdBy="agent", creationSource="mcp")
 
     def test_late_antigravity_send_names_the_helper_on_the_first_upload(self):
         log, helper, child = self.antigravity_sender()

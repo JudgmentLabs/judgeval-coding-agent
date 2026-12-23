@@ -118,9 +118,9 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   A canceled queue entry can share its message ID with a later run.
   If that run received the message, the watcher waits for its sender record before the first upload.
   A message inside an existing turn can appear first. Its link stays pending until the sender is known.
-  A correction can restart a worker. If both sender records arrive late, the watcher holds the new attempt.
-  A correction that T3 identifies as yours needs no agent sender.
-  If the restart record identifies neither the author nor the sender, the watcher cannot verify that correction.
+  A correction can restart a worker. The watcher holds the new attempt if T3 identifies neither the author nor the sender.
+  People, scheduled prompts and external clients can have an author without a sender thread.
+  If T3 records a send from the swarm, the watcher still checks the sender on the receiving worker.
   Check that `awaiting_link` and `awaiting_sender` both reach zero before you close the swarm.
 - The watcher sends a large backlog in pages of complete turns. Each machine can start another turn until its page reaches 64 MiB of input.
   A single turn can exceed this target. The watcher stores repeated input once and restores the full request for each upload.

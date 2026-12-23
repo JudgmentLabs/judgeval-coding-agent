@@ -889,7 +889,7 @@ class T3Test(unittest.TestCase):
         self.restart_peer_task()
         self.queue_original_send()
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_set(payload_json,
-            '$.inputIntent','promoted_queued_to_steer'),'$.senderThreadId') WHERE node_id='next'""")
+            '$.inputIntent','promoted_queued_to_steer','$.createdBy','agent'),'$.senderThreadId') WHERE node_id='next'""")
         report = json.loads(self.trace("--live", "--dry-run"))
         self.assertEqual((report["awaiting_link"], report["awaiting_sender"]), (1, 1))
         self.trace("--live")

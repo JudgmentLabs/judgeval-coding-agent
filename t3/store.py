@@ -656,9 +656,10 @@ def _restart_inputs(db: sqlite3.Connection, thread: str) -> dict:
         attempts = starts.setdefault(run, {})
         if attempt in attempts or not message:
             raise Unavailable("T3 could not identify the input for a restarted attempt.")
-        # A restart can finish before either end records the send. A human correction needs no agent sender.
-        unconfirmed = (attempt > 1 and kind == "user_message" and not sender and
-                       (creator == "agent" or (creator is None and intent in ("steer", "promoted_queued_to_steer"))))
+        # A scheduled prompt or an external client can have an author without a sender thread.
+        # A matching send receipt still requires sender confirmation in delivery().
+        unconfirmed = (attempt > 1 and kind == "user_message" and creator is None and not sender
+                       and intent in ("steer", "promoted_queued_to_steer"))
         attempts[attempt] = (message, sender, prompt, unconfirmed)
     return starts
 
