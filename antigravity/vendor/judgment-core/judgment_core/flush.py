@@ -547,6 +547,7 @@ def _post(url: str, body: bytes, headers: dict[str, str], check_ack: Callable[[B
                 check_ack(response)
             return response.status
     except urllib.error.HTTPError as exc:
+        exc.close()
         return exc.code
 
 

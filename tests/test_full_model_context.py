@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-# First: it sets the flusher's grace period before the flusher is imported.
 from test_customer_user_id import Collector, HookCase  # noqa: E402
 from fake_sink import attrs  # noqa: E402
 from judgment_core import claude_transcript, codex_transcript, flush, redact  # noqa: E402

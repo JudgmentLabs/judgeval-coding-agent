@@ -17,7 +17,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 HOOK = ROOT / "core" / "bin" / "judgment-hook"
 CLAUDE_MAP = ROOT / "claude-code" / "hooks" / "map.jq"
-os.environ["JUDGMENT_FLUSH_GRACE_MS"] = "0"
 sys.path.insert(0, str(ROOT / "core"))
 
 from fake_sink import attrs  # noqa: E402
@@ -105,7 +104,8 @@ class HookCase(unittest.TestCase):
             self.hook({**base, **record, "start_ts": ts, "end_ts": ts + 5, "ts": ts + 5}, env)
 
     def export(self) -> int:
-        return flush.export_once(Path(self.env["JUDGMENT_STATE_DIR"]), self.env)
+        with mock.patch.object(flush, "GRACE_MS", 0):
+            return flush.export_once(Path(self.env["JUDGMENT_STATE_DIR"]), self.env)
 
     def spans(self) -> dict[str, list[dict]]:
         """Every exported span's attributes, by session id."""

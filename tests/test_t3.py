@@ -12,6 +12,7 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 from fake_sink import Sink, attrs, roots
 from support import REPO, SECRETS, Sandbox, claude_transcript, iso
@@ -1451,6 +1452,13 @@ class T3Test(unittest.TestCase):
         self.trace()
         self.assertEqual(roots(self.sink.spans())[1], rejected)
         self.assertEqual(len(roots(self.sink.spans())), 2)
+
+    def test_the_watcher_closes_an_http_error_before_the_next_attempt(self):
+        body = io.BytesIO(b"Unavailable")
+        error = HTTPError("http://localhost", 503, "Unavailable", {}, body)
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            self.assertEqual(cli.flush._post(error.url, b"{}", {}), 503)
+        self.assertTrue(body.closed)
 
     def test_live_upload_expands_only_the_inputs_for_the_current_batch(self):
         self.db.commit()
