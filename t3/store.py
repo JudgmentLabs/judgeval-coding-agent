@@ -372,7 +372,10 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 if not link or (child is not None and child != link.child):
                     raise Unavailable("The T3 launch does not match the child task.")
                 remote = result.get("remoteChild")
-                if remote or link.environment:
+                if link.environment and result.keys() == {"taskId"}:
+                    # A compact receipt retains only the task ID. The remote reader checks the launch.
+                    launch = link
+                elif remote or link.environment:
                     if (not link.environment or not isinstance(remote, dict) or child or run
                             or remote.get("environmentId") != link.environment or remote.get("threadId") != link.child
                             or (remote.get("runId") and link.child_run and remote["runId"] != link.child_run)):

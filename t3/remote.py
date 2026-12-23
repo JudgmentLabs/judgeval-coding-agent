@@ -110,7 +110,7 @@ def _redact_text(key: str, text: str, kind: str, pairs: list, counts: Counter) -
     value = json.loads(text)
     for item in value:
         for part in item.get("parts", [item]):
-            for field in ("content", "arguments", "response", "uri", "name", "description", "args", "inputSchema"):
+            for field in ("content", "arguments", "response", "uri", "mime_type", "name", "description", "args", "inputSchema"):
                 if field in part:
                     part[field] = _payload(part[field], pairs, counts)
     return json.dumps(value, ensure_ascii=False)

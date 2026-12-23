@@ -159,6 +159,21 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("launch run", self.trace(success=False))
         self.assertFalse(self.mac.sink.requests)
 
+    def test_compact_remote_launch_uses_the_verified_task(self):
+        self.mac.encode_receipts("main", lambda result: {"taskId": result["taskId"]})
+        self.trace()
+        spans = self.mac.sink.spans()
+        _, child = agents(spans)
+        launch, = [s for s in spans if s["name"] == "delegate_task"]
+        self.assertEqual(attrs(launch)["judgment.link.target_span_id"], child["spanId"])
+        self.assertEqual(attrs(child)["judgment.link.source_span_id"], launch["spanId"])
+
+    def test_compact_remote_launch_still_requires_the_original_run(self):
+        self.mac.encode_receipts("main", lambda result: {"taskId": result["taskId"]})
+        self.remote_task("launch", dict(self.child, runId="wrong"))
+        self.assertIn("launch run", self.trace(success=False))
+        self.assertFalse(self.mac.sink.requests)
+
     def test_remote_task_can_omit_the_run_id_when_the_first_run_matches(self):
         self.remote_task("launch", {"threadId": "review", "environmentId": "box"})
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,
@@ -450,6 +465,25 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertTrue(attrs(child)["judgment.redaction_error"])
         self.assertNotIn("0" * 40, self.mac.sink.text())
         self.assertEqual(attrs(child)["judgment.output"], "17")
+
+    def test_remote_attachment_type_cannot_echo_a_parent_secret(self):
+        marker = "sampleMediaMarker1847"
+        self.mac.box.env["WAREHOUSE_API_KEY"] = marker
+        rows = [json.loads(line) for line in self.dev.claude.read_text().splitlines()]
+        rows[0]["message"]["content"] = [
+            {"type": "text", "text": "Review this"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/x-" + marker, "data": "QUJDRA=="}},
+        ]
+        local.write_log(self.dev.claude, rows)
+        self.trace()
+        self.assertNotIn(marker, self.request.read_text())
+        self.assertNotIn(marker, self.mac.sink.text())
+        inputs = [json.loads(attrs(s)["judgment.input"]) for s in self.mac.sink.spans()
+                  if attrs(s)["judgment.span_kind"] == "llm"]
+        images = [p for messages in inputs for m in messages for p in m["parts"] if p["type"] == "blob"]
+        self.assertTrue(images)
+        self.assertEqual(images[0]["mime_type"], "image/x-[REDACTED:env:WAREHOUSE_API_KEY]")
+        self.assertEqual(images[0]["content"], "QUJDRA==")
 
     def test_remote_numeric_argument_cannot_echo_a_parent_secret(self):
         self.mac.box.env["WAREHOUSE_API_KEY"] = "987654321"
