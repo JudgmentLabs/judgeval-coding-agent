@@ -1907,6 +1907,17 @@ class T3Test(unittest.TestCase):
         self.assertIn("conversations in trace 3", self.trace())
         self.assertIn("No new turns", self.trace())
 
+    def test_codex_child_uses_native_times_for_both_turns_after_a_resume(self):
+        self.codex_follow_up()
+        self.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
+        path = self.codex.with_name("rollout-date-helper.jsonl")
+        with path.open("a") as log:
+            log.write(json.dumps({"timestamp": END, "type": "world_state", "payload": {}}) + "\n")
+        self.trace()
+        child = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "helper"]
+        intervals = [(int(s["startTimeUnixNano"]) // 1_000_000, int(s["endTimeUnixNano"]) // 1_000_000) for s in child]
+        self.assertEqual(intervals, [(START + 10, START + 50), (START + 60, START + 100)])
+
     def test_resumed_codex_child_and_grandchild_use_their_original_root_turns(self):
         self.codex_follow_up()
         self.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
