@@ -7,6 +7,7 @@ import os
 import re
 from collections import defaultdict, deque
 from dataclasses import dataclass, field, replace
+from functools import cached_property
 from pathlib import Path
 
 from judgment_core import claude_transcript as claude
@@ -58,6 +59,23 @@ class CodexChild:
     path: Path
     rows: list[dict]
     by_root: dict[str, list[dict]]
+    task_end: str | None
+
+    @cached_property
+    def command_ends(self) -> dict[str, str | None]:
+        # A usage record can close the displayed span before a tool runs. Only a stop or a new turn bounds it.
+        ends = {}
+        stop = self.task_end
+        for _, _, chunk in reversed(codex._turn_chunks(self.rows)):
+            for row in reversed(chunk):
+                if _ends_codex_turn(row):
+                    stop = row["timestamp"]
+                elif row.get("type") == "response_item" and row["payload"].get("type") in codex._CALLS:
+                    call = row["payload"].get("call_id") or row["payload"].get("id")
+                    if call:
+                        ends.setdefault(call, stop)
+            stop = chunk[0]["timestamp"]
+        return ends
 
 
 @dataclass
@@ -188,9 +206,10 @@ def codex_children(turns: list[Turn], cwd: Path, sessions: dict) -> dict[Turn, l
                     raise
                 continue
             # Keep the fork prefix for full requests. Only the child's own turns count toward its usage.
-            child = CodexChild(log, records(log), {})
+            child = CodexChild(log, records(log), {}, agent.end)
             state = sessions[turn.driver, turn.session]
-            state.codex_children[agent.ref] = child
+            identity = agent.ref.rsplit(":", 1)[-1]
+            state.codex_children[identity] = child
             rows = child.rows
             first = codex.rollout_metadata(log).get("subagent_history_start_ordinal")
             if type(first) is int and first > 0:
@@ -205,7 +224,7 @@ def codex_children(turns: list[Turn], cwd: Path, sessions: dict) -> dict[Turn, l
                 if root and root != child_turn:
                     roots.add(root)
                     owner = owners.get((turn.thread, turn.session, root))
-                    state.codex_owners[agent.ref.rsplit(":", 1)[-1], child_turn] = (
+                    state.codex_owners[identity, child_turn] = (
                         owner.provider_turn if owner and owner.end else None)
             if not roots:
                 child.by_root[turn.native_turn] = codex._turn_rows(rows, "", "", turn.native_turn)
@@ -282,11 +301,11 @@ def _codex_events(seed: dict, path: Path, turn: Turn, session: Session, compact:
     chunks = {}
     child_threads = {}
     for agent in turn.agents:
-        child = session.codex_children[agent.ref]
+        identity = agent.ref.rsplit(":", 1)[-1]
+        child = session.codex_children[identity]
         logs[agent] = child.path
         chunks[agent] = child.by_root[turn.native_turn]
         source = child.rows[:1] + chunks[agent] if compact else child.rows
-        identity = agent.ref.rsplit(":", 1)[-1]
         child_threads[identity] = codex.read_thread(child.path, root_turn_id=turn.native_turn, rows=source)
     if session.rows is None:
         session.rows = records(path)

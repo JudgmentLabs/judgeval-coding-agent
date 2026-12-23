@@ -231,7 +231,8 @@ Other workers can still export. The default mode waits for a complete tree.
 
 A helper can stop after a command starts and before the result reaches its log.
 The adapter checks the command against the helper's recorded stop time or the next Antigravity request.
-A Codex script that returned a cell ID can still run. Collect the result with `wait`.
+A Codex script that returned a cell ID can still run after a canceled `wait`.
+Collect the result with `wait` and the original cell ID.
 
 T3 can shorten a tool result to a set of IDs. The adapter checks those IDs against the task and the message on the recipient thread. A rejected tool request has no delivery link, even if the MCP call completed.
 

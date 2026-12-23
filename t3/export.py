@@ -188,19 +188,19 @@ class _Command:
 
 
 def _command_tools(events: list[dict], driver: str) -> Iterator[dict]:
-    """Include interrupted helper requests in attribution without adding tool results to the trace."""
+    """Include interrupted requests in attribution without adding tool results to the trace."""
     unfinished = set()
     for event in events:
-        agent = event.get("agent_id")
+        agent = event.get("agent_id") or None
         if event["event"] == "tool":
             # Codex emits a tool with an empty output even when the rollout has no result.
             if (agent, event.get("tool_call_id")) in unfinished:
                 yield dict(event, event="tool_start", end_ts=None)
             else:
                 yield event
-        elif agent and driver == "antigravity" and event["event"] == "tool_start" and "native_interval" in event:
+        elif driver == "antigravity" and event["event"] == "tool_start" and "native_interval" in event:
             yield event
-        elif agent and driver != "antigravity" and event["event"] == "model" and event.get("tool_calls"):
+        elif driver != "antigravity" and event["event"] == "model" and event.get("tool_calls"):
             answered = {r["id"] for r in event.get("tool_results", [])}
             for call in event["tool_calls"]:
                 if call["id"] in answered:
@@ -224,14 +224,19 @@ def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]
         wrapped = turn.driver == "codex" and name in ("exec", "wait")
         if not wrapped and name not in ("delegate_task", *SEND_TOOLS):
             continue
-        agent = event.get("agent_id")
+        agent = event.get("agent_id") or None
         output = event.get("tool_output")
         if turn.driver == "antigravity" and isinstance(output, str):
             output = antigravity.result_body(output)
         # Keep one command in the turn that started the script. Each wait updates that command.
         pending = None
         if name == "wait" and isinstance(args, dict):
-            pending = cells.pop((turn.session, agent, str(args.get("cell_id"))), None)
+            key = turn.session, agent, str(args.get("cell_id"))
+            # Codex can record the wait cancellation as a result. The cell can still run.
+            aborted = isinstance(output, str) and re.fullmatch(r"aborted by user(?: after \d+(?:\.\d+)?s)?", output.strip())
+            if key in cells and (event["event"] == "tool_start" or aborted):
+                continue
+            pending = cells.pop(key, None)
         # The T3 command can run between the native request and result. Prefer exact T3 times.
         start, end = event.get("native_interval", (event["ts"], event["ts"]))
         command = pending or _Command(turn.provider_turn, name, event.get("tool_call_id"), agent,
@@ -342,7 +347,8 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
                     continue
                 # A script can print the receipt of a direct call that never returned.
                 pending.append(command)
-                unverified = True
+                if command.agent:
+                    unverified = True
             elif command.agent and not command.results and (overlap or command.turn == turn.provider_turn):
                 unverified = True
             if link.native_sender and overlap:
@@ -841,14 +847,17 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                                   links, session_state, compact=compact)
         # A later turn can collect a cell even if this turn has no T3 task yet.
         commands[turn] = list(_commands(events, turn, cells))
-        # A missing result cannot implicate a helper after it stops. A yielded cell can still run.
-        stops = claude_ends.get(turn.session) if turn.driver == "claudeAgent" else None
-        if turn.driver == "codex" and native.agents:
-            stops = {e["agent_id"]: e["ts"] for e in events if e["event"] == "subagent_end"}
-        if stops:
-            for command in commands[turn]:
-                if command.interrupted:
-                    command.end = stops.get(command.agent)
+        for command in commands[turn]:
+            if not command.interrupted:
+                continue
+            if not command.agent:
+                command.end = milliseconds(turn.end)
+            elif turn.driver == "codex":
+                helper = session_state.codex_children[command.agent]
+                stop = helper.command_ends.get(command.call, helper.task_end)
+                command.end = milliseconds(stop) if stop else None
+            elif turn.driver == "claudeAgent":
+                command.end = claude_ends[turn.session].get(command.agent)
         compaction_usage = events[0].pop("compaction_usage", [])
         compacted = events[0].get("turn_origin") == "compaction"
         if page or turn.driver == "antigravity":

@@ -204,6 +204,21 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
                 type="custom_tool_call_output", call_id="inspect", output=receipt)),
         ]
         local.write_log(self.mac.codex, rows)
+        self.check_interrupted_launch("helper")
+
+    def test_a_helper_echo_cannot_claim_an_interrupted_coordinator_launch(self):
+        log, helper = self.wrapped_helper({"taskId": "launch", "remoteChild": self.child})
+        helper[3]["timestamp"] = iso(START + 35)
+        helper[4]["timestamp"] = iso(START + 50)
+        local.write_log(log, helper)
+        rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        del rows[4]
+        rows[-1]["payload"]["type"] = "turn_aborted"
+        local.write_log(self.mac.codex, rows)
+        self.mac.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='main1'")
+        self.check_interrupted_launch("main")
+
+    def check_interrupted_launch(self, owner):
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
             '$.nativeItemRef.strength','weak','$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""",
                             (iso(START + 40), iso(START + 50)))
@@ -214,7 +229,7 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
             '$.nativeItemRef.strength','strong') WHERE type='dynamic_tool'""")
         self.trace("--live")
         calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
-        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["helper", "helper"])
+        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], [owner, owner])
 
     def test_live_remote_launch_waits_for_the_native_sender_identity(self):
         self.native_helper_launch()
@@ -422,6 +437,22 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
         self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["main", "main"])
         self.assertIn("No new turns", self.trace())
+
+    def test_the_last_usage_record_cannot_end_an_unanswered_helper_script(self):
+        self.remove_native_launch()
+        log, rows = self.wrapped_helper()
+        del rows[4]
+        del rows[-1]
+        local.write_log(log, rows)
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET status='interrupted' WHERE subagent_id='helper'")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.nativeItemRef.strength','weak','$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""",
+                            (iso(START + 45), iso(START + 50)))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.collect_helper_receipt(log, rows, "Unrelated", ordinal=2)
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.trace("--live")
+        self.assertNotIn("Review this", self.mac.sink.text())
 
     def start_coordinator_script(self):
         self.record_task_on_next_turn("launch")
@@ -755,6 +786,31 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.remove_native_launch()
         pending = self.yield_helper_command({"taskId": "launch", "remoteChild": self.child})
         self.record_task_on_next_turn("launch")
+        self.check_background_launch(pending)
+
+    def test_an_interrupted_wait_does_not_end_the_helpers_cell(self):
+        self.interrupt_helper_wait(None)
+
+    def test_a_codex_wait_abort_does_not_end_the_helpers_cell(self):
+        self.interrupt_helper_wait("aborted by user after 0.1s")
+
+    def interrupt_helper_wait(self, output):
+        self.remove_native_launch()
+        pending = self.yield_helper_command({"taskId": "launch", "remoteChild": self.child})
+        log, rows, _ = pending
+        rows.insert(5, dict(rows[3], timestamp=iso(START + 35), payload=dict(
+            type="function_call", name="wait", call_id="first-wait", arguments='{"cell_id":"g3:7"}')))
+        if output:
+            rows.insert(6, dict(rows[4], timestamp=iso(START + 36), payload=dict(
+                type="function_call_output", call_id="first-wait", output=output)))
+        rows[-1]["payload"]["type"] = "turn_aborted"
+        local.write_log(log, rows)
+        self.record_task_on_next_turn("launch")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""", (iso(START + 91), iso(START + 95)))
+        self.check_background_launch(pending)
+
+    def check_background_launch(self, pending):
         self.trace("--live")
         self.assertNotIn("Review this", self.mac.sink.text())
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
