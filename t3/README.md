@@ -2,7 +2,7 @@
 
 One trace contains a T3 thread, its delegated children, and their native subagents. Each independent model history has a conversation. A follow-up adds calls to the same trace.
 
-The command supports local Codex, Claude Code, and Antigravity sessions. It reads T3 Code and native transcripts on the same machine. The standalone provider plugins do not start the T3 watcher.
+The command supports Codex, Claude Code, and Antigravity. Each machine reads its own T3 records and provider logs. The standalone provider plugins do not start the T3 watcher.
 
 ## Start the watcher
 
@@ -20,6 +20,59 @@ The watcher checks for new top-level threads in this project every three seconds
 If the T3 database is locked, the watcher retries from the original start time. Press Ctrl+C to stop it.
 
 Use one exporter per provider session. If a native plugin also exports from T3, set `JUDGMENT_TRACING=0` in that provider process. Keep the variable unset in the terminal that runs the watcher. The watcher checks the local plugin queue and index. It cannot prevent a separate exporter from starting later.
+
+## Trace a swarm on multiple machines
+
+Run the watcher where the top-level T3 thread runs. If all agents run on the dev box, use the local setup there. You can control T3 from your laptop.
+
+For a split swarm, T3 handles delegation. The watcher uses SSH to read the results from each trusted machine. Only the parent watcher needs a Judgment API key. Keep its receipts on the parent machine.
+
+1. Install the same revision of this repository on each machine. Use Python 3.9 or later.
+2. On each remote machine, install the command at `~/.local/bin/judgment-trace`. This example uses a new installation.
+
+   ```sh
+   git clone https://github.com/JudgmentLabs/judgeval-coding-agent.git "$HOME/.local/share/judgeval-coding-agent"
+   mkdir -p "$HOME/.local/bin"
+   (
+   set -C
+   cat > "$HOME/.local/bin/judgment-trace" <<'SH'
+   #!/bin/sh
+   exec "$HOME/.local/share/judgeval-coding-agent/bin/judgment-trace" "$@"
+   SH
+   ) && chmod 700 "$HOME/.local/bin/judgment-trace"
+   ```
+
+3. Enable tracing in each registered project. Match the explicit `.judgment/tracing.json` settings on all machines and worktrees. Use `sanitized` for Conversation View.
+4. Check the SSH host key and access from the parent machine. Use an SSH alias that works without a password prompt.
+5. Replace `dev` and `/home/me/project` below with your SSH alias and the registered remote project path.
+
+   ```sh
+   ssh -o BatchMode=yes dev '~/.local/bin/judgment-trace t3 --help'
+   env_id=$(ssh -o BatchMode=yes dev 'cat "${T3CODE_HOME:-$HOME/.t3}/userdata/environment-id"')
+   remote="$env_id=dev:/home/me/project"
+   judgment-trace t3 --remote "$remote" --follow
+   ```
+
+6. Start a new parent thread. Delegate to the registered remote project through T3.
+
+Repeat `--remote` for each additional environment. Select one project per environment. A T3 link alone does not give the watcher SSH access. The watcher never selects a host from an agent message.
+
+For an existing swarm, use the parent thread ID. The preview contacts the remote machines. It sends no data to Judgment and saves no receipts.
+
+```sh
+judgment-trace t3 --thread "$id" --remote "$remote" --dry-run
+judgment-trace t3 --thread "$id" --remote "$remote" --follow
+```
+
+The watcher checks the remote environment, project, parent, sender, and launch run. A peer can send a message to a child without becoming its parent. A send alone cannot add an unrelated thread to the trace.
+
+Each machine applies its capture rules before it returns spans over SSH. The parent also checks the returned spans for secrets from its environment. The command does not send the parent's API key or secret list to workers.
+
+Sanitized spans can contain prompts, replies, and tool results. A noninteractive SSH shell can have fewer environment variables than the agent process. Environment rules only detect values available to the exporter. Configure shared redaction rules for sensitive data that can appear on several machines. If a remote machine has Judgment credentials, its destination must match the parent.
+
+An unreachable host, an opt-out, or an unverified launch defers the update for the whole swarm. Restore access or correct the settings. The watcher waits one minute after an SSH failure before it tries that host again. It checks idle remote workers once a minute. A new parent turn triggers a check as soon as the swarm finishes.
+
+Do not start a separate trace for a remote child. An earlier independent export cannot merge into the parent trace. A handoff or an unrelated top-level thread does not establish a delegation.
 
 ## Select an existing thread
 
@@ -67,6 +120,7 @@ Use the Judgment MCP tool `sql_query`. Replace `TRACE_ID` with the ID from the c
 SELECT
   conversation_id,
   attributes['agent.harness'] AS harness,
+  attributes['agent.t3.environment_id'] AS machine,
   attributes['judgment.agent_id'] AS agent,
   attributes['judgment.parent_agent_id'] AS parent,
   attributes['agent.t3.parent_conversation_id'] AS parent_history,
@@ -74,11 +128,13 @@ SELECT
   count(*) AS calls
 FROM conversations.observations
 WHERE trace_id = 'TRACE_ID'
-GROUP BY conversation_id, harness, agent, parent, parent_history, sender
+GROUP BY conversation_id, harness, machine, agent, parent, parent_history, sender
 ORDER BY conversation_id, sender
 ```
 
 Count distinct conversation IDs. The same conversation can have rows with different senders. Retries keep the sender of the original message. If T3 restarts an attempt with a new message, that attempt gets the new sender. Only the turn that received the message has a delivery link.
+
+For distributed calls, `agent.t3.environment_id` contains a hash of the T3 environment ID. Calls exported before the first remote delegation keep their original attributes.
 
 Use `agent.t3.task_id` to match a task to its run. A follow-up can start a new task in the same conversation. Several messages can share a task. The conversation summary shows the latest call. Query individual calls to see earlier senders and tasks.
 

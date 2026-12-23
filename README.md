@@ -28,6 +28,7 @@ These plugins send coding agent sessions to [Judgment](https://judgmentlabs.ai/)
 Tracing stays off until a project opts in. A hook writes each event to a local queue and returns, so the agent never waits on the network. A background process sends the turn after it ends. If a send fails, the agent keeps running and the send is retried later.
 
 [Trace a T3 Code thread](t3/README.md) to see Codex, Claude Code, and Antigravity in one trace. Open **Conversations** to select each agent's history.
+For a [swarm on multiple machines](t3/README.md#trace-a-swarm-on-multiple-machines), run one watcher on the machine that owns the parent thread.
 
 ## Install
 

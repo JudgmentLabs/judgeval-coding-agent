@@ -99,8 +99,10 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
             ]))
 
 
-def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
+def connect(turns: dict[Turn, dict], links: list[Link]) -> None:
     by_turn = {turn.provider_turn: turn for turn in turns}
+    if len(by_turn) != len(turns):
+        raise Unavailable("T3 reported a duplicate provider turn.")
     groups = {turn: trace_spans(payload) for turn, payload in turns.items()}
     tasks = {}
     openings = set()
@@ -178,7 +180,8 @@ def _annotate_agents(group: list[dict], events: list[dict], session: providers.S
 
 def _attribute_calls(group: list[dict]) -> None:
     # Trajectory Store takes attributes from the model call, without its ancestors.
-    turn_keys = {"agent.harness", "agent.t3.thread_id", "agent.t3.run_id", "agent.t3.attempt", "agent.t3.task_id"}
+    turn_keys = {"agent.harness", "agent.t3.environment_id", "agent.t3.thread_id", "agent.t3.run_id",
+                 "agent.t3.attempt", "agent.t3.task_id"}
     agent_keys = {"judgment.agent_id", "judgment.parent_agent_id", "agent.t3.message_id",
                   "agent.t3.sender_agent_id", "agent.t3.parent_conversation_id",
                   "agent.t3.earlier_turns_omitted", "agent.t3.earlier_messages_omitted"}
@@ -258,7 +261,7 @@ def _failed_calls(events: list[dict], group: list[dict]) -> None:
 
 
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
-          config: dict, creds: dict, user: str) -> tuple[dict[Turn, dict], dict[str, Path]]:
+          config: dict, creds: dict, user: str, environment: str = "") -> tuple[dict[Turn, dict], dict[str, Path]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
     trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
@@ -334,6 +337,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                     attr["value"]["stringValue"] = session
         group[-1]["attributes"].extend(spans._attrs([
             ("agent.harness", events[0]["harness"]),
+            ("agent.t3.environment_id", spans._ident(32, "t3-environment", environment) if environment else None),
             ("agent.t3.thread_id", spans._ident(32, "t3-thread", turn.thread)),
             ("agent.t3.run_id", spans._ident(32, "t3-run", turn.run)),
             ("agent.t3.attempt", turn.attempt),
@@ -347,7 +351,6 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         raise Unavailable("The native log has no final response after a tool request yet.")
     if any(child.requests for state in sessions.values() for child in state.children.values()):
         raise Unavailable("Antigravity has an unmatched child request.")
-    _connect(result, links)
     # ACP can identify a native child before T3 records its provider thread.
     for state in sessions.values():
         logs.update((child, task.path) for child, task in state.children.items())
