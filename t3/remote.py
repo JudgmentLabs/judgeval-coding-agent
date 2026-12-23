@@ -45,9 +45,12 @@ def request(host: Host, data: dict) -> dict:
         result = subprocess.run(command, input=json.dumps(dict(data, project=host.project)).encode(),
                                 capture_output=True, timeout=90, check=True)
         reply = json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError):
-        host.retry_at = time.monotonic() + RECHECK_SECONDS
-        raise store.Unavailable(f"Cannot run the T3 exporter on {host.alias}. Check SSH and the remote installation.") from None
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        # SSH uses 255 for a connection error. A worker failure can affect just one swarm.
+        if isinstance(error, OSError) or (isinstance(error, subprocess.CalledProcessError) and error.returncode == 255):
+            host.retry_at = time.monotonic() + RECHECK_SECONDS
+            raise store.Unavailable(f"Cannot reach {host.alias}. Check SSH and the remote installation.") from None
+        raise store.Unavailable(f"The T3 exporter on {host.alias} did not return a valid result for this swarm.") from None
     if reply.get("error"):
         raise store.Unavailable(f"T3 on {host.alias}: {reply['error']}")
     return reply

@@ -17,7 +17,7 @@ from pathlib import Path
 from judgment_core import config, flush, optin, redact, spans
 from t3 import export, remote, store
 
-_LOCAL_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError)
+_LOCAL_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError)
 
 
 class _SpanTooLarge(store.Unavailable):
@@ -236,7 +236,11 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
                 raise store.Unavailable("A T3 child belongs to an environment without a --remote entry.")
             return {child: remote.decode(part, child, session) for child, part in reply.items()}
 
-        children, links = remote.assemble(environment, tree, read)
+        try:
+            children, links = remote.assemble(environment, tree, read)
+        except store.Pending as error:
+            # A remote agent can delegate back to this machine. Its active child delays the full swarm.
+            raise store.Unavailable(str(error)) from None
         remote.protect(children, options, creds)
         receipts.update({turn: _receipt(folder, turn) for turn in children})
 
@@ -311,6 +315,8 @@ def main() -> int:
             print(json.dumps(_fragments(home, json.load(sys.stdin)), separators=(",", ":")))
         except store.Unavailable as error:
             print(json.dumps({"error": str(error)}))
+        except _LOCAL_ERRORS as error:
+            print(json.dumps({"error": f"Cannot read T3 data ({type(error).__name__})."}))
         return 0
     hosts = remote.hosts(args.remote)
     if not args.thread and not args.follow:

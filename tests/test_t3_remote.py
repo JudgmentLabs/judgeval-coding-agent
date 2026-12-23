@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import subprocess
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
@@ -122,6 +123,14 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         (self.dev.data / "environment-id").write_text("other")
         self.assertIn("environment", self.trace(success=False))
         self.assertNotIn("Review this", self.reply.read_text())
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_bad_remote_record_reports_a_data_error_without_sending_its_contents(self):
+        self.dev.db.execute(f"UPDATE {PREFIX}runs SET payload_json='broken-record' WHERE thread_id='review'")
+        message = self.trace(success=False)
+        self.assertIn("Cannot read T3 data", message)
+        self.assertNotIn("SSH", message)
+        self.assertNotIn("broken-record", self.reply.read_text())
         self.assertFalse(self.mac.sink.requests)
 
     def test_different_remote_settings_block_the_whole_trace(self):
@@ -259,7 +268,7 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(children["worker"]["agent.t3.environment_id"], children["review"]["agent.t3.environment_id"])
         self.assertEqual(children["worker"]["agent.t3.parent_conversation_id"], "main")
 
-    def test_nested_delegation_back_to_the_parent_machine(self):
+    def delegate_back_to_mac(self):
         self.dev.launch("review", "return", "send")
         target = {"environmentId": "env", "threadId": "return", "runId": "return1"}
         self.dev.db.execute(f"""UPDATE {PREFIX}subagents SET child_thread_id=NULL, payload_json=?
@@ -277,6 +286,9 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
                             (json.dumps({"userMessageId": "return"}),))
         self.mac.add("turn_items", "return", "return1", None, "user_message", None, "completed",
                      json.dumps({"messageId": "return", "linkedSender": caller, "inputIntent": "turn_start"}))
+
+    def test_nested_delegation_back_to_the_parent_machine(self):
+        self.delegate_back_to_mac()
         self.trace()
         self.assertIn("No new turns", self.trace())
         spans = self.mac.sink.spans()
@@ -463,31 +475,49 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertNotIn(secret, self.mac.sink.text())
         self.assertEqual(attrs(agents(self.mac.sink.spans())[-1])["judgment.output"], "17")
 
-    def test_remote_error_delays_the_whole_swarm_but_no_other_root(self):
+    def test_busy_grandchild_delays_remote_reads_but_no_other_swarm(self):
+        self.delegate_back_to_mac()
+        self.mac.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE thread_id='return'")
         self.mac.db.commit()
+        self.dev.db.commit()
         args = ["judgment-trace t3", "--follow", "--remote", self.remote]
         seen = []
+        collect = cli.collect
 
-        def collect(db, home, cwd, project, root, *args):
+        def collect_root(db, home, cwd, project, root, *args):
             seen.append(root)
             if root == "main":
-                raise store.Unavailable("The second machine is busy.")
+                return collect(db, home, cwd, project, root, *args)
 
         with ExitStack() as stack:
             stack.enter_context(mock.patch.dict(os.environ, self.mac.box.env, clear=True))
             stack.enter_context(mock.patch.object(Path, "cwd", return_value=self.mac.box.project))
             stack.enter_context(mock.patch("sys.argv", args))
             stack.enter_context(mock.patch.object(store, "roots", return_value=["main", "other"]))
-            stack.enter_context(mock.patch.object(cli, "collect", side_effect=collect))
+            stack.enter_context(mock.patch.object(cli, "collect", side_effect=collect_root))
+            requests = stack.enter_context(mock.patch.object(remote, "request", wraps=remote.request))
             clock = stack.enter_context(mock.patch.object(cli, "time"))
             clock.monotonic.side_effect = lambda: clock.sleep.call_count * (remote.RECHECK_SECONDS // 2)
             clock.sleep.side_effect = [None, None, KeyboardInterrupt]
             with self.assertRaises(KeyboardInterrupt):
                 cli.main()
         self.assertEqual(seen, ["main", "other", "other", "main", "other"])
+        self.assertEqual(requests.call_count, 2)
+        self.assertFalse(self.mac.sink.requests)
 
 
 class HostSelectionTest(unittest.TestCase):
+    def test_failed_exporter_does_not_block_another_swarm_on_the_same_host(self):
+        for failure in (subprocess.TimeoutExpired("ssh", 90), subprocess.CalledProcessError(1, "ssh"),
+                        subprocess.CompletedProcess("ssh", 0, stdout=b"invalid")):
+            with self.subTest(failure=failure):
+                host = remote.Host("dev", "/work")
+                success = subprocess.CompletedProcess("ssh", 0, stdout=b"{}")
+                with mock.patch.object(subprocess, "run", side_effect=[failure, success]):
+                    with self.assertRaises(store.Unavailable):
+                        remote.request(host, {"session": "first"})
+                    self.assertEqual(remote.request(host, {"session": "second"}), {})
+
     def test_only_explicit_host_aliases_and_absolute_paths(self):
         for values in (["box=-proxy:/work"], ["box=user shell:/work"], ["box=dev:relative"],
                        ["box=dev:/work", "box=other:/project"]):
