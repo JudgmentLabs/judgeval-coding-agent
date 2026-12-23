@@ -70,7 +70,8 @@ Each machine applies its capture rules before it returns spans over SSH. The par
 
 Sanitized spans can contain prompts, replies, and tool results. A noninteractive SSH shell can have fewer environment variables than the agent process. Environment rules only detect values available to the exporter. Configure shared redaction rules for sensitive data that can appear on several machines. If a remote machine has Judgment credentials, its destination must match the parent.
 
-An unreachable host, an opt-out, or an unverified launch defers the update for the whole swarm. Restore access or correct the settings. The watcher waits one minute after an SSH failure before it tries that host again. It checks idle remote workers once a minute. A new parent turn triggers a check as soon as the swarm finishes.
+An unreachable host, an opt-out, or an unverified launch defers the update for the whole swarm. Restore access or correct the settings.
+The watcher waits one minute after an SSH failure before it tries that host again. A busy worker or a settings error delays only its swarm for one minute. The watcher checks idle remote workers once a minute.
 
 Do not start a separate trace for a remote child. An earlier independent export cannot merge into the parent trace. A handoff or an unrelated top-level thread does not establish a delegation.
 

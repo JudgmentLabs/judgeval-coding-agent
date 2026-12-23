@@ -371,6 +371,18 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertNotIn(value, self.mac.sink.text())
         self.assertEqual(attrs(agents(self.mac.sink.spans())[-1])["judgment.output"], nested)
 
+    def test_tool_definition_keeps_its_type_and_field_names(self):
+        self.mac.box.env.update(DB_PASSWORD="function", NOTES_API_KEY="description")
+        rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        tool = {"type": "function", "name": "delegate_task", "description": "A function"}
+        rows.insert(2, dict(rows[2], payload={"type": "additional_tools", "tools": [tool]}))
+        local.write_log(self.mac.codex, rows)
+        self.trace()
+        definition, = [json.loads(attrs(s)["gen_ai.tool.definitions"])[0] for s in self.mac.sink.spans()
+                       if "gen_ai.tool.definitions" in attrs(s)]
+        self.assertEqual(definition["type"], "function")
+        self.assertEqual(definition["description"], "A [REDACTED:env:DB_PASSWORD]")
+
     def test_cancel_before_the_opening_message_keeps_a_later_follow_up(self):
         self.mac.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled'")
         self.dev.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE thread_id='review'")
@@ -400,7 +412,8 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         path = self.dev.claude
         rows = [json.loads(line) for line in path.read_text().splitlines()]
         rows[0]["message"]["content"] = "Use " + secret
-        rows[-1]["message"]["content"][0]["text"] = json.dumps({"value": secret})
+        inner = json.dumps({"value": secret}, ensure_ascii=False)
+        rows[-1]["message"]["content"][0]["text"] = json.dumps({"value": secret, "nested": inner})
         local.write_log(path, rows)
         self.trace()
         self.assertNotIn("WAREHOUSE_API_KEY", self.request.read_text())
@@ -414,6 +427,29 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
                 json.loads(attrs(span)["judgment.input"])
                 json.loads(attrs(span)["judgment.output"])
 
+    def test_overlapping_secret_drops_only_the_affected_text(self):
+        self.mac.box.env["DEV_SECRET_KEY"] = "00000000"
+        path = self.dev.claude
+        path.write_text(path.read_text().replace("Review this", "Check " + "0" * 40))
+        self.assertIn("model calls 3 · conversations in trace 2", self.trace())
+        _, child = agents(self.mac.sink.spans())
+        self.assertTrue(attrs(child)["judgment.redaction_error"])
+        self.assertNotIn("0" * 40, self.mac.sink.text())
+        self.assertEqual(attrs(child)["judgment.output"], "17")
+
+    def test_remote_numeric_argument_cannot_echo_a_parent_secret(self):
+        self.mac.box.env["WAREHOUSE_API_KEY"] = "987654321"
+        path = self.dev.claude
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[1]["message"]["content"][1]["input"].update(code=987654321, count=12)
+        local.write_log(path, rows)
+        self.trace()
+        self.assertNotIn("987654321", self.mac.sink.text())
+        tool, = [s for s in self.mac.sink.spans() if s["name"] == "Bash"]
+        value = json.loads(attrs(tool)["judgment.input"])
+        self.assertEqual(value["code"], "[REDACTED:env:WAREHOUSE_API_KEY]")
+        self.assertEqual(value["count"], 12)
+
 
 class HostSelectionTest(unittest.TestCase):
     def test_only_explicit_host_aliases_and_absolute_paths(self):
@@ -424,14 +460,32 @@ class HostSelectionTest(unittest.TestCase):
 
     def test_unavailable_machine_retries_after_a_delay(self):
         host = remote.Host("dev", "/work")
+        request = {"session": "first"}
         with mock.patch.object(remote.subprocess, "run", side_effect=OSError) as run:
             with mock.patch.object(remote.time, "monotonic", return_value=10):
                 with self.assertRaisesRegex(store.Unavailable, "SSH"):
-                    remote.request(host, {})
+                    remote.request(host, request)
                 with self.assertRaises(store.Pending):
-                    remote.request(host, {})
+                    remote.request(host, request)
                 self.assertEqual(run.call_count, 1)
             with mock.patch.object(remote.time, "monotonic", return_value=10 + remote.RECHECK_SECONDS):
                 with self.assertRaisesRegex(store.Unavailable, "SSH"):
-                    remote.request(host, {})
+                    remote.request(host, request)
                 self.assertEqual(run.call_count, 2)
+
+    def test_active_remote_delays_only_its_own_swarm(self):
+        host = remote.Host("dev", "/work")
+        first = {"session": "first"}
+        with mock.patch.object(remote.subprocess, "run") as run:
+            run.return_value.stdout = b'{"error":"A remote task is active."}'
+            with mock.patch.object(remote.time, "monotonic", return_value=10):
+                with self.assertRaisesRegex(store.Unavailable, "active"):
+                    remote.request(host, first)
+                run.return_value.stdout = b'{}'
+                self.assertEqual(remote.request(host, {"session": "second"}), {})
+                with self.assertRaises(store.Pending):
+                    remote.request(host, first)
+                self.assertEqual(run.call_count, 2)
+            with mock.patch.object(remote.time, "monotonic", return_value=10 + remote.RECHECK_SECONDS):
+                self.assertEqual(remote.request(host, first), {})
+                self.assertEqual(run.call_count, 3)

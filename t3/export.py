@@ -269,6 +269,7 @@ def _envelopes(event: dict):
                 yield from message.get("parts", ())
     yield from event.get("tool_calls") or ()
     yield from event.get("tool_results") or ()
+    yield from event.get("tool_definitions") or ()
 
 
 def _redact_events(events: list[dict], rules, secrets) -> list[dict]:
