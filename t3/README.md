@@ -97,6 +97,8 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
 - Give each worker a task with a clear end. Ask for a result at each review point. An open turn does not publish its model calls.
 - A completed worker can appear before its coordinator. The worker keeps its parent conversation ID.
   The watcher adds both directions of the link when it can verify both spans.
+- For reviews during a long coordinator turn, use T3 delegation. Start native helpers inside workers.
+  A coordinator that has used native helpers can resume them. Its recipients can wait until the turn ends.
 - If a native helper can own a launch or send, the recipient waits for the sender's tool record.
   Later turns in that conversation also wait. The preview reports the number of affected turns in `awaiting_sender`.
   Check `held_turns` for the affected machine, thread and run.
@@ -193,13 +195,18 @@ For a command inside Codex `exec`, return the full T3 result to the caller. The 
 One wrapper can issue several commands. Each command has its own delivery span.
 If the script yields, collect its complete result with `wait`. Keep the original cell ID.
 The script can start before the first T3 task. A later turn can collect the result.
+
+Only the issuing script should print the complete launch or send receipt.
+For status checks, print the status and summary. Two overlapping scripts can otherwise return identical receipts.
+The adapter prefers a direct invocation. For wrappers, it checks the recorded source, the delivery ID and the command times.
+If T3 records both calls on the coordinator, a copy of the receipt can cause incorrect attribution.
 If the adapter cannot verify which helper issued the command, live mode holds the affected recipient.
 Other workers can still export. The default mode waits for a complete tree.
 
 T3 can shorten a tool result to a set of IDs. The adapter checks those IDs against the task and the message on the recipient thread. A rejected tool request has no delivery link, even if the MCP call completed.
 
 If T3 records only the incoming message, a single verified session can identify the sender.
-Live mode waits for a receipt when a helper could have issued the command.
+Live mode waits for a receipt if a helper could have issued the command or the sender has multiple sessions.
 When the receipt arrives, the adapter adds both links without a second model observation.
 If the record never arrives, the recipient can stay in `held_turns` after all runs close.
 Check the native result and the T3 task before you resume. Do not delete receipts to release a held turn.

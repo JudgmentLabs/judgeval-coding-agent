@@ -500,6 +500,32 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.mac.codex_follow_up(3)
         self.collect_coordinator_launch()
 
+    def test_an_abandoned_helper_cell_does_not_hide_a_confirmed_coordinator_launch(self):
+        self.start_coordinator_script()
+        self.yield_helper_command("Unrelated")
+        receipt = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        self.poll_coordinator_script(receipt)
+        self.assertIn("model calls 5", self.trace("--live"))
+        self.assertIn("No new turns", self.trace())
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["main", "main"])
+
+    def test_competing_script_receipts_need_a_verified_source(self):
+        self.start_coordinator_script()
+        receipt = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        self.return_receipt_in_second_turn(receipt)
+        log, helper, _ = self.yield_helper_command("Pending")
+        self.collect_helper_receipt(log, helper, receipt, ordinal=3)
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,"
+                            "'$.nativeItemRef.strength','weak') WHERE type='dynamic_tool'")
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.assertNotIn("Review this", self.mac.sink.text())
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,"
+                            "'$.nativeItemRef.strength','strong') WHERE type='dynamic_tool'")
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_one_helper_wrapper_can_print_adjacent_launch_and_send_receipts(self):
         self.follow_up()
         self.resume("main")
@@ -536,6 +562,15 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         calls = [attrs(s) for s in spans.values() if s["name"] == "claude-sonnet-5-5"]
         self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["main", "main"])
 
+    def test_canceled_calls_with_multiple_text_blocks_cannot_block_an_unrelated_worker(self):
+        blocks = [{"type": "text", "text": json.dumps({"taskId": key})} for key in ("one", "two")]
+        for name in ("t3_thread_read", "delegate_task"):
+            self.mac.add("turn_items", "main", "main1", "main1", "dynamic_tool", None, "cancelled", json.dumps({
+                "toolName": "mcp__t3-code__tool_call", "input": {"name": name}, "output": {"content": blocks},
+            }))
+        self.assertIn("model calls 3", self.trace("--live"))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["links"], 1)
+
     def test_a_helper_echo_during_a_pending_launch_waits_for_the_original_receipt(self):
         self.start_coordinator_script()
         log, rows = self.wrapped_helper({"taskId": "launch", "remoteChild": self.child}, turn=2)
@@ -545,6 +580,21 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.trace("--live")
         self.assertNotIn("Review this", self.mac.sink.text())
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.mac.codex_follow_up(3)
+        self.collect_coordinator_launch()
+
+    def test_a_helper_query_can_span_the_original_launch_and_return_before_the_wait(self):
+        self.start_coordinator_script()
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""", (iso(START + 85), iso(START + 86)))
+        log, rows = self.wrapped_helper({"taskId": "launch", "remoteChild": self.child}, turn=2)
+        for row, offset in zip(rows, [72, 73, 74, 75, 90, 91, 92]):
+            row["timestamp"] = iso(START + offset)
+        local.write_log(log, rows)
+        self.trace("--live")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["awaiting_sender"], 1)
+        self.assertEqual(report["conversations"]["review"]["accepted"], 0)
         self.mac.codex_follow_up(3)
         self.collect_coordinator_launch()
 
@@ -716,6 +766,45 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("model calls 5", self.trace("--live"))
         self.send("main", delivery="started")
         self.assertIn("model calls 0", self.trace("--live"))
+        self.check_late_delivery()
+
+    def new_coordinator_session(self):
+        self.mac.turn("main", "codex", "t2", ordinal=2)
+        ref = {"nativeId": "next", "strength": "strong", "driver": "codex"}
+        self.mac.add("provider_threads", "main", "new", "codex", None, json.dumps({"nativeThreadRef": ref}))
+        self.mac.db.execute(f"UPDATE {PREFIX}provider_turns SET provider_thread_id='new' WHERE provider_turn_id='main2'")
+        self.mac.db.execute(f"UPDATE {PREFIX}run_attempts SET payload_json=json_set(payload_json,'$.nativeThreadId','next') "
+                            "WHERE run_id='main2'")
+        rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        rows[0]["payload"]["id"] = "next"
+        rows[1]["payload"]["turn_id"] = rows[-1]["payload"]["turn_id"] = "t2"
+        rows[3:5] = [dict(rows[3], payload={"type": "message", "role": "assistant",
+                                          "content": [{"type": "output_text", "text": "Done"}]})]
+        local.write_log(self.mac.codex.with_name("rollout-date-next.jsonl"), rows)
+
+    def test_a_new_coordinator_session_does_not_erase_a_previously_verified_sender(self):
+        self.resume("main")
+        self.trace("--live")
+        self.new_coordinator_session()
+        self.trace("--live")
+        review = [attrs(s) for s in agents(self.mac.sink.spans()) if attrs(s)["judgment.agent_id"] == "review"]
+        self.assertEqual(review[-1]["agent.t3.sender_agent_id"], "main")
+
+    def test_a_late_send_after_a_session_change_identifies_the_sender_on_each_call(self):
+        self.new_coordinator_session()
+        self.set_run(self.mac, "main2", "running")
+        self.resume("main")
+        self.trace("--live")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["awaiting_sender"], 1)
+        self.assertEqual(report["conversations"]["review"]["accepted"], 2)
+        self.send("main", delivery="started")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id='main2',run_id='main2'
+                                WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
+        self.set_run(self.mac, "main2", "completed")
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "next", "next"])
         self.check_late_delivery()
 
     def test_live_can_add_a_link_to_a_turn_from_a_standard_export(self):

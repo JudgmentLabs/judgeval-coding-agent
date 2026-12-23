@@ -213,17 +213,24 @@ def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]
             yield command
 
 
-def _receipt_owner(turn: Turn, start: int | None, matches: list[_Command], pending: list[_Command]) -> list | None:
+def _receipt_owner(turn: Turn, link: Link, matches: list[_Command], pending: list[_Command]) -> list | None:
     # A second agent can repeat the receipt before the original script returns.
-    if start is not None:
+    if link.start:
+        start = milliseconds(link.start)
         active = [c for c in matches if c.start <= start and (c.end is None or c.end >= start)]
         if active:
             matches = active
             pending = [c for c in pending if c.start <= start]
-            # A receipt returned in the launch turn takes precedence over an older script's later echo.
-            if any(c.turn == turn.provider_turn and not c.yielded for c in matches):
-                matches = [c for c in matches if c.turn == turn.provider_turn or not c.yielded]
-                pending = [c for c in pending if c.turn == turn.provider_turn]
+            # Prefer a direct invocation. A wrapper can also print the result of a status query.
+            direct = [c for c in active if not c.wrapped]
+            if direct:
+                matches, pending = direct, []
+            elif link.call_id or link.message:
+                # Use a matching command on the recorded thread only with a native tool ID or send ID.
+                # A task record alone cannot distinguish overlapping scripts that printed the same result.
+                projected = [c for c in active if c.agent == link.native_sender]
+                if projected:
+                    matches, pending = projected, []
     first = min(matches, key=lambda c: c.start)
     if any(c.agent != first.agent and (first.end is None or c.start <= first.end) for c in chain(matches, pending)):
         return None
@@ -306,7 +313,7 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
                     matches.append(command)
                     break
         if matches:
-            calls[key] = _receipt_owner(turn, start, matches, pending)
+            calls[key] = _receipt_owner(turn, link, matches, pending)
         elif link.native_sender:
             # T3 identified the helper but omitted the turn. A later resume can have its own commands.
             calls[key] = [sender_turns.pop(), link.call_id, link.native_sender] if len(sender_turns) == 1 else None
@@ -414,6 +421,20 @@ def deliveries(tree: Tree) -> Iterator[tuple[Link, list[Turn], Turn | None]]:
         yield link, children, arrival
 
 
+def link_version(span: dict) -> str:
+    # Task status, delivery, and both ends of a link can change after the model has finished.
+    fields = [a for a in span["attributes"] if a["key"].startswith(("agent.t3.", "judgment.link."))]
+    return spans._ident(16, json.dumps(fields, sort_keys=True), span["startTimeUnixNano"], span["endTimeUnixNano"])
+
+
+def sender_sessions(tree: Tree) -> dict[str, set[str]]:
+    sessions = defaultdict(set)
+    for turn in tree.turns:
+        if turn.provider_turn and turn.session:
+            sessions[turn.thread].add(turn.session)
+    return sessions
+
+
 def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]], sent: dict) -> int:
     pending_links = 0
     bound = [turn for turn in tree.turns if turn.provider_turn]
@@ -421,6 +442,7 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
     if len(by_turn) != len(bound):
         raise Unavailable("T3 reported a duplicate provider turn.")
     groups = {turn: trace_spans(payload) for turn, payload in turns.items()}
+    sessions = sender_sessions(tree)
     tasks = {}
     openings = set()
     for link, children, arrival in deliveries(tree):
@@ -473,12 +495,17 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
         # A terminal send can leave only the recipient's opening message. Never invent a source tool.
         if not turn.sender_thread or (turn.thread, turn.run, turn.opening_message) in openings:
             continue
-        senders = {t.session for t in bound if t.thread == turn.sender_thread}
-        if len(senders) == 1:
-            root["attributes"].extend(spans._attrs([
+        senders = sessions.get(turn.sender_thread, ())
+        version = sent.get(turn, {}).get(root["spanId"], "").removesuffix(":partial")
+        for sender in senders:
+            attributes = spans._attrs([
                 ("agent.t3.message_id", spans._ident(32, "t3-message", turn.opening_message)),
-                ("agent.t3.sender_agent_id", senders.pop()),
-            ]))
+                ("agent.t3.sender_agent_id", sender),
+            ])
+            # A later session must not erase an earlier sender. Verify the exact accepted attributes.
+            if len(senders) == 1 or version == link_version(dict(root, attributes=root["attributes"] + attributes)):
+                root["attributes"].extend(attributes)
+                break
     return pending_links
 
 

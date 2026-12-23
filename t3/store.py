@@ -369,6 +369,22 @@ def tool_receipt(value, depth: int = 0) -> dict:
     return value
 
 
+def _command_name(tool: str, wrapped: str | None) -> str | None:
+    name = T3_TOOLS[tool]
+    return wrapped if name == "tool_call" else name
+
+
+def _stopped_task(tool: str, wrapped: str | None, output) -> str | None:
+    if _command_name(tool, wrapped) != "delegate_task":
+        return None
+    try:
+        task = tool_receipt(output).get("taskId")
+    except (Unavailable, ValueError, RecursionError):
+        # A canceled invocation can leave an incomplete result. It cannot prove the launch.
+        return None
+    return task if isinstance(task, str) else None
+
+
 def _t3_calls(db: sqlite3.Connection, thread: str, native_sender: str | None = None) -> tuple[list, set]:
     rows = db.execute(f"""
         SELECT rowid, provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
@@ -386,7 +402,7 @@ def _t3_calls(db: sqlite3.Connection, thread: str, native_sender: str | None = N
     calls = []
     rejected = set()
     for item, turn, call, start, end, tool, wrapped, output, environment in rows:
-        name = wrapped if T3_TOOLS[tool] == "tool_call" else T3_TOOLS[tool]
+        name = _command_name(tool, wrapped)
         if name not in ("delegate_task", *SEND_TOOLS):
             continue
         result = tool_receipt(output)
@@ -666,10 +682,11 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         ORDER BY r.ordinal, a.attempt_ordinal, v.ordinal
     """, (thread,))
     tools = {}
-    for item, turn_id, call, start, end, status, stopped_output in db.execute(f"""
+    for item, turn_id, call, start, end, status, tool, wrapped, stopped_output in db.execute(f"""
         SELECT rowid, provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
                    THEN json_extract(payload_json, '$.nativeItemRef.nativeId') END,
                json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.completedAt'), status,
+               json_extract(payload_json, '$.toolName'), json_extract(payload_json, '$.input.name'),
                CASE WHEN type = 'dynamic_tool' AND status IN ('cancelled', 'interrupted')
                     AND json_extract(payload_json, '$.toolName') IN ({','.join('?' for _ in T3_TOOLS)})
                    THEN json_extract(payload_json, '$.output') END
@@ -679,8 +696,8 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         # The MCP transport can succeed when the application rejects the request.
         if item in rejected:
             status = "failed"
-        task = tool_receipt(stopped_output).get("taskId") if stopped_output else None
-        tools.setdefault(turn_id, []).append(Tool(call, start, end, status, task if isinstance(task, str) else None))
+        task = _stopped_task(tool, wrapped, stopped_output) if stopped_output else None
+        tools.setdefault(turn_id, []).append(Tool(call, start, end, status, task))
     compactions = {row[0] for row in db.execute("""
         SELECT provider_turn_id FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ? AND type = 'compaction' AND status = 'completed'

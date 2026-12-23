@@ -143,12 +143,6 @@ def _sent_turns(receipts: dict[store.Turn, Path], policy: str) -> dict[store.Tur
     return sent
 
 
-def _link_version(span: dict) -> str:
-    # Task status, delivery, and both ends of a link can change after the model has finished.
-    fields = [a for a in span["attributes"] if a["key"].startswith(("agent.t3.", "judgment.link."))]
-    return spans._ident(16, json.dumps(fields, sort_keys=True), span["startTimeUnixNano"], span["endTimeUnixNano"])
-
-
 def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[dict[store.Turn, str], set[str]]:
     # A later export can add a link even if the first export saw a settled swarm.
     pending = {}
@@ -168,7 +162,7 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
                 versions[key] = previous[key]
                 unchanged.add(key)
                 continue
-            version = _link_version(span) if kind in ("tool", "span", "agent") else ""
+            version = export.link_version(span) if kind in ("tool", "span", "agent") else ""
             versions[key] = version
             if legacy and (not previous or key in previous):
                 # Refresh both ends of a delivery once. Never upload the old model calls again.
@@ -204,6 +198,8 @@ def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unv
     # A native helper can own the launch or send. The stored model call cannot change its parent later.
     senders = _possible_helper_senders(swarm)
     unknown = {t.provider_turn for t in swarm.turns if not t.end and t.thread in senders and t.provider_turn}
+    # An incoming message identifies a thread. After a session change, only the send identifies its conversation.
+    senders.update(thread for thread, sessions in export.sender_sessions(swarm).items() if len(sessions) > 1)
     openings = set()
     launches = set()
     messages = set()
