@@ -7,7 +7,7 @@ import re
 import subprocess
 import time
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, replace
 
 from judgment_core import redact, spans
 from t3 import export, store
@@ -20,7 +20,6 @@ class Host:
     alias: str
     project: str
     retry_at: float = 0
-    session_retries: dict[str, float] = field(default_factory=dict)
 
 
 def hosts(values: list[str]) -> dict[str, Host]:
@@ -36,9 +35,8 @@ def hosts(values: list[str]) -> dict[str, Host]:
 
 
 def request(host: Host, data: dict) -> dict:
-    session = data["session"]
-    if time.monotonic() < max(host.retry_at, host.session_retries.get(session, 0)):
-        raise store.Pending("The T3 watcher will retry the remote export.")
+    if time.monotonic() < host.retry_at:
+        raise store.Unavailable(f"The T3 watcher will retry SSH on {host.alias}.")
     # The user's SSH config selects the host and key. No value from T3 enters the shell command.
     command = ["ssh", "-T", "-C", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=8",
                "-oClearAllForwardings=yes", "-oForwardAgent=no", "--", host.alias,
@@ -51,10 +49,7 @@ def request(host: Host, data: dict) -> dict:
         host.retry_at = time.monotonic() + RECHECK_SECONDS
         raise store.Unavailable(f"Cannot run the T3 exporter on {host.alias}. Check SSH and the remote installation.") from None
     if reply.get("error"):
-        # An active worker or a settings error in one swarm must not delay other swarms on this host.
-        host.session_retries[session] = time.monotonic() + RECHECK_SECONDS
         raise store.Unavailable(f"T3 on {host.alias}: {reply['error']}")
-    host.session_retries.pop(session, None)
     return reply
 
 
@@ -98,12 +93,16 @@ def _redact_text(key: str, text: str, kind: str, pairs: list, counts: Counter) -
         if kind == "tool" and key in ("judgment.input", "judgment.output"):
             try:
                 data = json.loads(text)
+                if isinstance(data, (dict, list)):
+                    matches = Counter()
+                    clean = _payload(data, pairs, matches)
+                    if clean != data:
+                        result = json.dumps(clean, ensure_ascii=False)
+                        counts.update(matches)
+                        return result
             except (ValueError, RecursionError):
-                data = None
-            if isinstance(data, (dict, list)):
-                clean = _payload(data, pairs, counts)
-                if clean != data:
-                    return json.dumps(clean, ensure_ascii=False)
+                # Plain text and deeply nested tool results still need the literal check below.
+                pass
         return _payload(text, pairs, counts)
     value = json.loads(text)
     for item in value:

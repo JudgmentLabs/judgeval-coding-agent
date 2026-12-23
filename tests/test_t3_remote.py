@@ -4,12 +4,14 @@ import json
 import os
 import shlex
 import unittest
+from contextlib import ExitStack
+from pathlib import Path
 from unittest import mock
 
 import test_t3 as local
 from fake_sink import attrs, roots
 from support import REPO, SECRETS
-from t3 import remote, store
+from t3 import cli, remote, store
 from test_t3 import END, PREFIX, START, agents, iso
 
 
@@ -450,6 +452,40 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(value["code"], "[REDACTED:env:WAREHOUSE_API_KEY]")
         self.assertEqual(value["count"], 12)
 
+    def test_deep_tool_result_keeps_the_swarm_and_hides_the_secret(self):
+        secret = "deep-fixture-secret"
+        self.mac.box.env["DEV_SECRET_KEY"] = secret
+        path = self.dev.claude
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[2]["message"]["content"][0]["content"] = "[" * 1500 + json.dumps(secret) + "]" * 1500
+        local.write_log(path, rows)
+        self.assertIn("model calls 3 · conversations in trace 2", self.trace())
+        self.assertNotIn(secret, self.mac.sink.text())
+        self.assertEqual(attrs(agents(self.mac.sink.spans())[-1])["judgment.output"], "17")
+
+    def test_remote_error_delays_the_whole_swarm_but_no_other_root(self):
+        self.mac.db.commit()
+        args = ["judgment-trace t3", "--follow", "--remote", self.remote]
+        seen = []
+
+        def collect(db, home, cwd, project, root, *args):
+            seen.append(root)
+            if root == "main":
+                raise store.Unavailable("The second machine is busy.")
+
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, self.mac.box.env, clear=True))
+            stack.enter_context(mock.patch.object(Path, "cwd", return_value=self.mac.box.project))
+            stack.enter_context(mock.patch("sys.argv", args))
+            stack.enter_context(mock.patch.object(store, "roots", return_value=["main", "other"]))
+            stack.enter_context(mock.patch.object(cli, "collect", side_effect=collect))
+            clock = stack.enter_context(mock.patch.object(cli, "time"))
+            clock.monotonic.side_effect = lambda: clock.sleep.call_count * (remote.RECHECK_SECONDS // 2)
+            clock.sleep.side_effect = [None, None, KeyboardInterrupt]
+            with self.assertRaises(KeyboardInterrupt):
+                cli.main()
+        self.assertEqual(seen, ["main", "other", "other", "main", "other"])
+
 
 class HostSelectionTest(unittest.TestCase):
     def test_only_explicit_host_aliases_and_absolute_paths(self):
@@ -465,27 +501,10 @@ class HostSelectionTest(unittest.TestCase):
             with mock.patch.object(remote.time, "monotonic", return_value=10):
                 with self.assertRaisesRegex(store.Unavailable, "SSH"):
                     remote.request(host, request)
-                with self.assertRaises(store.Pending):
+                with self.assertRaisesRegex(store.Unavailable, "retry SSH"):
                     remote.request(host, request)
                 self.assertEqual(run.call_count, 1)
             with mock.patch.object(remote.time, "monotonic", return_value=10 + remote.RECHECK_SECONDS):
                 with self.assertRaisesRegex(store.Unavailable, "SSH"):
                     remote.request(host, request)
                 self.assertEqual(run.call_count, 2)
-
-    def test_active_remote_delays_only_its_own_swarm(self):
-        host = remote.Host("dev", "/work")
-        first = {"session": "first"}
-        with mock.patch.object(remote.subprocess, "run") as run:
-            run.return_value.stdout = b'{"error":"A remote task is active."}'
-            with mock.patch.object(remote.time, "monotonic", return_value=10):
-                with self.assertRaisesRegex(store.Unavailable, "active"):
-                    remote.request(host, first)
-                run.return_value.stdout = b'{}'
-                self.assertEqual(remote.request(host, {"session": "second"}), {})
-                with self.assertRaises(store.Pending):
-                    remote.request(host, first)
-                self.assertEqual(run.call_count, 2)
-            with mock.patch.object(remote.time, "monotonic", return_value=10 + remote.RECHECK_SECONDS):
-                self.assertEqual(remote.request(host, first), {})
-                self.assertEqual(run.call_count, 3)

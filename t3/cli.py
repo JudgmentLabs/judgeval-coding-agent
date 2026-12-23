@@ -328,7 +328,7 @@ def main() -> int:
             return 0
         project = None
         locked = False
-        warnings = {}
+        deferrals = {}
         oversized = set()
         watched = {}
         while True:
@@ -349,11 +349,12 @@ def main() -> int:
                 continue
             locked = False
             for thread in threads:
-                if thread in oversized:
+                previous, retry_at = deferrals.get(thread, (None, 0))
+                if thread in oversized or time.monotonic() < retry_at:
                     continue
                 try:
                     collect(db, home, cwd, project, thread, False, watched, hosts)
-                    warnings.pop(thread, None)
+                    deferrals.pop(thread, None)
                 except store.Pending:
                     continue
                 except _SpanTooLarge as error:
@@ -365,9 +366,11 @@ def main() -> int:
                     if args.thread and isinstance(error, store.InvalidRoot):
                         raise
                     reason = str(error) if isinstance(error, store.Unavailable) else type(error).__name__
-                    if warnings.get(thread) != reason:
+                    if previous != reason:
                         print(f"T3 export deferred. {reason}", file=sys.stderr, flush=True)
-                        warnings[thread] = reason
+                    # A retry reads the entire swarm, including the machines that already replied.
+                    retry_at = time.monotonic() + remote.RECHECK_SECONDS if hosts else 0
+                    deferrals[thread] = (reason, retry_at)
             time.sleep(3)
 
 
