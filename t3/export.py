@@ -7,11 +7,11 @@ from collections import defaultdict, deque
 from dataclasses import replace
 from pathlib import Path
 
-from judgment_core import flush, redact, spans
+from judgment_core import __version__, flush, redact, spans
 from judgment_core.assemble import turn_key
 from judgment_core.messages import text_message
 from t3 import providers
-from t3.store import STOPPED, Link, Turn, Unavailable, milliseconds
+from t3.store import STOPPED, Link, Tree, Turn, Unavailable, milliseconds
 
 
 def field(span: dict, name: str) -> str:
@@ -50,28 +50,32 @@ def _host_span(group: list[dict], name: str, identity: str, start: str, end: str
     return span
 
 
-def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None) -> None:
+def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None, owner: str) -> None:
     task = spans._ident(32, "t3-task", link.task) if link.task else None
     message = spans._ident(32, "t3-message", link.message) if link.message else None
     matches = [s for s in parent if link.call_id and field(s, "gen_ai.tool.call.id") == link.call_id]
     if len(matches) > 1:
         raise Unavailable("Two tools refer to the same T3 launch.")
-    if matches:
-        invocation = matches[0]
-    else:
+    invocation = matches[0] if matches else None
+    if not invocation and parent and link.end:
         name = "T3 send" if message else "T3 delegation"
         outcome = link.transport if arrival and link.transport else link.status
         invocation = _host_span(parent, name, message or task, link.start, link.end, outcome)
-    source = next(s for s in parent if s["spanId"] == invocation["parentSpanId"])
+    # An open provider turn has a verified session but no exported tool yet.
+    sender = conversation = owner
+    if invocation:
+        source = next(s for s in parent if s["spanId"] == invocation["parentSpanId"])
+        sender = field(source, "judgment.agent_id")
+        conversation = field(source, "gen_ai.conversation.id")
     if not message:
         # A later run in the same child thread keeps the parent even if the launch was canceled.
         for group in children:
             group[-1]["attributes"].extend(spans._attrs([
-                ("judgment.parent_agent_id", field(source, "judgment.agent_id")),
-                ("agent.t3.parent_conversation_id", field(source, "gen_ai.conversation.id")),
+                ("judgment.parent_agent_id", sender), ("agent.t3.parent_conversation_id", conversation),
             ]))
     if not arrival:
-        invocation["attributes"].extend(spans._attrs([("agent.t3.task_id", task), ("agent.t3.task_status", link.status)]))
+        if invocation:
+            invocation["attributes"].extend(spans._attrs([("agent.t3.task_id", task), ("agent.t3.task_status", link.status)]))
         return
     target = arrival[-1]
     if link.transport == "steered":
@@ -79,36 +83,38 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
         target = _host_span(arrival, "T3 message", message, link.received_at, link.received_at, link.transport)
         if task and link.received_run == link.child_run:
             target["attributes"].append(spans._attr("agent.t3.task_id", task))
-    if field(invocation, "judgment.link.target_span_id") or field(target, "judgment.link.source_span_id"):
-        raise Unavailable("A T3 span has conflicting links.")
-    invocation["attributes"].extend(spans._attrs([
-        ("judgment.link.target_trace_id", target["traceId"]), ("judgment.link.target_span_id", target["spanId"]),
-        ("agent.t3.task_id", task), ("agent.t3.task_status", link.status if task else None),
-        ("agent.t3.completion_delivery", link.delivery), ("agent.t3.message_id", message),
-        ("agent.t3.delivery", link.transport),
-    ]))
-    target["attributes"].extend(spans._attrs([
-        ("judgment.link.source_trace_id", invocation["traceId"]), ("judgment.link.source_span_id", invocation["spanId"]),
-    ]))
+    if invocation:
+        if field(invocation, "judgment.link.target_span_id") or field(target, "judgment.link.source_span_id"):
+            raise Unavailable("A T3 span has conflicting links.")
+        invocation["attributes"].extend(spans._attrs([
+            ("judgment.link.target_trace_id", target["traceId"]), ("judgment.link.target_span_id", target["spanId"]),
+            ("agent.t3.task_id", task), ("agent.t3.task_status", link.status if task else None),
+            ("agent.t3.completion_delivery", link.delivery), ("agent.t3.message_id", message),
+            ("agent.t3.delivery", link.transport),
+        ]))
+        target["attributes"].extend(spans._attrs([
+            ("judgment.link.source_trace_id", invocation["traceId"]), ("judgment.link.source_span_id", invocation["spanId"]),
+        ]))
     if message:
         # Retries keep the opening message. Only one span records delivery.
         recipients = [target] if link.transport == "steered" else [group[-1] for group in children]
         for recipient in recipients:
             recipient["attributes"].extend(spans._attrs([
-                ("agent.t3.message_id", message), ("agent.t3.sender_agent_id", field(source, "judgment.agent_id")),
+                ("agent.t3.message_id", message), ("agent.t3.sender_agent_id", sender),
             ]))
 
 
-def connect(turns: dict[Turn, dict], links: list[Link]) -> None:
-    by_turn = {turn.provider_turn: turn for turn in turns}
-    if len(by_turn) != len(turns):
+def connect(turns: dict[Turn, dict], tree: Tree) -> None:
+    bound = [turn for turn in tree.turns if turn.provider_turn]
+    by_turn = {turn.provider_turn: turn for turn in bound}
+    if len(by_turn) != len(bound):
         raise Unavailable("T3 reported a duplicate provider turn.")
     groups = {turn: trace_spans(payload) for turn, payload in turns.items()}
     tasks = {}
     openings = set()
-    for link in links:
+    for link in tree.links:
         parent = by_turn.get(link.provider_turn)
-        children = [t for t in turns if t.thread == link.child]
+        children = [t for t in tree.turns if t.thread == link.child]
         run = link.received_run or link.child_run
         if link.message:
             children = [t for t in children if t.run == run]
@@ -116,8 +122,10 @@ def connect(turns: dict[Turn, dict], links: list[Link]) -> None:
                 children = [t for t in children if not t.opening_message or t.opening_message == link.message]
         arrival = next((t for t in children if t.run == run
                         and (not link.target_turn or t.provider_turn == link.target_turn)), None)
-        if not parent or (link.message and not arrival and link.status not in STOPPED):
+        if not parent or (link.message and not arrival and link.status not in STOPPED and link.received_run):
             raise Unavailable("T3 could not verify both ends of a link.")
+        if link.message and (not link.received_run or (arrival and not arrival.end)):
+            continue
         if not link.message and arrival and (arrival != children[0] or arrival.sender_thread not in (None, parent.thread)):
             raise Unavailable("T3 could not verify the child run.")
         # A moved message keeps its source task. The destination run has its own task.
@@ -127,7 +135,7 @@ def connect(turns: dict[Turn, dict], links: list[Link]) -> None:
                 raise Unavailable("Two T3 tasks claim the same run.")
         if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
-        _link(link, groups[parent], [groups[t] for t in children], groups.get(arrival))
+        _link(link, groups.get(parent, []), [groups[t] for t in children if t.end], groups.get(arrival), parent.session)
     for turn, group in groups.items():
         root = group[-1]
         # The parent belongs to the thread. The task belongs to one run, including its retries.
@@ -139,7 +147,7 @@ def connect(turns: dict[Turn, dict], links: list[Link]) -> None:
         # A terminal send can leave only the recipient's opening message. Never invent a source tool.
         if not turn.sender_thread or (turn.thread, turn.run, turn.opening_message) in openings:
             continue
-        senders = {t.session for t in turns if t.thread == turn.sender_thread}
+        senders = {t.session for t in bound if t.thread == turn.sender_thread}
         if len(senders) == 1:
             root["attributes"].extend(spans._attrs([
                 ("agent.t3.message_id", spans._ident(32, "t3-message", turn.opening_message)),
@@ -194,17 +202,15 @@ def _attribute_calls(group: list[dict]) -> None:
             span["attributes"].extend(a for a in owner["attributes"] if a["key"] in agent_keys)
 
 
-def thread_trace(turns: dict[Turn, dict], pending: set[Turn], sent: set[str] | None = None) -> dict:
+def thread_trace(turns: dict[Turn, dict], pending: set[Turn], unchanged: set[str], *,
+                 coordinator: str, active: bool, environment: str, revision: int) -> dict:
     """Send new calls and refresh the spans that contain them."""
-    first = next(iter(turns))
-    payload = turns[first]
     groups = {turn: trace_spans(body) for turn, body in turns.items()}
     if len({s["spanId"] for group in groups.values() for s in group}) != sum(map(len, groups.values())):
         raise Unavailable("More than one event produced the same T3 span.")
-    coordinator = [group[-1] for turn, group in groups.items() if turn.thread == first.thread]
-    root = coordinator[0]
+    closed = [group[-1] for turn, group in groups.items() if turn.thread == coordinator]
+    root = next(iter(groups.values()))[-1]
     trace_id = root["traceId"]
-    revision = sum(len(group) for group in groups.values())
     host = spans._span(
         trace_id=trace_id, span_id=spans._ident(16, trace_id, "host"), parent=None, name="T3 Code",
         start_ms=min(milliseconds(turn.start) for turn in turns),
@@ -212,8 +218,9 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn], sent: set[str] | N
         attributes=spans._attrs([
             ("judgment.span_kind", "span"), ("judgment.session_id", field(root, "judgment.session_id")),
             ("judgment.customer_user_id", field(root, "judgment.customer_user_id")),
-            ("judgment.input", field(root, "judgment.input")),
-            ("judgment.output", field(coordinator[-1], "judgment.output")),
+            ("judgment.input", field(closed[0], "judgment.input") if closed else None),
+            ("judgment.output", field(closed[-1], "judgment.output") if closed else None),
+            ("agent.t3.snapshot", "partial" if active else None),
             ("judgment.update_id", revision),
         ]),
     )
@@ -224,17 +231,21 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn], sent: set[str] | N
         if turn in pending:
             _attribute_calls(group)
             for span in group:
-                if sent and span["spanId"] in sent:
-                    if field(span, "judgment.span_kind") != "agent":
-                        continue
+                if span["spanId"] in unchanged:
+                    continue
+                if field(span, "judgment.span_kind") in ("agent", "tool", "span"):
                     span["attributes"].append(spans._attr("judgment.update_id", revision))
                 additions.append(span)
     spans._contain([group[-1] for group in groups.values()] + [host])
-    for attr in payload["resourceSpans"][0]["resource"]["attributes"]:
-        if attr["key"] in ("service.name", "agent.harness"):
-            attr["value"]["stringValue"] = "t3-code"
-    trace_spans(payload)[:] = additions + [host]
-    return payload
+    # A remote child can finish before the first local turn. Its fragment has no resource.
+    resource = spans._attrs([
+        ("service.name", "t3-code"), ("service.version", __version__), ("agent.harness", "t3-code"),
+        ("deployment.environment.name", environment), ("telemetry.sdk.name", "judgment-tracing"),
+        ("telemetry.sdk.version", __version__),
+    ])
+    scope = {"name": "judgment-tracing", "version": __version__}
+    return {"resourceSpans": [{"resource": {"attributes": resource},
+                               "scopeSpans": [{"scope": scope, "spans": additions + [host]}]}]}
 
 
 def _failed_calls(events: list[dict], group: list[dict]) -> None:

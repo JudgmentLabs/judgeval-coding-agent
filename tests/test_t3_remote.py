@@ -91,6 +91,90 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("remote", self.dev.trace(thread="review", success=False))
         self.assertFalse(self.dev.sink.requests)
 
+    def set_run(self, host, run, status):
+        end = END if status == "completed" else None
+        host.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status=? WHERE run_id=?", (end, status, run))
+        host.db.execute(f"UPDATE {PREFIX}provider_turns SET completed_at=?, status=? WHERE provider_turn_id=?",
+                        (end, status, run))
+
+    def test_live_remote_turn_finishes_after_the_parent(self):
+        self.set_run(self.dev, "review1", "running")
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=NULL, status='running'")
+        self.assertIn("active", self.trace(success=False))
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(set(report["conversations"]), {"main"})
+        self.assertEqual(report["conversations"]["main"]["accepted"], 0)
+        self.assertEqual(report["active_tasks"], 1)
+        self.assertEqual(report["open_turns"][0]["driver"], "claudeAgent")
+        self.assertFalse(self.mac.sink.requests)
+        self.trace("--live")
+        first = self.mac.sink.spans()
+        self.assertNotIn("Review this", self.reply.read_text())
+        self.assertNotIn("judgment.link.target_span_id", self.mac.sink.text())
+        self.assertEqual(len(agents(first)), 1)
+        self.assertIn("No new turns", self.trace("--live"))
+        self.set_run(self.dev, "review1", "completed")
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=?, status='completed'", (END,))
+        self.trace()
+        self.assertIn("No new turns", self.trace("--live"))
+        spans = self.mac.sink.spans()
+        calls = [s for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(len({s["spanId"] for s in calls}), 3)
+        self.assertEqual(len({s["traceId"] for s in spans}), 1)
+        launch, updated = [s for s in spans if s["name"] == "delegate_task"]
+        self.assertEqual(updated["spanId"], launch["spanId"])
+        self.assertEqual(attrs(updated)["agent.t3.task_status"], "completed")
+        child, = [s for s in agents(spans) if attrs(s)["judgment.agent_id"] == "review"]
+        self.assertEqual(attrs(updated)["judgment.link.target_span_id"], child["spanId"])
+        self.assertEqual(attrs(child)["judgment.link.source_span_id"], updated["spanId"])
+        self.assertGreater(int(attrs(updated)["judgment.update_id"]), 0)
+
+    def test_live_child_appears_before_the_coordinator_closes(self):
+        self.set_run(self.mac, "main1", "running")
+        self.trace("--live")
+        first = self.mac.sink.spans()
+        child, = agents(first)
+        self.assertEqual(attrs(child)["judgment.agent_id"], "review")
+        self.assertNotIn("judgment.link.source_span_id", attrs(child))
+        self.assertNotIn("Check the number", self.mac.sink.text())
+        calls = [attrs(s) for s in first if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual([c["agent.t3.parent_conversation_id"] for c in calls], ["main", "main"])
+        self.set_run(self.mac, "main1", "completed")
+        self.trace("--live")
+        spans = self.mac.sink.spans()
+        self.assertEqual(len([s for s in spans if attrs(s)["judgment.span_kind"] == "llm"]), 3)
+        launch, = [s for s in spans if s["name"] == "delegate_task"]
+        updated = next(s for s in spans[len(first):] if s["spanId"] == child["spanId"])
+        self.assertEqual(attrs(updated)["judgment.link.source_span_id"], launch["spanId"])
+        self.assertEqual(attrs(launch)["judgment.link.target_span_id"], child["spanId"])
+        self.assertEqual(len({s["traceId"] for s in spans}), 1)
+        self.assertEqual(len({s["spanId"] for s in roots(spans)}), 1)
+
+    def test_live_still_checks_an_active_session_opt_out(self):
+        self.set_run(self.dev, "review1", "running")
+        (self.dev.box.state / "sessions").mkdir(parents=True)
+        (self.dev.box.state / "sessions/review").write_text("off")
+        self.assertIn("off", self.trace("--live", success=False))
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_live_ignores_an_unfinished_turn_when_a_peer_sends_a_follow_up(self):
+        self.peer_send()
+        self.set_run(self.dev, "review2", "running")
+        self.trace("--live")
+        self.assertNotIn("Add 4", self.mac.sink.text())
+        self.assertNotIn("Add 4", self.reply.read_text())
+        self.assertEqual(len(agents(self.mac.sink.spans())), 3)
+        self.set_run(self.dev, "review2", "completed")
+        self.trace("--live")
+        spans = self.mac.sink.spans()
+        delivered = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"
+                     and attrs(s).get("agent.t3.sender_agent_id")]
+        self.assertEqual(len(delivered), 2)
+        self.assertTrue(all(a["agent.t3.sender_agent_id"] == "counter" for a in delivered))
+        self.assertTrue(all(a["agent.t3.parent_conversation_id"] == "main" for a in delivered))
+        self.assertEqual(sum(s["name"] == "T3 send" for s in spans), 1)
+
     def test_no_implicit_ssh_or_partial_upload(self):
         self.assertIn("--remote", self.mac.trace(success=False))
         self.assertFalse(self.request.exists())

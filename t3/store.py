@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote
@@ -31,7 +31,7 @@ class NativeAgent:
     ref: str
     parent: str | None
     start: str
-    end: str
+    end: str | None
     status: str
     session: str | None = None
     expected_turn_ids: tuple[str, ...] = ()
@@ -55,7 +55,7 @@ class Turn:
     session: str
     native_turn: str
     start: str
-    end: str
+    end: str | None
     status: str
     opening_message: str | None
     delegated_task: str | None
@@ -68,6 +68,8 @@ class Turn:
     compacted: bool = False
     prior_inline_inputs: int = 0
     inline_inputs: tuple[str, ...] = ()
+    # New tool events in an open turn do not change the completed part of the trace.
+    activity: tuple[int, int, str | None] = field(default=(0, 0, None), compare=False)
 
 
 @dataclass(frozen=True)
@@ -78,7 +80,7 @@ class Link:
     status: str
     delivery: str | None
     start: str
-    end: str
+    end: str | None
     child_run: str | None = None
     call_id: str | None = None
     message: str | None = None
@@ -112,10 +114,11 @@ class Tree:
     incoming: list[Message]
     stopped: list[tuple[str, str, str | None]]
     launch_run: str | None = None
+    active_tasks: int = 0
 
 
 def session_ids(turns: list[Turn]) -> set[str]:
-    ids = {turn.session for turn in turns}
+    ids = {turn.session for turn in turns if turn.session}
     ids.update(agent.session for turn in turns for agent in turn.agents if agent.session)
     ids.update(agent.ref.rsplit(":", 1)[-1] for turn in turns if turn.driver == "codex" for agent in turn.agents)
     return ids
@@ -221,9 +224,12 @@ def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: l
     # T3 can leave the item pending when it cancels a queued run.
     if status in STOPPED or (status == "pending" and intent == "queued_turn" and run_status in STOPPED):
         return None
-    if status != "completed":
-        raise Pending("T3 has not confirmed delivery yet.")
     turns = provider_runs.get((link.child, run), [])
+    if status != "completed":
+        if status == "pending" and any(not t.end for t in turns):
+            # Keep the tool identity for ACP. Only a confirmed receipt can link the two spans.
+            return link
+        raise Pending("T3 has not confirmed delivery yet.")
     # A restart can stop before the provider starts. Earlier attempts have their own inputs.
     if not turn and run_status in STOPPED and all(t.opening_message and t.opening_message != link.message for t in turns):
         return None
@@ -524,7 +530,8 @@ def _turn_inputs(db: sqlite3.Connection, turn: Turn, openings: set[str]) -> tupl
     return prompt, tuple(inline)
 
 
-def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, stopped: list[tuple]) -> list[Turn]:
+def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, stopped: list[tuple],
+           live: bool) -> list[Turn]:
     # Keep incomplete joins visible. A missing binding must never produce a partial session.
     rows = db.execute("""
         SELECT r.thread_id, r.run_id, a.attempt_ordinal, v.provider_turn_id, p.driver,
@@ -574,14 +581,29 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
     turns = []
     prior_inputs = {}
     restarts = _restart_inputs(db, thread)
+    waiting = set()
     for *fields, completed, run_status, attempt_status, reported, opening in rows:
-        if not completed:
+        if not completed and not live:
             raise Pending("A T3 run is still active.")
         turn = Turn(*fields)
         if not turn.provider_turn and (run_status in STOPPED or attempt_status in STOPPED):
             # A queue entry or a retry can end before the provider starts.
             if run_status in STOPPED:
                 stopped.append((thread, turn.run, turn.opening_message))
+            continue
+        children = tuple(agents.pop(turn.provider_turn, ()))
+        if not completed or any(not child.end for child in children) or turn.session in waiting:
+            # Keep the verified owner for links and opt-outs. Never read an open turn or skip over it.
+            if turn.provider_turn and not (turn.driver and turn.session):
+                raise Pending("An active T3 turn has no verified provider session yet.")
+            waiting.add(turn.session)
+            activity = db.execute("""
+                SELECT count(*), count(*) FILTER (WHERE status='failed'),
+                       max(coalesce(json_extract(payload_json, '$.completedAt'), json_extract(payload_json, '$.startedAt')))
+                FROM orchestration_v2_projection_turn_items
+                WHERE thread_id=? AND provider_turn_id=? AND type IN ('dynamic_tool', 'command_execution', 'file_change')
+            """, (thread, turn.provider_turn)).fetchone()
+            turns.append(replace(turn, end=None, status=run_status, agents=children, activity=activity))
             continue
         if not (turn.driver and turn.session and turn.native_turn and turn.start and turn.end):
             raise Unavailable("A T3 run has no complete native binding.")
@@ -606,8 +628,7 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         tokens = None
         if usage.get("usageScope") == "main_agent" and usage.get("usageStatus") == "complete":
             tokens = (usage["inputTokens"], usage["outputTokens"])
-        turns.append(replace(turn, agents=tuple(agents.pop(turn.provider_turn, ())),
-                             tools=tuple(tools.get(turn.provider_turn, ())), tokens=tokens))
+        turns.append(replace(turn, agents=children, tools=tuple(tools.get(turn.provider_turn, ())), tokens=tokens))
     if agents:
         raise Unavailable("A native task has no matching provider turn.")
     return turns
@@ -670,23 +691,23 @@ def _workspace(db, project: str, thread: str, parent: str | None, seen: set[str]
     return worktree.resolve()
 
 
-def _native_descendants(db, project, parent, child, owner, seen):
+def _native_descendants(db, project, parent, child, owner, seen, live):
     # Native child threads can have their own task projections but no independent T3 runs.
     if not child:
         return
     _workspace(db, project, child, parent, seen)
     for *fields, remote, origin, ref, strength, caller, session, turn_ids in _tasks(db, child):
         launch = Link(*fields)
-        if not launch.end:
+        if not launch.end and not live:
             raise Pending("A T3 task is still active.")
         if remote or origin != "provider_native" or strength != "strong" or not ref:
             raise Unavailable("A nested task has no verified native identity.")
         yield NativeAgent(ref, caller or owner, launch.start, launch.end, launch.status, session,
                           tuple(json.loads(turn_ids)) if turn_ids else ())
-        yield from _native_descendants(db, project, child, launch.child, ref, seen)
+        yield from _native_descendants(db, project, child, launch.child, ref, seen, live)
 
 
-def tree(db: sqlite3.Connection, project: str, root: str, source: Origin | None = None) -> Tree:
+def tree(db: sqlite3.Connection, project: str, root: str, source: Origin | None = None, *, live: bool = False) -> Tree:
     """Walk only verified child edges within one T3 workspace."""
     turns = []
     tasks = {}
@@ -702,7 +723,7 @@ def tree(db: sqlite3.Connection, project: str, root: str, source: Origin | None 
         children = set()
         for *fields, remote, origin, ref, strength, owner, session, turn_ids in _tasks(db, thread):
             launch = Link(*fields)
-            if not launch.end:
+            if not launch.end and not live:
                 raise Pending("A T3 task is still active.")
             if remote is not None:
                 target = json.loads(remote)
@@ -723,12 +744,12 @@ def tree(db: sqlite3.Connection, project: str, root: str, source: Origin | None 
                                     tuple(json.loads(turn_ids)) if turn_ids else ())
                 group = agents.setdefault(launch.provider_turn, [])
                 group.append(agent)
-                group.extend(_native_descendants(db, project, thread, launch.child, ref, seen))
+                group.extend(_native_descendants(db, project, thread, launch.child, ref, seen, live))
             else:
                 raise Unavailable("A T3 task has no verified child identity.")
         pending.extend((child, thread) for child in sorted(children))
         calls[thread], rejected = _t3_calls(db, thread)
-        current = _turns(db, thread, agents, rejected, stopped)
+        current = _turns(db, thread, agents, rejected, stopped, live)
         if source and thread == root:
             launch_run, status = _remote_launch(db, root, source, current)
             if not current and status in STOPPED:
@@ -743,4 +764,5 @@ def tree(db: sqlite3.Connection, project: str, root: str, source: Origin | None 
         turns.extend(current)
     result = _links(db, calls, tasks, turns, stopped)
     result.launch_run = launch_run
+    result.active_tasks = sum(not task.end for task in tasks.values())
     return result

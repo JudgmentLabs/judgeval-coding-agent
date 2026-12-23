@@ -59,14 +59,16 @@ def request(host: Host, data: dict) -> dict:
 def encode(tree: store.Tree, groups: dict) -> dict:
     # Never serialize a raw Turn. It can include prompts, file paths, and provider data.
     keys = ("thread", "run", "attempt", "provider_turn", "driver", "session", "native_turn", "start", "end",
-            "status", "opening_message", "delegated_task", "sender_thread")
+            "status", "opening_message", "delegated_task", "sender_thread", "activity")
     return {
-        "turns": [[{key: getattr(t, key) for key in keys}, export.trace_spans(groups[t])] for t in tree.turns],
+        "turns": [[{key: getattr(t, key) for key in keys}, export.trace_spans(groups[t]) if t.end else None]
+                  for t in tree.turns],
         "links": [asdict(link) for link in tree.links],
         "outgoing": [asdict(link) for link in tree.outgoing],
         "incoming": [asdict(message) for message in tree.incoming],
         "stopped": tree.stopped,
         "launch_run": tree.launch_run,
+        "active_tasks": tree.active_tasks,
     }
 
 
@@ -171,27 +173,33 @@ def protect(groups: dict, options: dict, creds: dict) -> None:
         spans._apply_redaction(group, group[-1], audit)
 
 
-def decode(reply: dict, root: str, session: str) -> tuple[store.Tree, dict]:
+def decode(reply: dict, root: str, session: str, *, live: bool = False) -> tuple[store.Tree, dict]:
     trace_id = spans._ident(32, "t3-trace", session)
     groups = {}
+    turns = []
     for fields, group in reply["turns"]:
         turn = store.Turn(**fields)
+        turns.append(turn)
+        if not turn.end:
+            if not live or group is not None or (turn.provider_turn and not turn.session):
+                raise store.Unavailable("The remote T3 exporter returned an invalid active turn.")
+            continue
         if (turn in groups or not group or any(s["traceId"] != trace_id for s in group)
                 or export.field(group[-1], "judgment.session_id") != session
                 or export.field(group[-1], "agent.t3.thread_id") != spans._ident(32, "t3-thread", turn.thread)
                 or export.field(group[-1], "agent.t3.run_id") != spans._ident(32, "t3-run", turn.run)):
             raise store.Unavailable("The remote T3 spans do not match the requested trace.")
         groups[turn] = {"resourceSpans": [{"scopeSpans": [{"spans": group}]}]}
-    if groups and next(iter(groups)).thread != root:
+    if turns and turns[0].thread != root:
         raise store.Unavailable("The remote T3 exporter returned the wrong thread.")
-    tree = store.Tree(list(groups), [store.Link(**data) for data in reply["links"]],
+    tree = store.Tree(turns, [store.Link(**data) for data in reply["links"]],
                       [store.Link(**data) for data in reply["outgoing"]],
                       [store.Message(**data) for data in reply["incoming"]], [tuple(row) for row in reply["stopped"]],
-                      reply["launch_run"])
+                      reply["launch_run"], reply.get("active_tasks", 0))
     return tree, groups
 
 
-def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, list[store.Link]]:
+def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree]:
     """Walk verified launches first. Only then can a peer message refer to a known recipient."""
     machines = {}
     provider_runs = {}
@@ -201,20 +209,25 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, list[store
     messages = {}
     stopped = []
     groups = {}
+    turns = []
+    active_tasks = 0
     pending = [(environment, tree, {})]
     launches = {}
     while pending:
         # A wide swarm needs one SSH connection per machine at this depth.
         fetch = defaultdict(dict)
         for machine, part, rendered in pending:
+            turns.extend(part.turns)
+            active_tasks += part.active_tasks
             threads = {turn.thread for turn in part.turns}
             if threads.intersection(machines):
                 raise store.Unavailable("Two T3 launches claim the same thread.")
             machines.update(dict.fromkeys(threads, machine))
             for turn in part.turns:
-                if turn.provider_turn in by_turn:
-                    raise store.Unavailable("T3 reported a duplicate provider turn.")
-                by_turn[turn.provider_turn] = turn
+                if turn.provider_turn:
+                    if turn.provider_turn in by_turn:
+                        raise store.Unavailable("T3 reported a duplicate provider turn.")
+                    by_turn[turn.provider_turn] = turn
                 provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
             groups.update(rendered)
             for message in part.incoming:
@@ -259,4 +272,4 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, list[store
         confirmed = store.delivery(link, messages.get(key, []), provider_runs, stopped)
         if confirmed:
             links.append(confirmed)
-    return groups, links
+    return groups, store.Tree(turns, links, [], [], stopped, active_tasks=active_tasks)
