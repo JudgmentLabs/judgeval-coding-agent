@@ -61,7 +61,9 @@ class Session:
     conversations: dict[str, str] = field(default_factory=dict)
     compaction_span_id: str | None = None
     claude_stops: dict[str, int | None] = field(default_factory=dict)
-    claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
+    claude_logs: dict[NativeAgent, Path] = field(default_factory=dict)
+    claude_rows: dict[str, list[dict]] = field(default_factory=dict)
+    claude_deliveries: dict[tuple[str, str], int | None] = field(default_factory=dict)
     claude_prompts: dict[str, tuple[list[dict], str]] = field(default_factory=dict)
     claude_peers: dict = field(default_factory=dict)
     claude_path: Path | None = None
@@ -410,19 +412,21 @@ def _check_claude_workspace(folder: Path, cwd: Path) -> None:
         raise Unavailable("The Claude prompt belongs to another workspace.")
 
 
-def _claude_children(path: Path, turn: Turn, cwd: Path, session: Session) -> tuple[dict, dict]:
-    logs = {}
-    deliveries = {}
-    for child, agent in session.claude_agents.items():
+def _claude_children(session: Session, turns: list[Turn], cwd: Path) -> None:
+    agents = {agent.ref: agent for turn in turns for agent in turn.agents}
+    workspaces = {turn.worktree or cwd for turn in turns if turn.end}
+    parent = turns[0].session
+    for child, agent in agents.items():
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", child):
             raise Unavailable("Invalid native agent ID.")
-        log = _one_path(path.parent / turn.session, f"subagents/agent-{child}.jsonl")
+        log = _one_path(session.claude_path.parent / parent, f"subagents/agent-{child}.jsonl")
         rows = records(log)
         prompts = [row for row in rows if claude._is_prompt(row)]
-        if not prompts or any(row.get("agentId") != child or row.get("sessionId") != turn.session for row in prompts):
+        if not prompts or any(row.get("agentId") != child or row.get("sessionId") != parent for row in prompts):
             raise Unavailable("Claude could not verify a native task.")
         for folder in {row["cwd"] for row in prompts if row.get("cwd")}:
-            _check_claude_workspace(Path(folder), cwd)
+            for workspace in workspaces:
+                _check_claude_workspace(Path(folder), workspace)
         # A second delivery can share the first prompt ID. The next call cannot precede that delivery.
         pending = None
         for row in rows:
@@ -431,12 +435,12 @@ def _claude_children(path: Path, turn: Turn, cwd: Path, session: Session) -> tup
             elif pending and claude._role(row) == "assistant":
                 message = claude._message_id(row) or claude._request_id(row)
                 if message:
-                    deliveries[child, message] = claude._timestamp_ms(pending)
+                    session.claude_deliveries[child, message] = claude._timestamp_ms(pending)
                 pending = None
         if pending and agent.end and agent.status not in STOPPED:
             raise Unavailable("A Claude native task has no reply to its last message yet.")
-        logs[agent] = log
-    return logs, deliveries
+        session.claude_logs[agent] = log
+        session.claude_rows[child] = rows
 
 
 def _native_events(seed: dict, logs: dict[NativeAgent, Path]) -> list[dict]:
@@ -457,14 +461,14 @@ def _native_events(seed: dict, logs: dict[NativeAgent, Path]) -> list[dict]:
     return events
 
 
-def prepare_claude(session: Session, turns: list[Turn]) -> None:
+def prepare_claude(session: Session, turns: list[Turn], cwd: Path) -> None:
     base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
     session.claude_path = _one_path(base / "projects", f"*/{turns[0].session}.jsonl")
     session.rows = records(session.claude_path)
+    _claude_children(session, turns, cwd)
     by_uuid = {row["uuid"]: row for row in session.rows if row.get("uuid")}
     stops = {}
     for turn in turns:
-        session.claude_agents.update((agent.ref, agent) for agent in turn.agents)
         if turn.end:
             prompts, origin = _claude_prompts(by_uuid, turn, stops)
             session.claude_prompts[turn.provider_turn] = prompts, origin
@@ -483,7 +487,6 @@ def prepare_claude(session: Session, turns: list[Turn]) -> None:
 def _claude_events(turn: Turn, seed: dict, cwd: Path, session: Session, compact: bool) -> list[dict]:
     # A SendMessage moves the T3 task to the latest run. The native prompt ID still owns each reply.
     stops = session.claude_stops
-    logs, deliveries = _claude_children(session.claude_path, turn, cwd, session)
     current = {agent.ref for agent in turn.agents}
     prepared = []
     seed.update(harness="claude-code", transcript_path=str(session.claude_path))
@@ -492,10 +495,11 @@ def _claude_events(turn: Turn, seed: dict, cwd: Path, session: Session, compact:
         _check_claude_workspace(Path(prompt.get("cwd") or ""), cwd)
         seed["turn_id"] = prompt["promptId"]
         stop = dict(seed, event="turn_end", ts=milliseconds(turn.end), interrupted=turn.status != "completed")
-        source = [dict(seed, event="turn_start", prompt=claude._user_text(prompt)), *_native_events(seed, logs), stop]
+        source = [dict(seed, event="turn_start", prompt=claude._user_text(prompt)), *_native_events(seed, session.claude_logs), stop]
         rows = session.chunks.get(seed["turn_id"]) if compact else None
         events = claude.enrich_claude_events(source, attempts=1, prior_stop=stops.get, parent_rows=rows or session.rows,
-                                             parent_peers=session.claude_peers if rows else None)
+                                             parent_peers=session.claude_peers if rows else None,
+                                             agent_rows=session.claude_rows, include_context=not compact)
         # Claude records a cancellation acknowledgment in the transcript without a model request.
         events = [event for event in events if event.get("model") != "<synthetic>"]
         if origin:
@@ -503,7 +507,7 @@ def _claude_events(turn: Turn, seed: dict, cwd: Path, session: Session, compact:
         calls = defaultdict(list)
         for event in events:
             if event["event"] == "model":
-                received = deliveries.get((event.get("agent_id"), event.get("message_id")))
+                received = session.claude_deliveries.get((event.get("agent_id"), event.get("message_id")))
                 if received is not None and event.get("ts", 0) < received <= event.get("end_ts", 0):
                     event["ts"] = received
                 calls[event.get("agent_id")].append(event)

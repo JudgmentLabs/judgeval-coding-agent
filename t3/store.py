@@ -99,6 +99,7 @@ class Link:
     received_at: str | None = None
     environment: str | None = None
     attachments: bool = False
+    inferred_launch: bool = False
 
 
 @dataclass(frozen=True)
@@ -254,9 +255,9 @@ def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: l
         delivery = {"turn_start": "started", "queued_turn": "queued", "steer": "steered",
                     "promoted_queued_to_steer": "steered"}.get(intent)
     # Compact receipts can also omit the run. A moved message can have a different task.
-    if not link.child_run and (intent in ("turn_start", "steer") or (task and task == link.task)):
+    if not link.child_run and (intent == "turn_start" or (task and task == link.task)):
         link = replace(link, child_run=run)
-    if link.attachments and not link.task and link.child_run == run and task:
+    if link.attachments and not link.task and link.child_run == run and task and intent in ("turn_start", "queued_turn"):
         # The receiver knows its task ID. A moved message cannot claim the new run's task.
         link = replace(link, task=task, status=None)
     if delivery in ("queued", "steered") and intent == "promoted_queued_to_steer":
@@ -448,7 +449,8 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 continue
             targets = local_messages.get((child, message, thread), [])
             confirmed = delivery(sent, targets, provider_runs, stopped)
-            if confirmed and confirmed.attachments and not task and confirmed.child_run:
+            if (confirmed and confirmed.attachments and not task and confirmed.child_run
+                    and (confirmed.transport not in ("steered", "restarted") or confirmed.child_run != confirmed.received_run)):
                 # T3 omits the task from attachment receipts. Only the original run can supply it.
                 source = db.execute("""
                     SELECT json_extract(payload_json, '$.delegatedTaskId')
@@ -472,15 +474,15 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
         if link.task in matched_tasks:
             continue
         # An attachment send can omit both the task and run IDs. Only the receiver can confirm its run.
-        if link.environment and link.child_run and any(
+        if link.environment and any(
                 send.attachments and not send.task and send.provider_turn == link.provider_turn
-                and send.child == link.child and send.child_run in (None, link.child_run) for send in outgoing):
+                and send.child == link.child and (not link.child_run or send.child_run in (None, link.child_run)) for send in outgoing):
             attachment_tasks.append(link)
             continue
         if link.child in launched:
             continue
         # A stop during delegate_task can leave only the task. The remote reader verifies its first run.
-        launch = link if link.environment else _launch_without_run(db, link)
+        launch = replace(link, inferred_launch=True) if link.environment else _launch_without_run(db, link)
         if launch:
             links.append(launch)
             launched.add(launch.child)
@@ -557,6 +559,9 @@ def _turn_inputs(db: sqlite3.Connection, turn: Turn, openings: set[str]) -> tupl
 
 def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, stopped: list[tuple],
            live: bool) -> list[Turn]:
+    # A resume can move the task before T3 binds its new provider turn. It still owns earlier calls.
+    if None in agents:
+        raise Pending("A native task has no provider turn yet.")
     # Keep incomplete joins visible. A missing binding must never produce a partial session.
     rows = db.execute("""
         SELECT r.thread_id, r.run_id, a.attempt_ordinal, v.provider_turn_id, p.driver,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from collections import defaultdict, deque
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -46,6 +47,57 @@ def customer_user(creds: dict) -> str:
 
 def trace_spans(payload: dict) -> list[dict]:
     return payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
+
+
+class _InputPacker:
+    """Store the repeated JSON prefix once per conversation, even for a single long turn."""
+
+    def __init__(self):
+        self.prefixes = {}
+        self.packed_input_bytes = 0
+
+    def pack(self, span: dict) -> None:
+        if field(span, "judgment.span_kind") != "llm":
+            return
+        conversation = field(span, "gen_ai.conversation.id")
+        for attr in span["attributes"]:
+            if attr["key"] == "judgment.input":
+                text = attr["value"]["stringValue"]
+                prefix = self.prefixes.get(conversation)
+                if prefix and text.startswith(prefix):
+                    attr["value"] = {"inputSuffix": text[len(prefix):]}
+                    self.packed_input_bytes += len(text.encode())
+                self.prefixes[conversation] = text.removesuffix("]")
+                return
+
+
+def full_inputs(group: Iterable[dict]) -> Iterator[dict]:
+    """Restore each input before redaction or upload. A turn always starts with a full input."""
+    prefixes = {}
+    for span in group:
+        if field(span, "judgment.span_kind") == "llm":
+            conversation = field(span, "gen_ai.conversation.id")
+            for index, attr in enumerate(span["attributes"]):
+                if attr["key"] != "judgment.input":
+                    continue
+                value = attr["value"]
+                if "inputSuffix" in value:
+                    text = prefixes[conversation] + value["inputSuffix"]
+                    span["attributes"] = list(span["attributes"])
+                    span["attributes"][index] = spans._attr("judgment.input", text)
+                else:
+                    text = value["stringValue"]
+                prefixes[conversation] = text.removesuffix("]")
+                break
+        yield span
+
+
+def edit_inputs(group: list[dict]) -> Iterator[dict]:
+    # A replacement can change the prefix. Keep the original and the new prefix separate.
+    packer = _InputPacker()
+    for span in full_inputs(group):
+        yield span
+        packer.pack(span)
 
 
 def _host_span(group: list[dict], name: str, identity: str, start: str, end: str, status: str) -> dict:
@@ -102,6 +154,9 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
     if link.transport == "steered":
         # A steer arrives inside an existing turn. Its root still belongs to the original launch.
         target = _host_span(arrival, "T3 message", message, link.received_at, link.received_at, link.transport)
+        if not source_turn:
+            # A native helper can send the message. Identify it when the source turn closes.
+            sender = None
         if task and link.received_run == link.child_run:
             target["attributes"].append(spans._attr("agent.t3.task_id", task))
     if invocation:
@@ -251,11 +306,17 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn], unchanged: set[str
         group[-1]["parentSpanId"] = host["spanId"]
         if turn in pending:
             _attribute_calls(group)
-            for span in group:
+            # A late reply can reuse the input of a call whose receipt excludes it from the upload.
+            omit_models = any(s["spanId"] in unchanged and field(s, "judgment.span_kind") == "llm" for s in group)
+            packer = _InputPacker()
+            selected = full_inputs(s.copy() for s in group) if omit_models else group
+            for span in selected:
                 if span["spanId"] in unchanged:
                     continue
                 if span.get("summaryOnly"):
                     raise Unavailable("A previously accepted model call has no matching receipt.")
+                if omit_models:
+                    packer.pack(span)
                 additions.append(span)
     spans._contain([group[-1] for group in groups.values()] + [host])
     # A remote child can finish before the first local turn. Its fragment has no resource.
@@ -350,7 +411,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         if turn.driver == "claudeAgent":
             claude_turns[turn.session].append(turn)
     for name, related in claude_turns.items():
-        providers.prepare_claude(sessions["claudeAgent", name], related)
+        providers.prepare_claude(sessions["claudeAgent", name], related, cwd)
     for turn in turns:
         if not turn.end:
             continue
@@ -378,6 +439,11 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         index.update(dict.fromkeys(keys, replay))
         events[0].update(customer_user_id=user, environment=config["environment"], capture=capture)
         events = flush._replayable(index, turn_key(events[0]), session, events)
+        if compact:
+            # A summary needs span IDs and tool ownership. Do not render a full history for each call.
+            for event in events:
+                if event["event"] == "model":
+                    event["input_messages"] = []
         if capture == "metadata":
             events = [redact.metadata_event(event, rules, secrets) for event in events]
         elif capture == "sanitized":
@@ -397,11 +463,15 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         past = {} if summary else {agent: history.messages() for agent, history in session_state.history.items()}
         if notices:
             past.setdefault("", []).extend(notices)
-        built = spans.build_request(events, history=past.get(""), agent_history=past, redaction=audit)
+        packer = _InputPacker() if page and not summary else None
+        built = spans.build_request(events, history=past.get(""), agent_history=past,
+                                    on_model=packer.pack if packer else None)
         if not built:
             raise Unavailable("The native turn has no usable spans.")
         replay["hidden_calls"] = redact.hidden_calls(events)
         group = trace_spans(built.payload)
+        if audit is not None:
+            spans._apply_redaction(edit_inputs(group) if packer else group, group[-1], audit)
         _annotate_agents(group, events, session_state)
         if compacted:
             session_state.compaction_span_id = group[-1]["spanId"]
@@ -444,7 +514,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                                               (*spans._TEXT_KEYS, "judgment.llm.tool_calls")]
                     span["summaryOnly"] = True
             elif previous is None:
-                page.remaining -= sum(len(field(s, "judgment.input").encode()) for s in group)
+                page.remaining -= packer.packed_input_bytes + sum(len(field(s, "judgment.input").encode()) for s in group)
         result[turn] = built.payload
     # T3 moves an interrupted helper to the open turn that resumed it.
     for turn in turns:

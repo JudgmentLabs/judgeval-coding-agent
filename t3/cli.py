@@ -33,7 +33,9 @@ def _check_ack(response) -> None:
         raise _RejectedBatch("The collector acknowledgment exceeds 4 MiB. Check the stored trace before you retry.")
     try:
         result = json.loads(body or b"{}")
-        partial = result.get("partialSuccess", {})
+        partial = result.get("partialSuccess")
+        if partial is None:
+            partial = {}
         if result.get("status", "success") != "success" or partial.get("rejectedSpans", 0) not in (0, "0"):
             raise _RejectedBatch("The collector rejected spans in this batch. Check the stored trace before you retry.")
     except (ValueError, AttributeError, RecursionError):
@@ -60,18 +62,20 @@ def _send(folder: Path, payload: dict, creds: dict) -> None:
         headers["X-Organization-Id"] = creds["JUDGMENT_ORG_ID"]
     url = config.traces_url(creds["JUDGMENT_API_URL"])
     # A receipt requires every batch. Never mark a trace complete after a rejected span.
-    batches = flush._batches([_wire_span(span) for span in export.trace_spans(payload)])
-    while batches:
-        batch = batches.pop(0)
-        status = flush._post_retrying(folder, url, flush._body(payload, batch), headers, check_ack=_check_ack)
-        if status == 413:
-            if len(batch) == 1:
-                raise _RejectedBatch(f"Judgment rejected span {batch[0]['spanId']} (HTTP 413). Check its size before you retry.")
-            middle = len(batch) // 2
-            batches[:0] = [batch[:middle], batch[middle:]]
-            continue
-        if status != 200:
-            raise store.Unavailable(f"Judgment did not accept the trace (HTTP {status}).")
+    wire = (_wire_span(span) for span in export.trace_spans(payload))
+    for chunk in flush._batches(export.full_inputs(wire)):
+        batches = [chunk]
+        while batches:
+            batch = batches.pop(0)
+            status = flush._post_retrying(folder, url, flush._body(payload, batch), headers, check_ack=_check_ack)
+            if status == 413:
+                if len(batch) == 1:
+                    raise _RejectedBatch(f"Judgment rejected span {batch[0]['spanId']} (HTTP 413). Check its size before you retry.")
+                middle = len(batch) // 2
+                batches[:0] = [batch[:middle], batch[middle:]]
+                continue
+            if status != 200:
+                raise store.Unavailable(f"Judgment did not accept the trace (HTTP {status}).")
 
 
 def _settings(cwd: Path, preview: bool) -> tuple[dict, dict]:
@@ -182,8 +186,9 @@ def _select_page(groups: dict, swarm: store.Tree, preview: bool) -> tuple[dict, 
         raise store.Unavailable("Use the same live exporter on all machines.")
     # A native helper can own the launch or send. The stored model call cannot change its parent later.
     # ACP can resume a helper before T3 has created its native task.
-    unknown = {t.provider_turn: t.thread for t in swarm.turns if not t.end and (t.native_tasks or t.driver == "antigravity")}
-    senders = set(unknown.values())
+    # A background helper can act in a later turn of the same session.
+    senders = {t.thread for t in swarm.turns if not t.end and (t.native_tasks or t.driver == "antigravity")}
+    unknown = {t.provider_turn for t in swarm.turns if not t.end and t.thread in senders and t.provider_turn}
     openings = set()
     launches = set()
     messages = set()
@@ -199,10 +204,13 @@ def _select_page(groups: dict, swarm: store.Tree, preview: bool) -> tuple[dict, 
     deferred = {}
     more = False
     waiting = set()
+    blocked_sessions = set()
     for turn, hint in hints.items():
         run = (turn.thread, turn.run)
-        # The recipient can finish before T3 records the native sender's tool receipt.
-        if turn.thread in launches or run in messages or (turn.sender_thread in senders and run not in openings):
+        # A later request can replay the held message. Keep that conversation in order.
+        if (turn.session in blocked_sessions or turn.thread in launches or run in messages
+                or (turn.sender_thread in senders and run not in openings)):
+            blocked_sessions.add(turn.session)
             waiting.add(export.binding(turn))
             if not preview:
                 deferred[turn] = export.trace_spans(groups.pop(turn))
@@ -334,7 +342,7 @@ def _fragments(home: Path, data: dict) -> dict:
                                         options, creds, "", data["environment"],
                                         page=page)
             sessions.update(logs)
-            result[root] = remote.encode(tree, groups, live=live)
+            result[root] = remote.encode(tree, groups)
         if any(_read(db, project, root, source, live=live) != trees[root] for root, source in sources.items()):
             raise store.SnapshotChanged("A remote T3 thread changed during export.")
     if _settings(cwd, True) != (options, creds):
@@ -485,12 +493,12 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
                 # A held recipient can fill the page before an unrelated worker gets a slot.
                 plan.held |= waiting
                 return None, True
-            if live and not preview and not waiting and accepted and accepted != saved.get("turns"):
-                # A crash or a prior version can leave verified receipts without a matching index.
+            if live and not preview and accepted and accepted != saved.get("turns"):
+                # Rebuild the index from receipts even if another worker must wait for its sender.
                 flush._private_write(checkpoint, json.dumps(dict(saved, turns=accepted, policy=policy)))
             if not more and watched is not None:
                 watched[root] = started, watch_paths, generation
-            return 0, more and not waiting
+            return 0, more
         conversations = {
             export.field(s, "gen_ai.conversation.id")
             for body in groups.values() for s in export.trace_spans(body)

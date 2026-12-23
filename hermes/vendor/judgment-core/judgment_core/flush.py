@@ -549,19 +549,21 @@ def _post(url: str, body: bytes, headers: dict[str, str], check_ack: Callable[[B
         return exc.code
 
 
-def _batches(spans: list[dict]) -> list[list[dict]]:
+def _batches(spans: Iterable[dict]) -> Iterable[list[dict]]:
     """The turn's spans in batches of at most REQUEST_BYTES of JSON each, in order, so the root, listed last, goes in
     the last request after every child. A span larger than that is alone in its batch."""
-    batches: list[list[dict]] = [[]]
+    batch = []
     size = 0
     for span in spans:
         span_size = len(json.dumps(span))
-        if batches[-1] and size + span_size > REQUEST_BYTES:
-            batches.append([])
+        if batch and size + span_size > REQUEST_BYTES:
+            yield batch
+            batch = []
             size = 0
-        batches[-1].append(span)
+        batch.append(span)
         size += span_size
-    return batches
+    if batch:
+        yield batch
 
 
 def _body(payload: dict, spans: list[dict]) -> bytes:
@@ -596,7 +598,7 @@ def _send(state: Path, url: str, headers: dict[str, str], payload: dict) -> tupl
     """
     spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
     root = spans[-1] if spans else None
-    queue = _batches(spans)
+    queue = list(_batches(spans))
     taken = 0
     while queue:
         batch = queue.pop(0)

@@ -214,6 +214,8 @@ class T3Test(unittest.TestCase):
         self.assertNotIn("agent.t3.snapshot", attrs(roots(self.sink.spans())[-1]))
 
     def test_live_wait_for_a_native_sender_keeps_the_session_and_allows_other_pages(self):
+        # A standard export leaves receipts without a live page index.
+        self.trace()
         self.codex_follow_up()
         self.codex_child("helper", "main", "main", "main2", ["t2"])
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='main2'")
@@ -1349,6 +1351,25 @@ class T3Test(unittest.TestCase):
         self.assertEqual(roots(self.sink.spans())[1], rejected)
         self.assertEqual(len(roots(self.sink.spans())), 2)
 
+    def test_live_upload_expands_only_the_inputs_for_the_current_batch(self):
+        self.db.commit()
+        posted = []
+        post = cli.flush._post_retrying
+
+        def send(*args, **kwargs):
+            posted.append(render.call_count)
+            return post(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, self.box.env, clear=True), mock.patch.object(cli.flush, "REQUEST_BYTES", 1), \
+                mock.patch.object(cli, "_wire_span", wraps=cli._wire_span) as render, \
+                mock.patch.object(cli.flush, "_post_retrying", send):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False, live=True)
+        self.assertLess(posted[0], len(posted))
+        self.assertNotIn("inputSuffix", self.sink.text())
+        first, last = [json.loads(attrs(s)["judgment.input"]) for s in self.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual(last[:len(first)], first)
+        self.assertEqual(last[-1]["role"], "tool")
+
     def test_partial_success_does_not_create_receipts_or_retry_the_batch(self):
         self.sink.reply = b'{"partialSuccess":{"rejectedSpans":"1","errorMessage":"private detail"}}'
         failure = self.trace("--live", success=False)
@@ -1360,6 +1381,11 @@ class T3Test(unittest.TestCase):
         self.sink.reply = b'{"partialSuccess":{"rejectedSpans":0,"errorMessage":"warning"}}'
         self.assertIn("model calls 3", self.trace("--live"))
         self.assertIn("No new turns", self.trace("--live"))
+
+    def test_an_unset_partial_success_does_not_stop_the_watcher(self):
+        cli._check_ack(io.BytesIO(b'{"partialSuccess":null}'))
+        with self.assertRaises(cli._RejectedBatch):
+            cli._check_ack(io.BytesIO(b'{"partialSuccess":false}'))
 
     def test_live_retry_increases_the_version_when_the_task_status_changes(self):
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE thread_id='review'")
@@ -1617,10 +1643,14 @@ class T3Test(unittest.TestCase):
         self.db.commit()
         claude = cli.export.providers.claude
         with mock.patch.dict(os.environ, self.box.env, clear=True), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch.object(claude, "_records", side_effect=AssertionError("Repeated helper read")), \
+                mock.patch.object(claude, "_add_context", side_effect=AssertionError("Preview rebuilt model inputs")), \
                 mock.patch.object(claude, "enrich_claude_events", wraps=claude.enrich_claude_events) as read:
             cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", True, live=True)
         self.assertEqual(len(read.call_args_list[0].kwargs["parent_rows"]), 4)
-        self.assertEqual(json.loads(out.getvalue())["conversations"]["review"]["calls"], 4)
+        conversations = json.loads(out.getvalue())["conversations"]
+        self.assertEqual(conversations["review"]["calls"], 4)
+        self.assertEqual(sorted(row["calls"] for row in conversations.values()), [1, 2, 4])
 
     def test_claude_compaction_keeps_the_logical_parent(self):
         rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
@@ -2370,6 +2400,42 @@ class T3Test(unittest.TestCase):
         self.assertIn("17", calls[0]["judgment.output"])
         self.assertNotIn("Add 4", self.sink.text())
 
+    def test_live_resume_waits_for_the_provider_turn_of_a_moved_helper(self):
+        self.claude_resume()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review2'")
+        self.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE provider_turn_id='review2'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET provider_turn_id=NULL WHERE node_id='task'")
+        self.assertIn("native task", self.trace("--live", success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_live_peer_waits_for_a_background_helper_from_an_earlier_turn(self):
+        self.peer()
+        self.claude_child(self.box.project)
+        self.turn("review", "claudeAgent", "next", ordinal=2)
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='running', completed_at=NULL WHERE subagent_id='inspect'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review2'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='review2',provider_turn_id='review2' "
+                        "WHERE thread_id='review' AND type='dynamic_tool'")
+        self.trace("--live")
+        self.assertNotIn("Add four", self.sink.text())
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+
+    def test_live_follow_up_cannot_skip_an_earlier_message_awaiting_its_sender(self):
+        self.peer()
+        self.claude_child(self.box.project)
+        self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review1'")
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 2)
+        self.assertNotIn("Add four", self.sink.text())
+        self.assertNotIn("Add two", self.sink.text())
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=? WHERE run_id='review1'", (END,))
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(len(calls), 3)
+        self.assertIn("Add four", calls[1]["judgment.input"])
+        self.assertIn("Add two", calls[2]["judgment.input"])
+
     def test_stopped_codex_child_without_a_terminal_record_can_resume_after_export(self):
         path, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t2"])
         stop = next(i for i, row in enumerate(rows) if row["payload"].get("type") == "task_complete")
@@ -2653,6 +2719,31 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(sender)["gen_ai.tool.call.id"], "steer")
         self.assertEqual(attrs(delivery)["judgment.link.source_span_id"], sender["spanId"])
         self.assertEqual(attrs(delivery)["agent.t3.sender_agent_id"], "sender")
+
+    def test_live_steer_waits_for_the_native_sender_before_it_names_the_agent(self):
+        self.thread("sender", "antigravity", "main")
+        self.turn("sender", "antigravity", "sender:turn:1")
+        self.launch("main", "sender", "start")
+        result = self.steer_review("sender")
+        child = "11111111-1111-1111-1111-111111111111"
+        launch = {"conversationId": child, "workspaceUris": [self.box.project.as_uri()]}
+        self.antigravity_log("sender", [
+            request("Start"), response("", {"name": "invoke_subagent", "args": {"Prompt": "Send"}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(launch)}, response("Done"),
+        ])
+        self.antigravity_log(child, [
+            notice("sender", "Send"), response("", {"name": "mcp_t3-code_t3_thread_send", "args": {}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(result)}, response("Sent"),
+        ])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='sender1'")
+        self.trace("--live")
+        first, = [s for s in self.sink.spans() if s["name"] == "T3 message"]
+        self.assertNotIn("agent.t3.sender_agent_id", attrs(first))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status='completed' WHERE run_id='sender1'", (END,))
+        self.trace("--live")
+        _, final = [s for s in self.sink.spans() if s["name"] == "T3 message"]
+        self.assertEqual(final["spanId"], first["spanId"])
+        self.assertEqual(attrs(final)["agent.t3.sender_agent_id"], child)
 
     def test_compact_antigravity_send_keeps_the_native_call_id(self):
         self.thread("sender", "antigravity", "main")

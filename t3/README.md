@@ -98,11 +98,13 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
 - A completed worker can appear before its coordinator. The worker keeps its parent conversation ID.
   The watcher adds both directions of the link when it can verify both spans.
 - If a native helper can own a launch or send, the recipient waits for the sender's tool record.
-  The preview reports the number of affected turns in `awaiting_sender`. Other workers can still export.
+  Later turns in that conversation also wait. The preview reports the number of affected turns in `awaiting_sender`.
+  Other workers can still export. A message inside a turn can appear before the watcher can verify the sender.
   Antigravity can start a helper before T3 records its task. Its recipients wait until the sender closes the turn.
   End that turn before you ask the coordinator to check those replies.
 - The watcher sends a large backlog in pages of complete turns. Each machine can start another turn until its page reaches 64 MiB of input.
-  A single turn can exceed this target. Divide large tasks at review points.
+  A single turn can exceed this target. The watcher stores repeated input once and restores the full request for each upload.
+  Divide large tasks at review points.
 - The T3 root describes the completed work. It has `agent.t3.snapshot=partial` if work was open or another page remained at export.
   Each update can trigger trace evaluations. Check the project settings before a long run.
 - The watcher saves span IDs and link versions for unfinished work. It does not send the same model call again to update a link.

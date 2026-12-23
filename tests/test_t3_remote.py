@@ -570,27 +570,73 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(send["agent.t3.task_id"], attrs(target)["agent.t3.task_id"])
         self.assertEqual(send["agent.t3.completion_delivery"], "acknowledged")
 
-    def test_remote_peer_attachment_is_a_follow_up_on_the_verified_queued_run(self):
+    def remote_peer_task(self, target):
+        self.dev.add("subagents", "review", "review1", "peer", None, None, "app_owned", "completed",
+                     "acknowledged", iso(START), END, json.dumps({"remoteChild": target}))
+        self.dev.add("turn_items", "review", "review1", "review1", "subagent", "peer", "completed", "{}")
+
+    def test_unfinished_remote_peer_send_is_not_a_new_launch(self):
+        self.mac.thread("counter", "antigravity", "main")
+        self.mac.launch("main", "counter", "count")
+        self.mac.turn("counter", "antigravity", "counter:turn:1")
+        self.mac.antigravity_log("counter", [local.request("Count"), local.response("17")])
+        self.remote_peer_task({"environmentId": "env", "threadId": "counter", "runId": "counter2"})
+        self.dev.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "running", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "input": {"environmentId": "env", "threadId": "counter"},
+        }))
+        self.dev.db.execute(f"UPDATE {PREFIX}subagents SET status='running',completed_at=NULL WHERE subagent_id='peer'")
+        self.set_run(self.dev, "review1", "running")
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.set_run(self.dev, "review1", "completed")
+        self.dev.db.execute(f"UPDATE {PREFIX}subagents SET status='interrupted',completed_at=? WHERE subagent_id='peer'", (END,))
+        self.dev.db.execute(f"UPDATE {PREFIX}turn_items SET status='interrupted' WHERE type='dynamic_tool'")
+        self.assertIn("model calls 2", self.trace())
+        self.assertFalse(any(s["name"] == "T3 send" for s in self.mac.sink.spans()))
+
+    def test_remote_attachment_steer_does_not_claim_the_launch_task(self):
+        self.mac.add("turn_items", "main", "main1", "main1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send_attachments", "input": {"environmentId": "box"},
+            "startedAt": iso(START), "completedAt": END, "output": {"threadId": "review", "messageId": "steer"},
+        }))
+        self.dev.add("turn_items", "review", "review1", "review1", "user_message", None, "completed", json.dumps({
+            "messageId": "steer", "linkedSender": self.parent, "inputIntent": "steer", "startedAt": iso(START + 3000),
+        }))
+        self.dev.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','launch') "
+                            "WHERE run_id='review1'")
+        self.trace("--live")
+        send, message = [attrs(s) for s in self.mac.sink.spans() if s["name"] in ("T3 send", "T3 message")]
+        self.assertNotIn("agent.t3.task_id", send)
+        self.assertNotIn("agent.t3.task_id", message)
+
+    def remote_peer_attachment(self, target):
         self.mac.thread("counter", "antigravity", "main")
         self.mac.launch("main", "counter", "count")
         self.mac.turn("counter", "antigravity", "counter:turn:1")
         self.mac.turn("counter", "antigravity", "counter:turn:2", ordinal=2)
         self.mac.antigravity_log("counter", [local.request("Count"), local.response("17"),
                                            local.request("Here"), local.response("21")])
-        self.mac.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','follow',
-                                'delegatedTaskId','peer') WHERE run_id='counter2'""")
+        self.mac.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','follow')
+                                WHERE run_id='counter2'""")
         self.mac.add("turn_items", "counter", "counter2", None, "user_message", None, "completed", json.dumps({
             "messageId": "follow", "linkedSender": {"environmentId": "box", "threadId": "review"},
             "inputIntent": "queued_turn", "text": "Here",
         }))
-        target = {"environmentId": "env", "threadId": "counter", "runId": "counter2"}
-        self.dev.add("subagents", "review", "review1", "peer", None, None, "app_owned", "completed",
-                     "acknowledged", iso(START), END, json.dumps({"remoteChild": target}))
-        self.dev.add("turn_items", "review", "review1", "review1", "subagent", "peer", "completed", "{}")
+        self.remote_peer_task(target)
         self.dev.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({
             "toolName": "t3-code.t3_thread_send_attachments", "input": {"environmentId": "env"},
             "startedAt": iso(START), "completedAt": END, "output": {"threadId": "counter", "messageId": "follow"},
         }))
+
+    def test_remote_peer_attachment_without_a_run_id_matches_the_recipient_task(self):
+        self.remote_peer_attachment({"environmentId": "env", "threadId": "counter"})
+        self.mac.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','peer')
+                                WHERE run_id='counter2'""")
+        self.trace("--live")
+        send, = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "T3 send"]
+        self.assertEqual(send["agent.t3.completion_delivery"], "acknowledged")
+
+    def test_remote_peer_attachment_is_a_follow_up_on_the_verified_queued_run(self):
+        self.remote_peer_attachment({"environmentId": "env", "threadId": "counter", "runId": "counter2"})
         self.trace("--live")
         spans = self.mac.sink.spans()
         send, = [attrs(s) for s in spans if s["name"] == "T3 send"]
@@ -600,6 +646,8 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(send["agent.t3.delivery"], "queued")
         self.assertEqual(recipient["agent.t3.sender_agent_id"], "review")
         self.assertEqual(recipient["judgment.parent_agent_id"], "main")
+        self.mac.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','peer')
+                                WHERE run_id='counter2'""")
         self.assertIn("No new turns", self.trace("--live"))
 
     def test_secret_values_cannot_change_the_telemetry_protocol(self):
