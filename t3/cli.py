@@ -188,11 +188,10 @@ def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict) -> dict
     active = []
     for turn in swarm.turns:
         if not turn.end:
-            tools, failures, latest = turn.activity
             active.append({
                 "driver": turn.driver, "thread": spans._ident(32, "t3-thread", turn.thread),
                 "run": spans._ident(32, "t3-run", turn.run), "status": turn.status, "started_at": turn.start,
-                "tools": tools, "failed_tools": failures, "last_tool_at": latest,
+                "tools": turn.tool_count, "failed_tools": turn.failed_tools, "last_tool_at": turn.last_tool_at,
             })
     return {"trace_id": trace, "session_id": session, "spans": len(span_ids), "links": links,
             "span_ids_sha256": hashlib.sha256("".join(sorted(span_ids)).encode("ascii")).hexdigest(),
@@ -243,13 +242,13 @@ def _fragments(home: Path, data: dict) -> dict:
         _check_sessions(cwd, turns, options, sessions)
         result = {}
         for root, tree in trees.items():
-            groups, logs = export.build(home, cwd, data["session"], [t for t in tree.turns if t.end],
-                                        tree.links + tree.outgoing, options, creds, "", data["environment"],
+            groups, logs = export.build(home, cwd, data["session"], tree.turns, tree.links + tree.outgoing,
+                                        options, creds, "", data["environment"],
                                         accepted=accepted)
             sessions.update(logs)
             result[root] = remote.encode(tree, groups)
         if any(_read(db, project, root, source, live=live) != trees[root] for root, source in sources.items()):
-            raise store.Pending("A remote T3 thread changed during export.")
+            raise store.SnapshotChanged("A remote T3 thread changed during export.")
     if _settings(cwd, True) != (options, creds):
         raise store.Unavailable("The remote settings changed during export.")
     _check_sessions(cwd, turns, options, sessions)
@@ -320,6 +319,8 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
         try:
             children, swarm = remote.assemble(environment, tree, read)
         except store.Pending as error:
+            if live and isinstance(error, store.SnapshotChanged):
+                raise
             # A remote agent can delegate back to this machine. Its active child delays the full swarm.
             raise store.Unavailable(str(error)) from None
         remote.protect(children, options, creds)
@@ -332,12 +333,12 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
         sent = _sent_turns(receipts, policy)
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
-        groups, logs = export.build(home, cwd, session, turns, tree.links + tree.outgoing,
+        groups, logs = export.build(home, cwd, session, tree.turns, tree.links + tree.outgoing,
                                     options, creds, user, environment if distributed or live else "",
                                     accepted=None if summary else set(accepted_calls(environment)))
         sessions.update(logs)
         if (distributed or live) and _read(db, project, root, live=live) != tree:
-            raise store.Pending("The T3 swarm changed during export.")
+            raise store.SnapshotChanged("The T3 swarm changed during export.")
         if distributed:
             if groups:
                 user = export.field(export.trace_spans(next(iter(groups.values())))[-1], "judgment.customer_user_id")
@@ -420,7 +421,7 @@ def main() -> int:
         try:
             print(json.dumps(_fragments(home, json.load(sys.stdin)), separators=(",", ":")))
         except store.Unavailable as error:
-            print(json.dumps({"error": str(error)}))
+            print(json.dumps({"error": str(error), "changed": isinstance(error, store.SnapshotChanged)}))
         except _LOCAL_ERRORS as error:
             print(json.dumps({"error": f"Cannot read T3 data ({type(error).__name__})."}))
         return 0

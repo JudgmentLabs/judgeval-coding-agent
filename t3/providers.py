@@ -62,6 +62,7 @@ class Session:
     compaction_span_id: str | None = None
     claude_stops: dict[str, int | None] = field(default_factory=dict)
     claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
+    antigravity_steps: tuple[list[dict], list[int]] | None = None
     children: dict[str, antigravity.Child] = field(default_factory=dict)
     parent_delivery_ms: dict[int, int] = field(default_factory=dict)
     task_tools: dict = field(default_factory=dict)
@@ -119,7 +120,7 @@ def _codex_child_turns(rows: list[dict], agent: NativeAgent, turn: Turn, owners:
         if any(not root or native == root for native, root in turns.items()):
             raise Unavailable("A native Codex child turn has no matching parent turn.")
         # Without native turn IDs, only a direct child has a known current parent turn.
-        if (not agent.expected_turn_ids and not agent.parent
+        if (turn.end and not agent.expected_turn_ids and not agent.parent
                 and agent.status == "completed" and turn.native_turn not in roots):
             raise Unavailable("The Codex rollout is missing the resumed child turn.")
     return turns
@@ -175,6 +176,8 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
                 owner = owners.get((turn.thread, turn.session, root))
                 if not owner:
                     raise Unavailable("A native Codex task has no matching parent turn.")
+                if not owner.end:
+                    continue
                 # Use the same Codex timestamps before and after T3 moves the task to a later run.
                 chunk = codex._turn_rows(rows, "", "", root)
                 if not chunk:
@@ -411,7 +414,7 @@ def _claude_children(path: Path, turn: Turn, cwd: Path, session: Session) -> tup
                 if message:
                     deliveries[child, message] = claude._timestamp_ms(pending)
                 pending = None
-        if pending and agent.status not in STOPPED:
+        if pending and agent.end and agent.status not in STOPPED:
             raise Unavailable("A Claude native task has no reply to its last message yet.")
         logs[agent] = log
     return logs, deliveries
@@ -429,7 +432,9 @@ def _native_events(seed: dict, logs: dict[NativeAgent, Path]) -> list[dict]:
         if seed["harness"] == "codex":
             rows = codex._turn_rows(_codex_child_rows(log), "", "", seed["turn_id"])
             events.extend(_codex_attempts(rows, start, agent.status))
-        events.append(dict(event, event="subagent_end", ts=milliseconds(agent.end), is_error=agent.status not in ("completed", "idle")))
+        if agent.end:
+            events.append(dict(event, event="subagent_end", ts=milliseconds(agent.end),
+                               is_error=agent.status not in ("completed", "idle")))
     return events
 
 

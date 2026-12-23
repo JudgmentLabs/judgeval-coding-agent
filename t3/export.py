@@ -321,12 +321,17 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     index = {}
     result = {}
     logs = {}
+    # A resume moves the native task to the open turn. Earlier calls still belong to the closed turns.
+    closed = {(t.driver, t.session) for t in turns if t.end}
+    turns = [t for t in turns if (t.driver, t.session) in closed]
     children = providers.codex_children(turns, cwd)
     sessions = defaultdict(providers.Session)
     for turn in turns:
         if turn.driver == "claudeAgent":
             sessions[turn.driver, turn.session].claude_agents.update((agent.ref, agent) for agent in turn.agents)
     for turn in turns:
+        if not turn.end:
+            continue
         native = replace(turn, agents=tuple(children[turn])) if turn in children else turn
         session_state = sessions[turn.driver, turn.session]
         events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
@@ -389,7 +394,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             ("agent.t3.run_id", spans._ident(32, "t3-run", turn.run)),
             ("agent.t3.attempt", turn.attempt),
             # One native tool can run several T3 commands. Their IDs need not match the wrapper.
-            ("agent.t3.failed_tools", sum(tool.status == "failed" for tool in turn.tools) or None),
+            ("agent.t3.failed_tools", turn.failed_tools or None),
         ]))
         if compaction_usage:
             for key in ("input_tokens", "output_tokens"):

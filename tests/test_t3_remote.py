@@ -158,6 +158,24 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("off", self.trace("--live", success=False))
         self.assertFalse(self.mac.sink.requests)
 
+    def test_live_restart_checks_original_launch_sender_before_peer_steering(self):
+        self.set_run(self.dev, "review1", "running")
+        self.dev.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','steer')
+                                WHERE run_id='review1'""")
+        self.dev.db.execute(f"""UPDATE {PREFIX}run_attempts SET payload_json=json_set(payload_json,'$.rootNodeId','start'),
+                                status='superseded' WHERE run_id='review1'""")
+        self.dev.db.execute(f"UPDATE {PREFIX}turn_items SET node_id='start' WHERE run_id='review1'")
+        self.dev.add("run_attempts", "review", "review1", "retry", 2,
+                     '{"nativeThreadId":"review","rootNodeId":"retry","reason":"steering_restart"}', "running")
+        self.dev.add("provider_turns", "review", "review", "retry", "new-turn", 2, "running", iso(START + 3000),
+                     None, '{"nativeTurnRef":{"nativeId":"new","driver":"claudeAgent","strength":"weak"}}')
+        self.dev.add("turn_items", "review", "review1", None, "user_message", "retry", "completed",
+                     '{"messageId":"steer","senderThreadId":"peer","inputIntent":"turn_start"}')
+        self.assertIn("model calls 1", self.trace("--live"))
+        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+                                '$.linkedSender.threadId','foreign') WHERE node_id='start'""")
+        self.assertIn("launch sender", self.trace("--live", "--dry-run", success=False))
+
     def test_live_restart_sends_only_new_model_payloads_and_keeps_their_history(self):
         self.trace("--live")
         report = json.loads(self.trace("--live", "--dry-run"))
@@ -654,6 +672,14 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
 
 
 class HostSelectionTest(unittest.TestCase):
+    def test_live_snapshot_change_retries_without_a_host_delay(self):
+        host = remote.Host("dev", "/work")
+        response = subprocess.CompletedProcess("ssh", 0, stdout=b'{"error":"changed","changed":true}')
+        with mock.patch.object(subprocess, "run", return_value=response):
+            with self.assertRaises(store.SnapshotChanged):
+                remote.request(host, {"live": True})
+        self.assertEqual(host.retry_at, 0)
+
     def test_failed_exporter_does_not_block_another_swarm_on_the_same_host(self):
         for failure in (subprocess.TimeoutExpired("ssh", 90), subprocess.CalledProcessError(1, "ssh"),
                         subprocess.CompletedProcess("ssh", 0, stdout=b"invalid")):

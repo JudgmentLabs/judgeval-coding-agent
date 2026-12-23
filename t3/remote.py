@@ -52,6 +52,8 @@ def request(host: Host, data: dict) -> dict:
             raise store.Unavailable(f"Cannot reach {host.alias}. Check SSH and the remote installation.") from None
         raise store.Unavailable(f"The T3 exporter on {host.alias} did not return a valid result for this swarm.") from None
     if reply.get("error"):
+        if data.get("live") and reply.get("changed"):
+            raise store.SnapshotChanged("A remote T3 thread changed during export.")
         raise store.Unavailable(f"T3 on {host.alias}: {reply['error']}")
     return reply
 
@@ -59,7 +61,7 @@ def request(host: Host, data: dict) -> dict:
 def encode(tree: store.Tree, groups: dict) -> dict:
     # Never serialize a raw Turn. It can include prompts, file paths, and provider data.
     keys = ("thread", "run", "attempt", "provider_turn", "driver", "session", "native_turn", "start", "end",
-            "status", "opening_message", "delegated_task", "sender_thread", "activity")
+            "status", "opening_message", "delegated_task", "sender_thread", "tool_count", "failed_tools", "last_tool_at")
     return {
         "turns": [[{key: getattr(t, key) for key in keys}, export.trace_spans(groups[t]) if t.end else None]
                   for t in tree.turns],

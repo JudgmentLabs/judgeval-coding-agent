@@ -19,6 +19,10 @@ class Pending(Unavailable):
     """The session has a run or a task in progress."""
 
 
+class SnapshotChanged(Pending):
+    """T3 changed a selected turn while the reader built its spans."""
+
+
 class InvalidRoot(Unavailable):
     """The selected thread cannot be the root of a local trace."""
 
@@ -40,7 +44,7 @@ class NativeAgent:
 
 @dataclass(frozen=True)
 class Tool:
-    call_id: str
+    call_id: str | None
     start: str
     end: str
     status: str
@@ -70,7 +74,9 @@ class Turn:
     prior_inline_inputs: int = 0
     inline_inputs: tuple[str, ...] = ()
     # New tool events in an open turn do not change the completed part of the trace.
-    activity: tuple[int, int, str | None] = field(default=(0, 0, None), compare=False)
+    tool_count: int = field(default=0, compare=False)
+    failed_tools: int = field(default=0, compare=False)
+    last_tool_at: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -171,6 +177,7 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
                    SELECT json_group_array(json_extract(v.payload_json, '$.nativeTurnRef.nativeId'))
                    FROM orchestration_v2_projection_provider_turns v
                    WHERE v.thread_id = child.thread_id AND v.provider_thread_id = child.provider_thread_id
+                     AND (s.completed_at IS NOT NULL OR v.completed_at IS NOT NULL)
                      AND json_extract(v.payload_json, '$.nativeTurnRef.driver') = 'codex'
                      AND json_extract(v.payload_json, '$.nativeTurnRef.strength') = 'strong'
                ) END
@@ -565,14 +572,14 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
     """, (thread,))
     tools = {}
     for turn_id, call, start, end, status in db.execute("""
-        SELECT provider_turn_id, json_extract(payload_json, '$.nativeItemRef.nativeId'),
+        SELECT provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
+                   THEN json_extract(payload_json, '$.nativeItemRef.nativeId') END,
                json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.completedAt'), status
         FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ? AND type IN ('dynamic_tool', 'command_execution', 'file_change')
-          AND json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
     """, (thread,)):
         # The MCP transport can succeed when the application rejects the request.
-        if (turn_id, call) in rejected:
+        if call and (turn_id, call) in rejected:
             status = "failed"
         tools.setdefault(turn_id, []).append(Tool(call, start, end, status))
     compactions = {row[0] for row in db.execute("""
@@ -592,23 +599,7 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
             if run_status in STOPPED:
                 stopped.append((thread, turn.run, turn.opening_message))
             continue
-        children = tuple(agents.pop(turn.provider_turn, ()))
-        if not completed or any(not child.end for child in children) or turn.session in waiting:
-            # Keep the verified owner for links and opt-outs. Never read an open turn or skip over it.
-            if turn.provider_turn and not (turn.driver in ("codex", "claudeAgent", "antigravity")
-                                           and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn.session or "")):
-                raise Pending("An active T3 turn has no verified provider session yet.")
-            waiting.add(turn.session)
-            activity = db.execute("""
-                SELECT count(*), count(*) FILTER (WHERE status='failed'),
-                       max(coalesce(json_extract(payload_json, '$.completedAt'), json_extract(payload_json, '$.startedAt')))
-                FROM orchestration_v2_projection_turn_items
-                WHERE thread_id=? AND provider_turn_id=? AND type IN ('dynamic_tool', 'command_execution', 'file_change')
-            """, (thread, turn.provider_turn)).fetchone()
-            turns.append(replace(turn, end=None, status=run_status, agents=children, activity=activity))
-            continue
-        if not (turn.driver and turn.session and turn.native_turn and turn.start and turn.end):
-            raise Unavailable("A T3 run has no complete native binding.")
+        # A restart replaces the run's opening message even before the new attempt finishes.
         attempts = restarts.get(turn.run, {})
         if attempts:
             index = max((i for i in attempts if i <= turn.attempt), default=None)
@@ -616,6 +607,22 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
                 raise Unavailable("T3 could not verify the original message before a restart.")
             message, sender, opening = attempts[index]
             turn = replace(turn, opening_message=message, sender_thread=sender)
+        children = tuple(agents.pop(turn.provider_turn, ()))
+        # All tools count toward progress. Only a strong ID can identify an individual native call.
+        commands = tools.get(turn.provider_turn, ()) if turn.provider_turn else ()
+        latest = max((t.end or t.start for t in commands if t.end or t.start), default=None)
+        turn = replace(turn, agents=children, tool_count=len(commands),
+                       failed_tools=sum(t.status == "failed" for t in commands), last_tool_at=latest)
+        if not completed or any(not child.end for child in children) or turn.session in waiting:
+            # Keep the verified owner for links and opt-outs. Never read an open turn or skip over it.
+            if turn.provider_turn and not (turn.driver in ("codex", "claudeAgent", "antigravity")
+                                           and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn.session or "")):
+                raise Pending("An active T3 turn has no verified provider session yet.")
+            waiting.add(turn.session)
+            turns.append(replace(turn, end=None, status=run_status))
+            continue
+        if not (turn.driver and turn.session and turn.native_turn and turn.start and turn.end):
+            raise Unavailable("A T3 run has no complete native binding.")
         openings = {row[0] for row in attempts.values()}
         if turn.driver == "antigravity":
             # ACP records every delivery as USER_INPUT. T3 increments the ordinal only for new turns.
@@ -630,7 +637,7 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         tokens = None
         if usage.get("usageScope") == "main_agent" and usage.get("usageStatus") == "complete":
             tokens = (usage["inputTokens"], usage["outputTokens"])
-        turns.append(replace(turn, agents=children, tools=tuple(tools.get(turn.provider_turn, ())), tokens=tokens))
+        turns.append(replace(turn, tools=tuple(t for t in commands if t.call_id), tokens=tokens))
     if agents:
         raise Unavailable("A native task has no matching provider turn.")
     return turns

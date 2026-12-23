@@ -1999,6 +1999,42 @@ class T3Test(unittest.TestCase):
         self.assertEqual(intervals, [(START + 10, START + 50), (START + 60, START + 100)])
         self.assertEqual(child[0]["status"]["code"], 2)
 
+    def test_live_resumed_codex_child_keeps_earlier_calls_while_a_sibling_finishes(self):
+        log, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t2"])
+        write_log(log, rows[:6])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review1'")
+        self.trace("--live")
+        self.codex_follow_up()
+        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2', status='running', completed_at=NULL "
+                        "WHERE subagent_id='helper'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2', provider_turn_id='main2' WHERE node_id='helper'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='main2'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=? WHERE run_id='review1'", (END,))
+        write_log(log, rows[:-1])
+        self.assertIn("model calls 2", self.trace("--live"))
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(len(report["conversations"]), 3)
+        self.assertNotIn("helpert2", self.sink.text())
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?", (END,))
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=?, status='completed'", (END,))
+        write_log(log, rows)
+        self.trace("--live")
+        calls = [attrs(s)["gen_ai.response.id"] for s in self.sink.spans()
+                 if attrs(s).get("judgment.agent_id") == "helper" and attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(calls, ["helpert1", "helpert2"])
+
+    def test_live_claude_resume_keeps_only_the_closed_child_reply(self):
+        child = self.claude_resume()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review2'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=NULL, status='running' WHERE subagent_id='task'")
+        write_log(child, [json.loads(line) for line in child.read_text().splitlines()[:-1]])
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if attrs(s).get("judgment.agent_id") == "helper"
+                 and attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(len(calls), 1)
+        self.assertIn("17", calls[0]["judgment.output"])
+        self.assertNotIn("Add 4", self.sink.text())
+
     def test_stopped_codex_child_without_a_terminal_record_can_resume_after_export(self):
         path, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t2"])
         stop = next(i for i, row in enumerate(rows) if row["payload"].get("type") == "task_complete")
@@ -2453,8 +2489,12 @@ class T3Test(unittest.TestCase):
 
     def test_inner_command_failure_stays_visible_without_an_invented_tool_call(self):
         self.add("turn_items", "main", "main1", "main1", "command_execution", None, "failed", json.dumps({
-            "nativeItemRef": {"nativeId": "exec-child", "strength": "strong"},
+            "nativeItemRef": {"nativeId": "exec-child", "strength": "weak"},
         }))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='main1'")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["open_turns"][0]["failed_tools"], 1)
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=? WHERE run_id='main1'", (END,))
         self.trace("--live")
         spans = self.sink.spans()
         parent, _ = agents(spans)

@@ -320,9 +320,13 @@ def _inline_messages(rows, inline, events, policy):
 
 
 def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], session) -> list[dict]:
-    rows = list(_steps(path).values())
+    # All turns in this export use one ACP snapshot. The next export reads late replies again.
+    if session.antigravity_steps is None:
+        rows = list(_steps(path).values())
+        inputs = [i for i, row in enumerate(rows) if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT"]
+        session.antigravity_steps = rows, inputs
+    rows, inputs = session.antigravity_steps
     match = re.fullmatch(re.escape(turn.session) + r":turn:([1-9][0-9]*)", turn.native_turn)
-    inputs = [i for i, row in enumerate(rows) if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT"]
     if not match:
         raise Unavailable("The Antigravity turn has no matching user step.")
     offset = int(match[1]) - 1 + turn.prior_inline_inputs
