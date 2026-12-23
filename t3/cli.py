@@ -141,7 +141,7 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
     if root.startswith("t3-thread://"):
         prefix = f"t3-thread://v2/{environment}/"
         if not root.startswith(prefix):
-            raise store.Unavailable("Select a thread from this local T3 environment.")
+            raise store.InvalidRoot("Select a thread from this local T3 environment.")
         root = root[len(prefix):]
     db.execute("BEGIN")
     try:
@@ -205,9 +205,16 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
         return len(pending)
 
 
+def _database_locked(error: sqlite3.OperationalError) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    if code is None:  # Python 3.9 and 3.10 do not expose SQLite error codes.
+        return str(error) in ("database is locked", "database table is locked")
+    return code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="judgment-trace t3", description=__doc__)
-    parser.add_argument("--thread", help="Select a local thread by ID or link. Include its delegated children.")
+    parser.add_argument("--thread", help="Select a local top-level thread by ID or link. Include its delegated children.")
     parser.add_argument("--follow", action="store_true", help="Watch this thread or start with new workspace threads.")
     parser.add_argument("--dry-run", action="store_true", help="Check a thread locally without uploads.")
     args = parser.parse_args()
@@ -220,19 +227,33 @@ def main() -> int:
     cwd = Path.cwd().resolve()
     settings = _settings(cwd, args.dry_run)
     with contextlib.closing(store.connect(home)) as db:
-        project = store.project_id(db, cwd)
         if not args.follow:
+            project = store.project_id(db, cwd)
             if not collect(db, home, cwd, project, args.thread, args.dry_run):
                 print("No new turns.")
             return 0
-        print("Watching T3 Code. Press Ctrl+C to stop.", flush=True)
+        project = None
+        locked = False
         warnings = {}
         oversized = set()
         watched = {}
         while True:
             if _settings(cwd, False) != settings:
                 raise store.Unavailable("The Judgment settings changed. Restart the T3 command.")
-            threads = [args.thread] if args.thread else store.roots(db, project, since)
+            try:
+                if project is None:
+                    project = store.project_id(db, cwd)
+                    print("Watching T3 Code. Press Ctrl+C to stop.", flush=True)
+                threads = [args.thread] if args.thread else store.roots(db, project, since)
+            except sqlite3.OperationalError as error:
+                if not _database_locked(error):
+                    raise
+                if not locked:
+                    print("The T3 database is locked. The watcher will retry.", file=sys.stderr, flush=True)
+                locked = True
+                time.sleep(3)
+                continue
+            locked = False
             for thread in threads:
                 if thread in oversized:
                     continue
@@ -247,6 +268,8 @@ def main() -> int:
                     oversized.add(thread)
                     print(f"{error} The watcher skipped thread {thread!r}. Retry with --thread.", file=sys.stderr, flush=True)
                 except (store.Unavailable, *_LOCAL_ERRORS) as error:
+                    if args.thread and isinstance(error, store.InvalidRoot):
+                        raise
                     reason = str(error) if isinstance(error, store.Unavailable) else type(error).__name__
                     if warnings.get(thread) != reason:
                         print(f"T3 export deferred. {reason}", file=sys.stderr, flush=True)
