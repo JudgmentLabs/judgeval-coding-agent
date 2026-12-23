@@ -1981,7 +1981,10 @@ class T3Test(unittest.TestCase):
             self.add("provider_turns", "helper-thread", "helper-thread", None, turn, ordinal, "completed",
                      iso(START), END, json.dumps({"nativeTurnRef": ref}))
         write_log(path, rows[:second])
-        self.assertIn("child turn", self.trace(success=False))
+        for status in ("completed", "interrupted", "cancelled", "failed"):
+            with self.subTest(status=status):
+                self.db.execute(f"UPDATE {PREFIX}provider_turns SET status=? WHERE provider_turn_id='helpert2'", (status,))
+                self.assertIn("child turn", self.trace(success=False))
         self.assertFalse(self.sink.requests)
         write_log(path, rows)
         self.assertIn("model calls 5", self.trace())
@@ -1991,6 +1994,14 @@ class T3Test(unittest.TestCase):
         self.codex_follow_up()
         path, rows = self.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
         del rows[1]["payload"]["root_turn_id"]
+        write_log(path, rows)
+        self.assertIn("parent turn", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_codex_rejects_a_child_turn_that_names_itself_as_its_parent(self):
+        path, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t1"])
+        second = next(row for row in rows if row["payload"].get("turn_id") == "helpert2")
+        second["payload"]["root_turn_id"] = "helpert2"
         write_log(path, rows)
         self.assertIn("parent turn", self.trace(success=False))
         self.assertFalse(self.sink.requests)

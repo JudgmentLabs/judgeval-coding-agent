@@ -30,7 +30,7 @@ class NativeAgent:
     end: str
     status: str
     session: str | None = None
-    completed_turns: tuple[str, ...] = ()
+    expected_turn_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -136,7 +136,6 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
                    SELECT json_group_array(json_extract(v.payload_json, '$.nativeTurnRef.nativeId'))
                    FROM orchestration_v2_projection_provider_turns v
                    WHERE v.thread_id = child.thread_id AND v.provider_thread_id = child.provider_thread_id
-                     AND v.status = 'completed'
                      AND json_extract(v.payload_json, '$.nativeTurnRef.driver') = 'codex'
                      AND json_extract(v.payload_json, '$.nativeTurnRef.strength') = 'strong'
                ) END
@@ -554,14 +553,14 @@ def _native_descendants(db, project, parent, child, owner, seen):
     if not child:
         return
     _workspace(db, project, child, parent, seen)
-    for *fields, origin, ref, strength, caller, session, completed in _tasks(db, child):
+    for *fields, origin, ref, strength, caller, session, turn_ids in _tasks(db, child):
         launch = Link(*fields)
         if not launch.end:
             raise Pending("A T3 task is still active.")
         if origin != "provider_native" or strength != "strong" or not ref:
             raise Unavailable("A nested task has no verified native identity.")
         yield NativeAgent(ref, caller or owner, launch.start, launch.end, launch.status, session,
-                          tuple(json.loads(completed)) if completed else ())
+                          tuple(json.loads(turn_ids)) if turn_ids else ())
         yield from _native_descendants(db, project, child, launch.child, ref, seen)
 
 
@@ -577,7 +576,7 @@ def tree(db: sqlite3.Connection, project: str, root: str) -> tuple[list[Turn], l
         worktree = _workspace(db, project, thread, parent, seen)
         agents = {}
         children = set()
-        for *fields, origin, ref, strength, owner, session, completed in _tasks(db, thread):
+        for *fields, origin, ref, strength, owner, session, turn_ids in _tasks(db, thread):
             launch = Link(*fields)
             if not launch.end:
                 raise Pending("A T3 task is still active.")
@@ -588,7 +587,7 @@ def tree(db: sqlite3.Connection, project: str, root: str) -> tuple[list[Turn], l
                 children.add(launch.child)
             elif origin == "provider_native" and strength == "strong" and ref:
                 agent = NativeAgent(ref, owner, launch.start, launch.end, launch.status, session,
-                                    tuple(json.loads(completed)) if completed else ())
+                                    tuple(json.loads(turn_ids)) if turn_ids else ())
                 group = agents.setdefault(launch.provider_turn, [])
                 group.append(agent)
                 group.extend(_native_descendants(db, project, thread, launch.child, ref, seen))

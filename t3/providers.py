@@ -112,14 +112,14 @@ def _codex_child_turns(rows: list[dict], agent: NativeAgent, turn: Turn, owners:
             turns.setdefault(native, codex._root_turn(row["payload"]))
 
     # T3 can close a task before Codex appends its last turn. A receipt would hide the late calls.
-    if any(turn_id not in turns for turn_id in agent.completed_turns):
-        raise Unavailable("The Codex rollout is missing a completed child turn.")
+    if any(turn_id not in turns for turn_id in agent.expected_turn_ids):
+        raise Unavailable("The Codex rollout is missing a child turn recorded by T3.")
     roots = turns.values()
     if any(roots):
-        if "" in roots:
+        if any(not root or native == root for native, root in turns.items()):
             raise Unavailable("A native Codex child turn has no matching parent turn.")
         # Without native turn IDs, only a direct child has a known current parent turn.
-        if (not agent.completed_turns and not agent.parent
+        if (not agent.expected_turn_ids and not agent.parent
                 and agent.status == "completed" and turn.native_turn not in roots):
             raise Unavailable("The Codex rollout is missing the resumed child turn.")
     return turns

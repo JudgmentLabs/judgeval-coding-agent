@@ -97,7 +97,7 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - A Claude local command can finish without a model call. The adapter checks the command against the native result or the summary before it accepts the turn.
 - Claude can stop before the first reply. The adapter checks the prompt in the stopped turn. A cancellation acknowledgment adds no model call. An earlier prompt without a matching T3 turn defers export.
 - A stopped child without model calls adds no conversation. The watcher checks for a completion record in each completed Codex turn. For Claude and Antigravity, it checks the last request of each agent across turns. A later turn can resume a child after a tool request.
-- T3 can report a completed Codex child turn before the local log contains it. The watcher waits for the missing turn before it saves receipts.
+- T3 can record a Codex child turn before the local log contains it. The watcher waits for every verified turn ID, including interrupted turns. If Codex stops before it writes the turn, the export stays deferred.
 - Older Codex logs can omit a parent ID or the boundary between copied history and new work. If two children claim the same turn or the parent is ambiguous, the watcher defers the export.
 - The watcher also waits for a reply to a delivered child message or an Antigravity input within an active turn. Several messages can share one reply. A stopped agent can leave a message unanswered.
 - Antigravity can deliver a notice between turns. The next model input includes the notice before the new prompt. Task results use the project rules for the original command.
