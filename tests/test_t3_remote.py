@@ -1,0 +1,540 @@
+"""Run the real T3 command in two separate homes. Only the SSH transport is a stub."""
+
+import json
+import os
+import shlex
+import subprocess
+import unittest
+from contextlib import ExitStack
+from pathlib import Path
+from unittest import mock
+
+import test_t3 as local
+from fake_sink import attrs, roots
+from support import REPO, SECRETS
+from t3 import cli, remote, store
+from test_t3 import END, PREFIX, START, agents, iso
+
+
+class DistributedTest(unittest.TestCase):
+    def setUp(self):
+        self.mac = local.T3Test()
+        self.dev = local.T3Test()
+        for host in (self.mac, self.dev):
+            self.addCleanup(host.doCleanups)
+            host.setUp()
+        self.parent = {"environmentId": "env", "threadId": "main"}
+        self.child = {"environmentId": "box", "threadId": "review", "runId": "review1"}
+        self.mac.db.execute(f"DELETE FROM {PREFIX}threads WHERE thread_id='review'")
+        self.mac.claude.unlink()
+        self.remote_task("launch", self.child)
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json, '$.output', json(?))
+                                WHERE type='dynamic_tool'""", (json.dumps({
+            "taskId": "launch", "childThreadId": None, "childRunId": None, "remoteChild": self.child,
+        }),))
+        (self.dev.data / "environment-id").write_text("box")
+        self.dev.db.execute(f"UPDATE {PREFIX}threads SET payload_json=? WHERE thread_id='review'",
+                            (json.dumps({"delegatedFrom": self.parent}),))
+        self.dev.db.execute(f"UPDATE {PREFIX}runs SET payload_json=? WHERE thread_id='review'",
+                            (json.dumps({"userMessageId": "review"}),))
+        self.incoming("review", "review1", "review", self.parent)
+        self.remote = f"box=dev:{self.dev.box.project}"
+        self.request = self.mac.box.dir / "request"
+        self.reply = self.mac.box.dir / "reply"
+        ssh = self.mac.box.dir / "ssh"
+        ssh.write_text(f"""#!/bin/sh
+set -eu
+cat > {shlex.quote(str(self.request))}
+exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
+    JUDGMENT_STATE_DIR={shlex.quote(str(self.dev.box.state))} PYTHONDONTWRITEBYTECODE=1 \
+    {shlex.quote(str(REPO / 'bin/judgment-trace'))} t3 --fragment \
+    < {shlex.quote(str(self.request))} | tee {shlex.quote(str(self.reply))}
+""")
+        ssh.chmod(0o700)
+        self.mac.box.env["PATH"] = str(ssh.parent) + os.pathsep + self.mac.box.env["PATH"]
+
+    def remote_task(self, task, child):
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET child_thread_id=NULL, payload_json=? WHERE subagent_id=?",
+                            (json.dumps({"remoteChild": child}), task))
+
+    def incoming(self, thread, run, message, sender):
+        self.dev.add("turn_items", thread, run, None, "user_message", None, "completed",
+                     json.dumps({"messageId": message, "linkedSender": sender, "inputIntent": "turn_start"}))
+
+    def trace(self, *args, success=True):
+        self.dev.db.commit()
+        return self.mac.trace("--remote", self.remote, *args, success=success)
+
+    def test_one_trace_separate_histories_and_one_exporter(self):
+        self.assertIn("conversations in trace 2", self.trace("--dry-run"))
+        self.assertFalse(self.mac.sink.requests)
+        self.assertFalse(self.mac.box.state.exists())
+        self.trace()
+        self.assertIn("No new turns", self.trace())
+        spans = self.mac.sink.spans()
+        self.assertEqual(len(roots(spans)), 1)
+        self.assertEqual(len({s["traceId"] for s in spans}), 1)
+        self.assertFalse(self.dev.sink.requests)
+        self.assertFalse(self.dev.box.state.exists())
+        parent, child = agents(spans)
+        self.assertEqual(attrs(child)["judgment.parent_agent_id"], "main")
+        launch, = [s for s in spans if s["name"] == "delegate_task"]
+        self.assertEqual(attrs(launch)["judgment.link.target_span_id"], child["spanId"])
+        self.assertEqual(attrs(child)["judgment.link.source_span_id"], launch["spanId"])
+        calls = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(len({a["agent.t3.environment_id"] for a in calls}), 2)
+        self.assertEqual({a["gen_ai.conversation.id"] for a in calls}, {"main", "review"})
+        self.assertEqual(attrs(parent)["judgment.session_id"], attrs(child)["judgment.session_id"])
+
+    def test_remote_child_cannot_start_a_second_trace(self):
+        self.assertNotIn("review", store.roots(self.dev.db, "p", ""))
+        self.assertIn("remote", self.dev.trace(thread="review", success=False))
+        self.assertFalse(self.dev.sink.requests)
+
+    def test_no_implicit_ssh_or_partial_upload(self):
+        self.assertIn("--remote", self.mac.trace(success=False))
+        self.assertFalse(self.request.exists())
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_credentials_stay_local_and_redaction_precedes_transport(self):
+        secret = SECRETS["github_token"]["core"]
+        path = self.dev.claude
+        path.write_text(path.read_text().replace("Review this", secret))
+        self.trace()
+        request = self.request.read_text()
+        self.assertNotIn(self.mac.box.env["JUDGMENT_API_KEY"], request)
+        self.assertNotIn(self.mac.box.env["JUDGMENT_API_URL"], request)
+        self.assertNotIn(secret, self.reply.read_text())
+        self.assertNotIn(str(path), self.reply.read_text())
+        self.assertNotIn(secret, self.mac.sink.text())
+
+    def test_missing_remote_does_not_commit_the_parent(self):
+        ssh = self.mac.box.dir / "ssh"
+        working = ssh.read_text()
+        ssh.write_text("#!/bin/sh\nexit 255\n")
+        self.assertIn("SSH", self.trace(success=False))
+        self.assertFalse(self.mac.sink.requests)
+        self.assertFalse(self.mac.box.state.exists())
+        ssh.write_text(working)
+        self.trace()
+        self.assertEqual(len(agents(self.mac.sink.spans())), 2)
+
+    def test_mismatched_environment_stops_before_render(self):
+        (self.dev.data / "environment-id").write_text("other")
+        self.assertIn("environment", self.trace(success=False))
+        self.assertNotIn("Review this", self.reply.read_text())
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_bad_remote_record_reports_a_data_error_without_sending_its_contents(self):
+        self.dev.db.execute(f"UPDATE {PREFIX}runs SET payload_json='broken-record' WHERE thread_id='review'")
+        message = self.trace(success=False)
+        self.assertIn("Cannot read T3 data", message)
+        self.assertNotIn("SSH", message)
+        self.assertNotIn("broken-record", self.reply.read_text())
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_different_remote_settings_block_the_whole_trace(self):
+        self.dev.box.set_tracing({"enabled": True, "capture": "full"})
+        self.assertIn("settings", self.trace(success=False))
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_session_opt_out_on_the_remote_machine(self):
+        (self.dev.box.state / "sessions").mkdir(parents=True)
+        (self.dev.box.state / "sessions/review").write_text("off")
+        self.assertIn("off", self.trace(success=False))
+        self.assertNotIn("Review this", self.reply.read_text())
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_foreign_parent_cannot_read_a_remote_thread(self):
+        self.dev.db.execute(f"""UPDATE {PREFIX}threads SET payload_json=json_set(payload_json, '$.delegatedFrom.threadId',
+                                'other') WHERE thread_id='review'""")
+        self.assertIn("parent", self.trace(success=False))
+        self.assertNotIn("Review this", self.reply.read_text())
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_remote_run_must_match_the_launch(self):
+        self.remote_task("launch", dict(self.child, runId="wrong"))
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,
+                                '$.output.remoteChild.runId') WHERE type='dynamic_tool'""")
+        self.assertIn("launch run", self.trace(success=False))
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_remote_task_can_omit_the_run_id_when_the_first_run_matches(self):
+        self.remote_task("launch", {"threadId": "review", "environmentId": "box"})
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,
+                                '$.output.remoteChild.runId') WHERE type='dynamic_tool'""")
+        self.trace()
+        _, child = agents(self.mac.sink.spans())
+        self.assertIn("judgment.link.source_span_id", attrs(child))
+
+    def test_remote_cancellation_before_start_has_no_conversation(self):
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled'")
+        self.dev.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE thread_id='review'")
+        self.dev.db.execute(f"UPDATE {PREFIX}runs SET status='interrupted' WHERE thread_id='review'")
+        self.trace()
+        spans = self.mac.sink.spans()
+        self.assertEqual(len(agents(spans)), 1)
+        launch, = [attrs(s) for s in spans if s["name"] == "delegate_task"]
+        self.assertEqual(launch["agent.t3.task_status"], "cancelled")
+        self.assertNotIn("judgment.link.target_span_id", launch)
+
+    def send(self, sender, **receipt):
+        self.mac.add("turn_items", sender, sender + "1", sender + "1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "input": {"environmentId": "box"},
+            "startedAt": iso(START + 1000), "completedAt": iso(START + 2000),
+            "output": {"threadId": "review", "messageId": "follow", "runId": "review2", **receipt},
+        }))
+
+    def follow_up(self):
+        self.mac.add("subagents", "main", "main1", "resume", None, None, "app_owned", "completed",
+                     "acknowledged", iso(START + 4000), END, "{}")
+        self.mac.add("turn_items", "main", "main1", "main1", "subagent", "resume", "completed", "{}")
+        self.remote_task("resume", dict(self.child, runId="review2"))
+        self.send("main", taskId="resume", delivery="started")
+
+    def peer_send(self):
+        self.mac.thread("counter", "antigravity", "main")
+        self.mac.launch("main", "counter", "count")
+        self.mac.turn("counter", "antigravity", "counter:turn:1")
+        self.mac.antigravity_log("counter", [local.request("Count"), local.response("17")])
+        self.send("counter", delivery="started")
+        self.resume("counter")
+
+    def resume(self, sender):
+        self.dev.turn("review", "claudeAgent", "next", ordinal=2)
+        self.dev.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','follow')
+                                WHERE run_id='review2'""")
+        self.incoming("review", "review2", "follow", dict(self.parent, threadId=sender))
+        local.claude_transcript(self.dev.claude, "review", "again", "Add 4", START + 4000, "plus", "add", "ok", "21")
+        rows = [json.loads(line) for line in self.dev.claude.read_text().splitlines()]
+        rows[4].update(cwd=str(self.dev.box.project), parentUuid="final")
+        rows[-1].update(uuid="next", parentUuid=rows[4]["uuid"])
+        local.write_log(self.dev.claude, rows)
+
+    def test_cross_machine_peer_preserves_launch_parent_and_history(self):
+        self.trace()
+        self.peer_send()
+        self.trace()
+        spans = self.mac.sink.spans()
+        self.assertEqual(len({s["traceId"] for s in spans}), 1)
+        calls = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"
+                 and attrs(s)["gen_ai.conversation.id"] == "review"]
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(c["agent.t3.parent_conversation_id"] == "main" for c in calls))
+        self.assertNotIn("agent.t3.sender_agent_id", calls[0])
+        self.assertEqual(calls[-1]["agent.t3.sender_agent_id"], "counter")
+        self.assertNotIn("agent.t3.task_id", calls[-1])
+        self.assertIn("Review this", calls[-1]["judgment.input"])
+        follow, = [s for s in spans if s["name"] == "T3 send"]
+        self.assertEqual(attrs(follow)["agent.t3.message_id"], calls[-1]["agent.t3.message_id"])
+
+    def test_sender_must_match_both_thread_and_environment(self):
+        self.peer_send()
+        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+                                '$.linkedSender.environmentId', 'other') WHERE run_id='review2'""")
+        self.assertIn("recipient", self.trace(success=False))
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_one_ssh_request_covers_remote_codex_and_claude(self):
+        self.mac.launch("main", "worker", "second")
+        target = dict(self.child, threadId="worker", runId="worker1")
+        self.remote_task("second", target)
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.output',json(?))
+                                WHERE json_extract(payload_json,'$.output.taskId')='second'""",
+                            (json.dumps({"taskId": "second", "remoteChild": target}),))
+        self.dev.thread("worker", "codex")
+        self.dev.turn("worker", "codex", "w1")
+        self.dev.db.execute(f"UPDATE {PREFIX}threads SET payload_json=? WHERE thread_id='worker'",
+                            (json.dumps({"delegatedFrom": self.parent}),))
+        self.dev.db.execute(f"UPDATE {PREFIX}runs SET payload_json=? WHERE thread_id='worker'",
+                            (json.dumps({"userMessageId": "worker"}),))
+        self.incoming("worker", "worker1", "worker", self.parent)
+        events = [
+            ("session_meta", {"id": "worker", "cwd": str(self.dev.box.project)}),
+            ("turn_context", {"turn_id": "w1", "model": "gpt-5"}),
+            ("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Count"}]}),
+            ("response_item", {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "31"}]}),
+            ("token_usage_record", {"usage": {"input_tokens": 6, "output_tokens": 2}}),
+            ("event_msg", {"type": "task_complete", "turn_id": "w1"}),
+        ]
+        local.write_log(self.dev.codex.with_name("rollout-date-worker.jsonl"), [
+            {"timestamp": iso(START + index * 10), "type": kind, "payload": data}
+            for index, (kind, data) in enumerate(events)
+        ])
+        self.trace()
+        self.assertEqual(set(json.loads(self.request.read_text())["sources"]), {"worker", "review"})
+        children = {attrs(s)["judgment.agent_id"]: attrs(s) for s in agents(self.mac.sink.spans())}
+        self.assertEqual(set(children), {"main", "review", "worker"})
+        self.assertEqual(children["worker"]["agent.t3.environment_id"], children["review"]["agent.t3.environment_id"])
+        self.assertEqual(children["worker"]["agent.t3.parent_conversation_id"], "main")
+
+    def delegate_back_to_mac(self):
+        self.dev.launch("review", "return", "send")
+        target = {"environmentId": "env", "threadId": "return", "runId": "return1"}
+        self.dev.db.execute(f"""UPDATE {PREFIX}subagents SET child_thread_id=NULL, payload_json=?
+                                WHERE subagent_id='send'""", (json.dumps({"remoteChild": target}),))
+        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.output',json(?))
+                                WHERE thread_id='review' AND type='dynamic_tool'""",
+                            (json.dumps({"taskId": "send", "remoteChild": target}),))
+        self.mac.thread("return", "antigravity")
+        self.mac.turn("return", "antigravity", "return:turn:1")
+        self.mac.antigravity_log("return", [local.request("Count"), local.response("17")])
+        caller = {"environmentId": "box", "threadId": "review"}
+        self.mac.db.execute(f"UPDATE {PREFIX}threads SET payload_json=? WHERE thread_id='return'",
+                            (json.dumps({"delegatedFrom": caller}),))
+        self.mac.db.execute(f"UPDATE {PREFIX}runs SET payload_json=? WHERE thread_id='return'",
+                            (json.dumps({"userMessageId": "return"}),))
+        self.mac.add("turn_items", "return", "return1", None, "user_message", None, "completed",
+                     json.dumps({"messageId": "return", "linkedSender": caller, "inputIntent": "turn_start"}))
+
+    def test_nested_delegation_back_to_the_parent_machine(self):
+        self.delegate_back_to_mac()
+        self.trace()
+        self.assertIn("No new turns", self.trace())
+        spans = self.mac.sink.spans()
+        parent, child, nested = [attrs(s) for s in agents(spans)]
+        self.assertEqual(nested["agent.t3.parent_conversation_id"], child["gen_ai.conversation.id"])
+        self.assertEqual(parent["agent.t3.environment_id"], nested["agent.t3.environment_id"])
+        self.assertNotEqual(child["agent.t3.environment_id"], nested["agent.t3.environment_id"])
+
+    def test_conflicting_task_receipt_blocks_collection_before_ssh(self):
+        self.remote_task("launch", dict(self.child, threadId="foreign"))
+        self.assertIn("remote child", self.trace(success=False))
+        self.assertFalse(self.request.exists())
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_remote_project_cannot_redirect_an_existing_export(self):
+        (self.dev.box.home / ".config/judgment/credentials").write_text("JUDGMENT_PROJECT_ID=other\n")
+        self.assertIn("another Judgment project", self.trace(success=False))
+        self.assertNotIn("Review this", self.reply.read_text())
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_stopped_wait_keeps_the_verified_remote_launch(self):
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET status='cancelled' WHERE type='dynamic_tool'")
+        self.trace()
+        spans = self.mac.sink.spans()
+        parent, child = agents(spans)
+        launch, = [s for s in spans if s["name"] == "T3 delegation"]
+        self.assertEqual(launch["parentSpanId"], parent["spanId"])
+        self.assertEqual(attrs(launch)["judgment.link.target_span_id"], child["spanId"])
+
+    def test_stopped_send_keeps_the_received_message_without_a_false_link(self):
+        self.follow_up()
+        self.resume("main")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET status='interrupted' WHERE type='dynamic_tool'
+                                AND json_extract(payload_json, '$.output.messageId')='follow'""")
+        self.trace()
+        _, _, resumed = [attrs(s) for s in agents(self.mac.sink.spans())]
+        self.assertEqual(resumed["agent.t3.sender_agent_id"], "main")
+        self.assertIn("agent.t3.message_id", resumed)
+        self.assertNotIn("judgment.link.source_span_id", resumed)
+
+    def test_cancelled_peer_queue_has_no_task_or_message(self):
+        self.send("main", delivery="queued")
+        self.dev.add("runs", "review", "review2", 2, END, "cancelled", json.dumps({"userMessageId": "follow"}))
+        self.trace()
+        spans = self.mac.sink.spans()
+        self.assertEqual(len(agents(spans)), 2)
+        self.assertFalse(any("agent.t3.message_id" in attrs(s) for s in spans))
+
+    def test_remote_follow_up_identifies_its_own_task(self):
+        self.follow_up()
+        self.resume("main")
+        self.trace()
+        _, original, resumed = [attrs(s) for s in agents(self.mac.sink.spans())]
+        self.assertNotEqual(original["agent.t3.task_id"], resumed["agent.t3.task_id"])
+        self.assertEqual(resumed["agent.t3.sender_agent_id"], "main")
+
+    def test_secret_values_cannot_change_the_telemetry_protocol(self):
+        self.mac.box.env.update(DB_PASSWORD="judgment", CHAT_API_KEY="assistant", TOOL_API_KEY="tool_call",
+                                INPUT_API_KEY="arguments", OUTPUT_API_KEY="response")
+        path = self.dev.claude
+        path.write_text(path.read_text().replace("Review this", "Review judgment by the assistant"))
+        self.assertIn("model calls 3 · conversations in trace 2", self.trace())
+        seen = []
+        for span in self.mac.sink.spans():
+            data = attrs(span)
+            if data["judgment.span_kind"] == "llm":
+                messages = json.loads(data["judgment.input"]) + json.loads(data["judgment.output"])
+                self.assertTrue(all(m["role"] in ("user", "assistant", "tool") for m in messages))
+                for message in messages:
+                    for part in message["parts"]:
+                        seen.append(part["type"])
+                        if part["type"] == "tool_call":
+                            self.assertIn("arguments", part)
+                        if part["type"] == "tool_call_response":
+                            self.assertIn("response", part)
+        self.assertIn("tool_call", seen)
+        self.assertIn("tool_call_response", seen)
+        self.assertNotIn("Review judgment", self.mac.sink.text())
+        self.assertIn("[REDACTED:env:CHAT_API_KEY]", self.mac.sink.text())
+        self.assertIn("No new turns", self.trace())
+
+    def test_nested_tool_text_does_not_block_an_unrelated_secret(self):
+        value = "opaque-parent-test-value"
+        self.mac.box.env["WAREHOUSE_API_KEY"] = value
+        path = self.dev.claude
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[0]["message"]["content"] = value
+        nested = 'a quoted "item"'
+        for _ in range(4):
+            nested = json.dumps({"nested": nested})
+        rows[-1]["message"]["content"][0]["text"] = nested
+        local.write_log(path, rows)
+        self.trace()
+        self.assertNotIn(value, self.mac.sink.text())
+        self.assertEqual(attrs(agents(self.mac.sink.spans())[-1])["judgment.output"], nested)
+
+    def test_tool_definition_keeps_its_type_and_field_names(self):
+        self.mac.box.env.update(DB_PASSWORD="function", NOTES_API_KEY="description")
+        rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        tool = {"type": "function", "name": "delegate_task", "description": "A function"}
+        rows.insert(2, dict(rows[2], payload={"type": "additional_tools", "tools": [tool]}))
+        local.write_log(self.mac.codex, rows)
+        self.trace()
+        definition, = [json.loads(attrs(s)["gen_ai.tool.definitions"])[0] for s in self.mac.sink.spans()
+                       if "gen_ai.tool.definitions" in attrs(s)]
+        self.assertEqual(definition["type"], "function")
+        self.assertEqual(definition["description"], "A [REDACTED:env:DB_PASSWORD]")
+
+    def test_cancel_before_the_opening_message_keeps_a_later_follow_up(self):
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled'")
+        self.dev.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE thread_id='review'")
+        self.dev.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE thread_id='review'")
+        self.dev.db.execute(f"UPDATE {PREFIX}runs SET status='interrupted' WHERE thread_id='review'")
+        self.follow_up()
+        self.dev.turn("review", "claudeAgent", "final", ordinal=2)
+        self.dev.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','follow')
+                                WHERE run_id='review2'""")
+        self.incoming("review", "review2", "follow", self.parent)
+        self.trace()
+        spans = self.mac.sink.spans()
+        launch, = [attrs(s) for s in spans if s["name"] == "delegate_task"]
+        self.assertNotIn("judgment.link.target_span_id", launch)
+        _, child = agents(spans)
+        self.assertEqual(attrs(child)["agent.t3.parent_conversation_id"], "main")
+        self.assertEqual(attrs(child)["agent.t3.sender_agent_id"], "main")
+
+    def test_live_remote_launch_requires_an_opening_sender(self):
+        self.dev.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE thread_id='review'")
+        self.assertIn("launch sender", self.trace(success=False))
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_coordinator_environment_secrets_are_redacted_in_remote_history(self):
+        secret = 'opaque-"valüe"-with' + chr(92) + 'slashes'
+        self.mac.box.env["WAREHOUSE_API_KEY"] = secret
+        path = self.dev.claude
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[0]["message"]["content"] = "Use " + secret
+        inner = json.dumps({"value": secret}, ensure_ascii=False)
+        rows[-1]["message"]["content"][0]["text"] = json.dumps({"value": secret, "nested": inner})
+        local.write_log(path, rows)
+        self.trace()
+        self.assertNotIn("WAREHOUSE_API_KEY", self.request.read_text())
+        self.assertNotIn("opaque-", self.request.read_text())
+        self.assertNotIn("opaque-", self.mac.sink.text())
+        self.assertIn("[REDACTED:env:WAREHOUSE_API_KEY]", self.mac.sink.text())
+        _, child = agents(self.mac.sink.spans())
+        self.assertTrue(attrs(child)["judgment.redacted"])
+        for span in self.mac.sink.spans():
+            if attrs(span)["judgment.span_kind"] == "llm":
+                json.loads(attrs(span)["judgment.input"])
+                json.loads(attrs(span)["judgment.output"])
+
+    def test_overlapping_secret_drops_only_the_affected_text(self):
+        self.mac.box.env["DEV_SECRET_KEY"] = "00000000"
+        path = self.dev.claude
+        path.write_text(path.read_text().replace("Review this", "Check " + "0" * 40))
+        self.assertIn("model calls 3 · conversations in trace 2", self.trace())
+        _, child = agents(self.mac.sink.spans())
+        self.assertTrue(attrs(child)["judgment.redaction_error"])
+        self.assertNotIn("0" * 40, self.mac.sink.text())
+        self.assertEqual(attrs(child)["judgment.output"], "17")
+
+    def test_remote_numeric_argument_cannot_echo_a_parent_secret(self):
+        self.mac.box.env["WAREHOUSE_API_KEY"] = "987654321"
+        path = self.dev.claude
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[1]["message"]["content"][1]["input"].update(code=987654321, count=12)
+        local.write_log(path, rows)
+        self.trace()
+        self.assertNotIn("987654321", self.mac.sink.text())
+        tool, = [s for s in self.mac.sink.spans() if s["name"] == "Bash"]
+        value = json.loads(attrs(tool)["judgment.input"])
+        self.assertEqual(value["code"], "[REDACTED:env:WAREHOUSE_API_KEY]")
+        self.assertEqual(value["count"], 12)
+
+    def test_deep_tool_result_keeps_the_swarm_and_hides_the_secret(self):
+        secret = "deep-fixture-secret"
+        self.mac.box.env["DEV_SECRET_KEY"] = secret
+        path = self.dev.claude
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        rows[2]["message"]["content"][0]["content"] = "[" * 1500 + json.dumps(secret) + "]" * 1500
+        local.write_log(path, rows)
+        self.assertIn("model calls 3 · conversations in trace 2", self.trace())
+        self.assertNotIn(secret, self.mac.sink.text())
+        self.assertEqual(attrs(agents(self.mac.sink.spans())[-1])["judgment.output"], "17")
+
+    def test_busy_grandchild_delays_remote_reads_but_no_other_swarm(self):
+        self.delegate_back_to_mac()
+        self.mac.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE thread_id='return'")
+        self.mac.db.commit()
+        self.dev.db.commit()
+        args = ["judgment-trace t3", "--follow", "--remote", self.remote]
+        seen = []
+        collect = cli.collect
+
+        def collect_root(db, home, cwd, project, root, *args):
+            seen.append(root)
+            if root == "main":
+                return collect(db, home, cwd, project, root, *args)
+
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.dict(os.environ, self.mac.box.env, clear=True))
+            stack.enter_context(mock.patch.object(Path, "cwd", return_value=self.mac.box.project))
+            stack.enter_context(mock.patch("sys.argv", args))
+            stack.enter_context(mock.patch.object(store, "roots", return_value=["main", "other"]))
+            stack.enter_context(mock.patch.object(cli, "collect", side_effect=collect_root))
+            requests = stack.enter_context(mock.patch.object(remote, "request", wraps=remote.request))
+            clock = stack.enter_context(mock.patch.object(cli, "time"))
+            clock.monotonic.side_effect = lambda: clock.sleep.call_count * (remote.RECHECK_SECONDS // 2)
+            clock.sleep.side_effect = [None, None, KeyboardInterrupt]
+            with self.assertRaises(KeyboardInterrupt):
+                cli.main()
+        self.assertEqual(seen, ["main", "other", "other", "main", "other"])
+        self.assertEqual(requests.call_count, 2)
+        self.assertFalse(self.mac.sink.requests)
+
+
+class HostSelectionTest(unittest.TestCase):
+    def test_failed_exporter_does_not_block_another_swarm_on_the_same_host(self):
+        for failure in (subprocess.TimeoutExpired("ssh", 90), subprocess.CalledProcessError(1, "ssh"),
+                        subprocess.CompletedProcess("ssh", 0, stdout=b"invalid")):
+            with self.subTest(failure=failure):
+                host = remote.Host("dev", "/work")
+                success = subprocess.CompletedProcess("ssh", 0, stdout=b"{}")
+                with mock.patch.object(subprocess, "run", side_effect=[failure, success]):
+                    with self.assertRaises(store.Unavailable):
+                        remote.request(host, {"session": "first"})
+                    self.assertEqual(remote.request(host, {"session": "second"}), {})
+
+    def test_only_explicit_host_aliases_and_absolute_paths(self):
+        for values in (["box=-proxy:/work"], ["box=user shell:/work"], ["box=dev:relative"],
+                       ["box=dev:/work", "box=other:/project"]):
+            with self.subTest(values=values), self.assertRaises(store.Unavailable):
+                remote.hosts(values)
+
+    def test_unavailable_machine_retries_after_a_delay(self):
+        host = remote.Host("dev", "/work")
+        request = {"session": "first"}
+        with mock.patch.object(remote.subprocess, "run", side_effect=OSError) as run:
+            with mock.patch.object(remote.time, "monotonic", return_value=10):
+                with self.assertRaisesRegex(store.Unavailable, "SSH"):
+                    remote.request(host, request)
+                with self.assertRaisesRegex(store.Unavailable, "retry SSH"):
+                    remote.request(host, request)
+                self.assertEqual(run.call_count, 1)
+            with mock.patch.object(remote.time, "monotonic", return_value=10 + remote.RECHECK_SECONDS):
+                with self.assertRaisesRegex(store.Unavailable, "SSH"):
+                    remote.request(host, request)
+                self.assertEqual(run.call_count, 2)

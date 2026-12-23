@@ -99,8 +99,10 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
             ]))
 
 
-def _connect(turns: dict[Turn, dict], links: list[Link]) -> None:
+def connect(turns: dict[Turn, dict], links: list[Link]) -> None:
     by_turn = {turn.provider_turn: turn for turn in turns}
+    if len(by_turn) != len(turns):
+        raise Unavailable("T3 reported a duplicate provider turn.")
     groups = {turn: trace_spans(payload) for turn, payload in turns.items()}
     tasks = {}
     openings = set()
@@ -178,7 +180,8 @@ def _annotate_agents(group: list[dict], events: list[dict], session: providers.S
 
 def _attribute_calls(group: list[dict]) -> None:
     # Trajectory Store takes attributes from the model call, without its ancestors.
-    turn_keys = {"agent.harness", "agent.t3.thread_id", "agent.t3.run_id", "agent.t3.attempt", "agent.t3.task_id"}
+    turn_keys = {"agent.harness", "agent.t3.environment_id", "agent.t3.thread_id", "agent.t3.run_id",
+                 "agent.t3.attempt", "agent.t3.task_id"}
     agent_keys = {"judgment.agent_id", "judgment.parent_agent_id", "agent.t3.message_id",
                   "agent.t3.sender_agent_id", "agent.t3.parent_conversation_id",
                   "agent.t3.earlier_turns_omitted", "agent.t3.earlier_messages_omitted"}
@@ -257,8 +260,40 @@ def _failed_calls(events: list[dict], group: list[dict]) -> None:
             span["status"]["message"] = "Antigravity recorded an error without a reply for this attempt."
 
 
+def _envelopes(event: dict):
+    for key in redact.MESSAGE_FIELDS:
+        value = event.get(key)
+        for message in value if isinstance(value, list) else [value]:
+            if isinstance(message, dict):
+                yield message
+                yield from message.get("parts", ())
+    yield from event.get("tool_calls") or ()
+    yield from event.get("tool_results") or ()
+    yield from event.get("tool_definitions") or ()
+
+
+def _redact_events(events: list[dict], rules, secrets) -> list[dict]:
+    # The readers build the GenAI envelopes. A literal match must only change the data inside them.
+    cleaned = redact.redact_events(events, rules, secrets)
+    for raw, event in zip(events, cleaned):
+        if event.get("redaction_error") or not event.get("redactions"):
+            continue
+        for source, envelope in zip(_envelopes(raw), _envelopes(event)):
+            # The shared scrubber preserves member order but can redact a key such as "arguments".
+            if source.keys() != envelope.keys():
+                if len(source) != len(envelope):
+                    raise Unavailable("Redaction changed the T3 message structure.")
+                fields = list(envelope.values())
+                envelope.clear()
+                envelope.update(zip(source, fields))
+            for field in ("role", "type", "id"):
+                if field in source:
+                    envelope[field] = source[field]
+    return cleaned
+
+
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
-          config: dict, creds: dict, user: str) -> tuple[dict[Turn, dict], dict[str, Path]]:
+          config: dict, creds: dict, user: str, environment: str = "") -> tuple[dict[Turn, dict], dict[str, Path]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
     trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
@@ -296,7 +331,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         if capture == "metadata":
             events = [redact.metadata_event(event, rules, secrets) for event in events]
         elif capture == "sanitized":
-            events = redact.redact_events(events, rules, secrets)
+            events = _redact_events(events, rules, secrets)
         elif user:
             events[0]["customer_user_id"] = redact.redact_event({"customer_user_id": user}, rules, secrets).get("customer_user_id", "")
         if turn.driver == "antigravity" and capture == "sanitized":
@@ -334,6 +369,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                     attr["value"]["stringValue"] = session
         group[-1]["attributes"].extend(spans._attrs([
             ("agent.harness", events[0]["harness"]),
+            ("agent.t3.environment_id", spans._ident(32, "t3-environment", environment) if environment else None),
             ("agent.t3.thread_id", spans._ident(32, "t3-thread", turn.thread)),
             ("agent.t3.run_id", spans._ident(32, "t3-run", turn.run)),
             ("agent.t3.attempt", turn.attempt),
@@ -347,7 +383,6 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         raise Unavailable("The native log has no final response after a tool request yet.")
     if any(child.requests for state in sessions.values() for child in state.children.values()):
         raise Unavailable("Antigravity has an unmatched child request.")
-    _connect(result, links)
     # ACP can identify a native child before T3 records its provider thread.
     for state in sessions.values():
         logs.update((child, task.path) for child, task in state.children.items())

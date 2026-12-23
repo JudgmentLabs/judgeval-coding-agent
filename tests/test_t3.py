@@ -306,6 +306,12 @@ class T3Test(unittest.TestCase):
         self.assertEqual([part["content"] for m in json.loads(resumed["judgment.input"]) for part in m["parts"]],
                          ["Remember 17", "17", "Add four"])
 
+    def test_a_send_outside_the_tree_needs_no_delivery_receipt(self):
+        self.add("turn_items", "main", "main1", "main1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "output": {"threadId": "unrelated"},
+        }))
+        self.assertIn("conversations in trace 2", self.trace())
+
     def test_mismatched_message_never_creates_a_delivery(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json='{{}}' WHERE type='user_message'")

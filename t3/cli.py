@@ -1,4 +1,4 @@
-"""Trace a local T3 Code thread and its children in one Judgment trace."""
+"""Trace a T3 Code thread and its local and remote children in one Judgment trace."""
 
 from __future__ import annotations
 
@@ -10,13 +10,14 @@ import os
 import sqlite3
 import sys
 import time
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from judgment_core import config, flush, optin, spans
-from t3 import export, store
+from judgment_core import config, flush, optin, redact, spans
+from t3 import export, remote, store
 
-_LOCAL_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError)
+_LOCAL_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError)
 
 
 class _SpanTooLarge(store.Unavailable):
@@ -133,7 +134,61 @@ def _new_receipts(groups: dict, sent: dict, policy: str) -> dict[store.Turn, str
     return pending
 
 
-def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, watched: dict | None = None) -> int:
+def _read(db, project: str, root: str, source: store.Origin | None = None) -> store.Tree:
+    db.execute("BEGIN")
+    try:
+        return store.tree(db, project, root, source)
+    finally:
+        db.rollback()
+
+
+def _receipt(folder: Path, turn: store.Turn) -> Path:
+    return folder / spans._ident(32, turn.driver, turn.session, turn.native_turn)
+
+
+def _rules(options: dict) -> str:
+    return spans._ident(32, "t3-rules", json.dumps([options, redact.rules()], sort_keys=True))
+
+
+def _policy(session: str, options: dict, creds: dict) -> str:
+    return spans._ident(32, "thread-trace", session, json.dumps(options, sort_keys=True), creds["JUDGMENT_API_URL"],
+                        creds.get("JUDGMENT_ORG_ID", ""), creds.get("JUDGMENT_PROJECT_ID", ""))
+
+
+def _fragments(home: Path, data: dict) -> dict:
+    cwd = Path(data["project"]).resolve()
+    if (home / "userdata/environment-id").read_text().strip() != data["environment"]:
+        raise store.Unavailable("The configured host has the wrong T3 environment ID.")
+    options, creds = _settings(cwd, True)
+    if _rules(options) != data["rules"] or optin.load_project(cwd / ".judgment/tracing.json") != options:
+        raise store.Unavailable("The remote project needs the same explicit tracing settings.")
+    if creds.get("JUDGMENT_PROJECT_ID") and _policy(data["session"], options, creds) != data["policy"]:
+        raise store.Unavailable("The remote exporter uses another Judgment project.")
+    sources = {root: store.Origin(**source) for root, source in data["sources"].items()}
+    with contextlib.closing(store.connect(home)) as db:
+        project = store.project_id(db, cwd)
+        trees = {root: _read(db, project, root, source) for root, source in sources.items()}
+        turns = [turn for tree in trees.values() for turn in tree.turns]
+        folder = optin.state_dir() / "t3"
+        _sent_turns({turn: _receipt(folder, turn) for turn in turns}, data["policy"])
+        sessions = store.session_ids(turns)
+        _check_sessions(cwd, turns, options, sessions)
+        result = {}
+        for root, tree in trees.items():
+            groups, logs = export.build(home, cwd, data["session"], tree.turns, tree.links + tree.outgoing,
+                                        options, creds, "", data["environment"])
+            sessions.update(logs)
+            result[root] = remote.encode(tree, groups)
+        if any(_read(db, project, root, source) != trees[root] for root, source in sources.items()):
+            raise store.Pending("A remote T3 thread changed during export.")
+    if _settings(cwd, True) != (options, creds):
+        raise store.Unavailable("The remote settings changed during export.")
+    _check_sessions(cwd, turns, options, sessions)
+    return result
+
+
+def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, watched: dict | None = None,
+            hosts: dict[str, remote.Host] | None = None) -> int:
     options, creds = _settings(cwd, preview)
     environment = (home / "userdata/environment-id").read_text().strip()
     if not environment:
@@ -143,37 +198,70 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
         if not root.startswith(prefix):
             raise store.InvalidRoot("Select a thread from this local T3 environment.")
         root = root[len(prefix):]
-    db.execute("BEGIN")
-    try:
-        turns, links = store.tree(db, project, root)
-    finally:
-        db.rollback()
+    tree = _read(db, project, root)
+    turns = tree.turns
+    distributed = any(link.environment for link in tree.links)
+    if distributed and not hosts:
+        raise store.Unavailable("This T3 thread has remote children. Configure --remote for each machine.")
 
     session = spans._ident(32, "t3", environment, project, root)
-    policy = spans._ident(32, "thread-trace", session, json.dumps(options, sort_keys=True), creds["JUDGMENT_API_URL"],
-                          creds.get("JUDGMENT_ORG_ID", ""), creds.get("JUDGMENT_PROJECT_ID", ""))
+    policy = _policy(session, options, creds)
     folder = optin.state_dir() / "t3"
+    # Key receipts by native identity so an overlapping subtree cannot claim the same turn.
+    receipts = {turn: _receipt(folder, turn) for turn in turns}
+    sent = _sent_turns(receipts, policy)
+    if not preview and len(sent) == len(turns):
+        if not distributed and not any(sent.values()):
+            return 0
+        # A remote worker or Antigravity can wake without a new turn on the parent machine.
+        if watched and root in watched:
+            checked, paths = watched[root]
+            due = distributed and time.time_ns() - checked >= remote.RECHECK_SECONDS * 10**9
+            if not due and all(path.stat().st_mtime_ns < checked for path in paths):
+                return 0
+    started = time.time_ns()
+    sessions = store.session_ids(turns)
+    _check_sessions(cwd, turns, options, sessions)
+    links = tree.links
+    children = {}
+    if distributed:
+        def read(target: str, sources: dict[str, store.Origin]):
+            data = dict(environment=target, sources={k: asdict(v) for k, v in sources.items()}, rules=_rules(options),
+                        policy=policy, session=session)
+            if target == environment:
+                reply = _fragments(home, dict(data, project=str(cwd)))
+            elif target in hosts:
+                reply = remote.request(hosts[target], data)
+            else:
+                raise store.Unavailable("A T3 child belongs to an environment without a --remote entry.")
+            return {child: remote.decode(part, child, session) for child, part in reply.items()}
+
+        try:
+            children, links = remote.assemble(environment, tree, read)
+        except store.Pending as error:
+            # A remote agent can delegate back to this machine. Its active child delays the full swarm.
+            raise store.Unavailable(str(error)) from None
+        remote.protect(children, options, creds)
+        receipts.update({turn: _receipt(folder, turn) for turn in children})
+
+    # SSH can take time. Keep the upload lock free and check ownership again after collection.
     with contextlib.nullcontext() if preview else _lock(folder):
-        # Key receipts by native identity so an overlapping subtree cannot claim the same turn.
-        receipts = {turn: folder / spans._ident(32, turn.driver, turn.session, turn.native_turn) for turn in turns}
         sent = _sent_turns(receipts, policy)
         if preview:
             sent.clear()
-        if len(sent) == len(turns):
-            if not any(sent.values()):
-                return 0
-            # Antigravity can wake after T3 closes a turn. Rebuild only if a verified log changed.
-            if watched and root in watched:
-                checked, paths = watched[root]
-                if all(path.stat().st_mtime_ns < checked for path in paths):
-                    return 0
-        started = time.time_ns()
-        sessions = store.session_ids(turns)
-        _check_sessions(cwd, turns, options, sessions)
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
-        groups, logs = export.build(home, cwd, session, turns, links, options, creds, user)
+        groups, logs = export.build(home, cwd, session, turns, tree.links + tree.outgoing,
+                                    options, creds, user, environment if distributed else "")
         sessions.update(logs)
+        if distributed:
+            if _read(db, project, root) != tree:
+                raise store.Pending("The T3 swarm changed during export.")
+            user = export.field(export.trace_spans(next(iter(groups.values())))[-1], "judgment.customer_user_id")
+            for body in children.values():
+                spans._stamp_session(export.trace_spans(body), session, user, None)
+            groups.update(children)
+        export.connect(groups, links)
         pending = _new_receipts(groups, sent, policy)
         if not pending:
             if watched is not None:
@@ -196,7 +284,7 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
             _send(folder, payload, creds)
             for turn, record in pending.items():
                 flush._private_write(receipts[turn], record)
-            if watched is not None and logs:
+            if watched is not None and (logs or distributed):
                 watched[root] = started, tuple(logs.values())
         verb = "Preview" if preview else "Sent"
         drivers = ", ".join(sorted({turn.driver for turn in pending}))
@@ -216,25 +304,37 @@ def main() -> int:
     parser = argparse.ArgumentParser(prog="judgment-trace t3", description=__doc__)
     parser.add_argument("--thread", help="Select a local top-level thread by ID or link. Include its delegated children.")
     parser.add_argument("--follow", action="store_true", help="Watch this thread or start with new workspace threads.")
-    parser.add_argument("--dry-run", action="store_true", help="Check a thread locally without uploads.")
+    parser.add_argument("--dry-run", action="store_true", help="Check the selected tree without uploads to Judgment.")
+    parser.add_argument("--remote", action="append", default=[], metavar="ENVIRONMENT=SSH_ALIAS:/project",
+                        help="Read remote children from this trusted T3 environment through SSH.")
+    parser.add_argument("--fragment", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
+    if args.fragment:
+        try:
+            print(json.dumps(_fragments(home, json.load(sys.stdin)), separators=(",", ":")))
+        except store.Unavailable as error:
+            print(json.dumps({"error": str(error)}))
+        except _LOCAL_ERRORS as error:
+            print(json.dumps({"error": f"Cannot read T3 data ({type(error).__name__})."}))
+        return 0
+    hosts = remote.hosts(args.remote)
     if not args.thread and not args.follow:
         parser.error("Select --thread ID or --follow.")
     if args.dry_run and args.follow:
         parser.error("Use --dry-run with --thread only.")
     since = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    home = Path(os.environ.get("T3CODE_HOME") or Path.home() / ".t3")
     cwd = Path.cwd().resolve()
     settings = _settings(cwd, args.dry_run)
     with contextlib.closing(store.connect(home)) as db:
         if not args.follow:
             project = store.project_id(db, cwd)
-            if not collect(db, home, cwd, project, args.thread, args.dry_run):
+            if not collect(db, home, cwd, project, args.thread, args.dry_run, hosts=hosts):
                 print("No new turns.")
             return 0
         project = None
         locked = False
-        warnings = {}
+        deferrals = {}
         oversized = set()
         watched = {}
         while True:
@@ -255,11 +355,12 @@ def main() -> int:
                 continue
             locked = False
             for thread in threads:
-                if thread in oversized:
+                previous, retry_at = deferrals.get(thread, (None, 0))
+                if thread in oversized or time.monotonic() < retry_at:
                     continue
                 try:
-                    collect(db, home, cwd, project, thread, False, watched)
-                    warnings.pop(thread, None)
+                    collect(db, home, cwd, project, thread, False, watched, hosts)
+                    deferrals.pop(thread, None)
                 except store.Pending:
                     continue
                 except _SpanTooLarge as error:
@@ -271,9 +372,11 @@ def main() -> int:
                     if args.thread and isinstance(error, store.InvalidRoot):
                         raise
                     reason = str(error) if isinstance(error, store.Unavailable) else type(error).__name__
-                    if warnings.get(thread) != reason:
+                    if previous != reason:
                         print(f"T3 export deferred. {reason}", file=sys.stderr, flush=True)
-                        warnings[thread] = reason
+                    # A retry reads the entire swarm, including the machines that already replied.
+                    retry_at = time.monotonic() + remote.RECHECK_SECONDS if hosts else 0
+                    deferrals[thread] = (reason, retry_at)
             time.sleep(3)
 
 
