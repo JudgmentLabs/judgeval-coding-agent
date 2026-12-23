@@ -1163,16 +1163,19 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("No new turns", self.trace("--live"))
 
     def test_a_promoted_restart_can_finish_before_both_sender_records_arrive(self):
-        self.check_late_restart_author({})
+        self.check_late_restart_author(inputIntent="promoted_queued_to_steer")
 
     def test_an_agent_restart_without_a_source_waits_for_the_sender(self):
-        self.check_late_restart_author({"createdBy": "agent"})
+        self.check_late_restart_author(inputIntent="promoted_queued_to_steer", createdBy="agent")
 
-    def check_late_restart_author(self, author):
+    def test_a_restart_recorded_as_a_turn_start_still_needs_a_sender(self):
+        self.check_late_restart_author(inputIntent="turn_start", createdBy="agent")
+
+    def check_late_restart_author(self, **fields):
         self.trace("--live")
         self.restart_review("main")
         self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_patch(payload_json, ?),
-            '$.linkedSender') WHERE node_id='retry'""", (json.dumps(dict(inputIntent="promoted_queued_to_steer", **author)),))
+            '$.linkedSender') WHERE node_id='retry'""", (json.dumps(fields),))
         receipt = {"threadId": "review", "messageId": "follow", "runId": "retired", "delivery": "queued"}
         pending = self.yield_helper_command(receipt)
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)

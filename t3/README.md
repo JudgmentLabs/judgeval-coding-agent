@@ -119,7 +119,8 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   If that run received the message, the watcher waits for its sender record before the first upload.
   A message inside an existing turn can appear first. Its link stays pending until the sender is known.
   A correction can restart a worker. The watcher checks the sender and author before it exports the new attempt.
-  An agent prompt without a sender, creation source or scheduled task needs more evidence.
+  The watcher counts a restarted agent prompt without a sender, creation source or scheduled task in `awaiting_sender`.
+  It holds that attempt until T3 identifies the sender or the source.
   People, scheduled prompts and external clients can have an author without a sender thread.
   If T3 records a send from the swarm, the watcher still checks the sender on the receiving worker.
   Check that `awaiting_link` and `awaiting_sender` both reach zero before you close the swarm.
