@@ -58,7 +58,38 @@ def request(host: Host, data: dict) -> dict:
     return reply
 
 
-def encode(tree: store.Tree, groups: dict) -> dict:
+def _model_inputs(group: list[dict]):
+    for span in group:
+        if export.field(span, "judgment.span_kind") == "llm":
+            for attr in span["attributes"]:
+                if attr["key"] == "judgment.input":
+                    yield export.field(span, "gen_ai.conversation.id"), attr
+
+
+def _pack_inputs(group: list[dict]) -> None:
+    # A request often repeats the entire previous JSON array except for its closing bracket.
+    prefixes = {}
+    for conversation, attr in _model_inputs(group):
+        text = attr["value"]["stringValue"]
+        prefix = prefixes.get(conversation)
+        if prefix and text.startswith(prefix):
+            attr["value"] = {"inputSuffix": text[len(prefix):]}
+        prefixes[conversation] = text.removesuffix("]")
+
+
+def _restore_inputs(group: list[dict]) -> None:
+    prefixes = {}
+    for conversation, attr in _model_inputs(group):
+        value = attr["value"]
+        if "inputSuffix" in value:
+            attr["value"] = {"stringValue": prefixes[conversation] + value["inputSuffix"]}
+        prefixes[conversation] = attr["value"]["stringValue"].removesuffix("]")
+
+
+def encode(tree: store.Tree, groups: dict, *, live: bool = False) -> dict:
+    if live:
+        for body in groups.values():
+            _pack_inputs(export.trace_spans(body))
     # Never serialize a raw Turn. It can include prompts, file paths, and provider data.
     keys = ("thread", "run", "attempt", "provider_turn", "driver", "session", "native_turn", "start", "end",
             "status", "opening_message", "delegated_task", "sender_thread", "native_tasks", "tool_count", "failed_tools", "last_tool_at")
@@ -191,6 +222,8 @@ def decode(reply: dict, root: str, session: str, *, live: bool = False) -> tuple
                 or export.field(group[-1], "agent.t3.thread_id") != spans._ident(32, "t3-thread", turn.thread)
                 or export.field(group[-1], "agent.t3.run_id") != spans._ident(32, "t3-run", turn.run)):
             raise store.Unavailable("The remote T3 spans do not match the requested trace.")
+        if live:
+            _restore_inputs(group)
         groups[turn] = {"resourceSpans": [{"scopeSpans": [{"spans": group}]}]}
     if turns and turns[0].thread != root:
         raise store.Unavailable("The remote T3 exporter returned the wrong thread.")

@@ -297,7 +297,7 @@ def _fragments(home: Path, data: dict) -> dict:
                                         options, creds, "", data["environment"],
                                         page=page)
             sessions.update(logs)
-            result[root] = remote.encode(tree, groups)
+            result[root] = remote.encode(tree, groups, live=live)
         if any(_read(db, project, root, source, live=live) != trees[root] for root, source in sources.items()):
             raise store.SnapshotChanged("A remote T3 thread changed during export.")
     if _settings(cwd, True) != (options, creds):

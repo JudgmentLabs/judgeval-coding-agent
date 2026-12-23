@@ -217,6 +217,23 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(len(calls), 6)
         self.assertTrue(all("judgment.input" in attrs(s) for s in calls))
 
+    def test_live_ssh_reuses_the_prompt_and_restores_it_before_redaction(self):
+        text = "Review this 🟢 " + "long prompt " * 1000
+        marker = "coordinatorOnly1486"
+        self.mac.box.env["WAREHOUSE_API_KEY"] = marker
+        path = self.dev.claude
+        path.write_text(path.read_text().replace("Review this", text + marker))
+        self.trace("--live")
+        self.assertIn("inputSuffix", self.reply.read_text())
+        self.assertNotIn("inputSuffix", self.mac.sink.text())
+        self.assertNotIn(marker, self.mac.sink.text())
+        calls = [attrs(s) for s in self.mac.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                 and attrs(s)["gen_ai.conversation.id"] == "review"]
+        first, second = [json.loads(c["judgment.input"]) for c in calls]
+        self.assertEqual(first, second[:len(first)])
+        self.assertEqual(first[0]["parts"][0]["content"], text + "[REDACTED:env:WAREHOUSE_API_KEY]")
+        self.assertGreater(len(second), len(first))
+
     def test_live_checkpoint_cannot_replace_a_missing_receipt(self):
         self.trace("--live")
         folder = self.mac.box.state / "t3"
