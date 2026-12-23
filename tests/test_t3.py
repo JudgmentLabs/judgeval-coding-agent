@@ -885,6 +885,22 @@ class T3Test(unittest.TestCase):
                         "WHERE node_id='next'")
         self.check_promoted_delivery("restarted")
 
+    def test_a_promoted_restart_waits_for_the_sender_before_its_first_model_upload(self):
+        self.restart_peer_task()
+        self.queue_original_send()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_set(payload_json,
+            '$.inputIntent','promoted_queued_to_steer'),'$.senderThreadId') WHERE node_id='next'""")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual((report["awaiting_link"], report["awaiting_sender"]), (1, 1))
+        self.trace("--live")
+        self.assertEqual(sum(s["name"] == "gemini-4-carbon-high" for s in self.sink.spans()), 2)
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.senderThreadId','main') WHERE node_id='next'""")
+        self.assertIn("model calls 1", self.trace("--live"))
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, "review", "main"])
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_peer_run_without_tool_records_keeps_the_sender_without_a_false_link(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('delegatedTaskId','resume','userMessageId','note') "
@@ -942,13 +958,16 @@ class T3Test(unittest.TestCase):
         self.db.execute(f"DELETE FROM {PREFIX}run_attempts WHERE run_id='counter1'")
         self.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled' WHERE subagent_id='other-launch'")
 
-    def test_a_legacy_peer_run_can_still_need_proof_of_its_original_parent(self):
+    def unverified_peer_launch(self):
         self.cancel_peer_launch()
         self.run_helper_script()
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak')
             WHERE json_extract(payload_json,'$.output.taskId')='other-launch'""")
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.startedAt',?,'$.completedAt',?)
             WHERE thread_id='review' AND type='dynamic_tool'""", (iso(START + 1000), iso(START + 1500)))
+
+    def test_a_legacy_peer_run_can_still_need_proof_of_its_original_parent(self):
+        self.unverified_peer_launch()
         self.export_without_native_receipts("codex", "main", "t1")
         self.use_policy_receipt("claudeAgent", "review", "final")
         report = json.loads(self.trace("--live", "--dry-run"))
@@ -956,6 +975,25 @@ class T3Test(unittest.TestCase):
         self.trace("--live")
         self.check_peer_parent("main")
         self.assertIn("No new turns", self.trace("--live"))
+        self.confirm_peer_launch()
+
+    def test_a_new_peer_receipt_cannot_link_to_a_frozen_recipient(self):
+        self.unverified_peer_launch()
+        self.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId','note')
+            WHERE run_id='counter2'""")
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET status='running',
+            payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.export_without_native_receipts("codex", "main", "t1")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='completed' WHERE thread_id='review' AND type='dynamic_tool'")
+        self.trace("--live")
+        child, = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "counter"]
+        self.assertNotIn("judgment.link.source_span_id", attrs(child))
+        self.assertFalse(any(attrs(s).get("judgment.link.target_span_id") == child["spanId"] for s in self.sink.spans()))
+        self.assertIn("No new turns", self.trace("--live"))
+        self.confirm_peer_launch()
+
+    def confirm_peer_launch(self):
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
             '$.nativeItemRef.nativeId','script','$.nativeItemRef.strength','strong')
             WHERE json_extract(payload_json,'$.output.taskId')='other-launch'""")

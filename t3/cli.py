@@ -189,11 +189,15 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
                 versions[key] = previous[key]
                 unchanged.add(key)
                 continue
+            recorded = previous is not None and (not previous or key in previous)
+            waiting = span.pop("pendingSource", False)
+            if waiting and not recorded:
+                # Publish the new tool, but wait for its recipient before adding either direction of the link.
+                span["attributes"] = [a for a in span["attributes"] if not a["key"].startswith("judgment.link.")]
             version = export.link_version(span) if kind in ("tool", "span", "agent") else ""
             if span is group[-1] and export.uses_legacy_links(previous, span):
                 version = "legacy-" + version
-            recorded = previous is not None and (not previous or key in previous)
-            if span.pop("pendingSource", False) and recorded:
+            if waiting and recorded:
                 # A policy-only receipt cannot prove which span held the link. Refresh it after confirmation.
                 marker = "legacy-pending" if version.startswith("legacy-") else "pending"
                 versions[key] = previous.get(key, "").removesuffix(":partial") or marker
@@ -244,6 +248,9 @@ def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unv
     launches = set()
     messages = set()
     for link, recipients, arrival in export.deliveries(swarm):
+        if link.awaiting_recipient:
+            messages.update(recipients)
+            continue
         if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
         if not link.provider_turn or link.awaiting_task or link.provider_turn in unknown or export.delivery_id(link) in unverified:

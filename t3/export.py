@@ -435,10 +435,11 @@ def deliveries(tree: Tree) -> Iterator[tuple[Link, list[Turn], Turn | None]]:
     for turn in tree.turns:
         by_thread[turn.thread].append(turn)
     for link in tree.links:
-        if link.awaiting_recipient:
-            yield link, [], None
-            continue
         children = by_thread[link.child]
+        if link.awaiting_recipient:
+            # A promoted message can open a new attempt. Only that attempt needs the sender on its model calls.
+            yield link, [t for t in children if t.opening_message == link.message], None
+            continue
         run = link.received_run or link.child_run
         if link.message:
             children = [t for t in children if t.run == run]
