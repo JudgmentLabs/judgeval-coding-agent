@@ -1075,11 +1075,8 @@ def _blanked(events: list[dict], rs: Ruleset, prior: dict[tuple[str, str], str] 
     for (agent, wait), script in waits.items():
         if (agent, script) in hits:
             hits.setdefault((agent, wait), hits[agent, script])
-    out = []
-    for event in events:
-        # Copied one event at a time: two requests may share a message, and each counts what it holds.
-        event = copy.deepcopy(event)
-        agent = str(event.get("agent_id") or "")
+
+    def blank(event: dict, agent: str) -> Counter:
         counts: Counter = Counter()
         for field, is_result, call_id, name, holder, keys in _call_sites(event):
             rule = hits.get((agent, call_id)) if isinstance(call_id, str) else None
@@ -1104,6 +1101,25 @@ def _blanked(events: list[dict], rs: Ruleset, prior: dict[tuple[str, str], str] 
                 if holder.get(key) is not None and holder[key] != placeholder(rule):
                     holder[key] = placeholder(rule)
                     counts[(field, rule)] += 1
+        return counts
+
+    out = []
+    replayed = {}
+    for source in events:
+        agent = str(source.get("agent_id") or "")
+        messages = source.get("input_messages")
+        event = copy.deepcopy(dict(source, input_messages=[]) if isinstance(messages, list) else source)
+        counts = blank(event, agent)
+        # Requests share transcript messages. Copy each once per agent and count every occurrence.
+        for message in messages if isinstance(messages, list) else ():
+            key = agent, id(message)
+            if key not in replayed:
+                clean = copy.deepcopy(message)
+                replayed[key] = clean, blank({"input_messages": [clean]}, agent)
+            clean, records = replayed[key]
+            event["input_messages"].append(clean)
+            if records:
+                counts.update(records)
         out.append((event, [{"rule": rule, "field": field, "count": count} for (field, rule), count in sorted(counts.items())]))
     return out
 

@@ -16,6 +16,7 @@ class Sink:
     def __init__(self, port: int = 0, status: int = 200):
         self.requests: list[dict] = []
         self.status = status
+        self.reply = b"{}"
         self._lock = threading.Lock()
         sink = self
 
@@ -27,9 +28,9 @@ class Sink:
                 with sink._lock:
                     sink.requests.append({"path": self.path, "headers": dict(self.headers), "body": raw.decode("utf-8", "replace")})
                 self.send_response(sink.status)
-                self.send_header("Content-Length", "2")
+                self.send_header("Content-Length", str(len(sink.reply)))
                 self.end_headers()
-                self.wfile.write(b"{}")
+                self.wfile.write(sink.reply)
 
             def log_message(self, *args):
                 return

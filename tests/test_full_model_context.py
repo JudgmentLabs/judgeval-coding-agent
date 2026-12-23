@@ -16,7 +16,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "core"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-# First: it sets the flusher's grace period before the flusher is imported.
 from test_customer_user_id import Collector, HookCase  # noqa: E402
 from fake_sink import attrs  # noqa: E402
 from judgment_core import claude_transcript, codex_transcript, flush, redact  # noqa: E402
@@ -718,6 +717,20 @@ class ClaudeTest(Shared):
         self.assert_appends(spans)
         self.assertNotIn("gen_ai.system_instructions", spans[0])
         self.assertEqual(io(spans[1])[0][-1]["parts"][0]["response"], BIG)
+
+    def test_claude_replay_keeps_separate_histories_before_and_after_compaction(self) -> None:
+        prompt = _prompt("u", "p1", "Read it", 1)
+        child = dict(_prompt("c", "p1", "Check it", 2), agentId="child", isSidechain=True)
+        first = _assistant("a", "r1", {"type": "text", "text": "First"}, "end_turn", 3)
+        side = dict(_assistant("b", "r2", {"type": "text", "text": "OK"}, "end_turn", 4), agentId="child", isSidechain=True)
+        next_call = _assistant("d", "r3", {"type": "text", "text": "Next"}, "end_turn", 5)
+        final = _assistant("e", "r4", {"type": "text", "text": "Done"}, "end_turn", 7)
+        rows = [prompt, child, first, side, next_call, {"type": "system", "subtype": "compact_boundary"},
+                _prompt("s", "p1", "Summary", 6), final]
+        groups = [{"rows": [row]} for row in (first, side, next_call, final)]
+        claude_transcript._add_context(rows, groups, "p1", main=True)
+        text = [[m["parts"][0]["content"] for m in group["input_messages"]] for group in groups]
+        self.assertEqual(text, [["Read it"], ["Check it"], ["Read it", "First"], ["Summary"]])
 
     def test_an_unknown_prompt_id_does_not_reuse_an_earlier_answer(self) -> None:
         path = self.transcript(logged=True)

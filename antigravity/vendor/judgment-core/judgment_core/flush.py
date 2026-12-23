@@ -40,12 +40,13 @@ if __name__ == "__main__" and "--detach" in sys.argv[1:]:
 import fcntl
 import gzip
 import hashlib
+import http.client
 import json
 import socket
 import time
 import urllib.error
 import urllib.request
-from typing import Iterable
+from typing import BinaryIO, Callable, Iterable
 from pathlib import Path
 
 from judgment_core import redact
@@ -538,28 +539,33 @@ def _enrich(events: list[dict], index: dict, key: str) -> list[dict]:
     return enrich_cursor_events(enrich_codex_events(enrich_claude_events(events, prior_stop=prior_stop)))
 
 
-def _post(url: str, body: bytes, headers: dict[str, str]) -> int:
+def _post(url: str, body: bytes, headers: dict[str, str], check_ack: Callable[[BinaryIO], None] | None = None) -> int:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            if check_ack and response.status == 200:
+                check_ack(response)
             return response.status
     except urllib.error.HTTPError as exc:
+        exc.close()
         return exc.code
 
 
-def _batches(spans: list[dict]) -> list[list[dict]]:
+def _batches(spans: Iterable[dict]) -> Iterable[list[dict]]:
     """The turn's spans in batches of at most REQUEST_BYTES of JSON each, in order, so the root, listed last, goes in
     the last request after every child. A span larger than that is alone in its batch."""
-    batches: list[list[dict]] = [[]]
+    batch = []
     size = 0
     for span in spans:
         span_size = len(json.dumps(span))
-        if batches[-1] and size + span_size > REQUEST_BYTES:
-            batches.append([])
+        if batch and size + span_size > REQUEST_BYTES:
+            yield batch
+            batch = []
             size = 0
-        batches[-1].append(span)
+        batch.append(span)
         size += span_size
-    return batches
+    if batch:
+        yield batch
 
 
 def _body(payload: dict, spans: list[dict]) -> bytes:
@@ -569,12 +575,13 @@ def _body(payload: dict, spans: list[dict]) -> bytes:
     return gzip.compress(json.dumps(body).encode("utf-8"), compresslevel=5)
 
 
-def _post_retrying(state: Path, url: str, body: bytes, headers: dict[str, str]) -> int:
+def _post_retrying(state: Path, url: str, body: bytes, headers: dict[str, str], *,
+                   check_ack: Callable[[BinaryIO], None] | None = None) -> int:
     status = 0
     for attempt in range(ATTEMPTS):
         try:
-            status = _post(url, body, headers)
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, ValueError) as exc:
+            status = _post(url, body, headers, check_ack)
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, http.client.HTTPException, ValueError) as exc:
             _log(state, f"post attempt {attempt + 1}: {type(exc).__name__}")
             status = 0
         if status == 200 or status in (400, 401, 403, 404, 413):
@@ -593,7 +600,7 @@ def _send(state: Path, url: str, headers: dict[str, str], payload: dict) -> tupl
     """
     spans = payload["resourceSpans"][0]["scopeSpans"][0]["spans"]
     root = spans[-1] if spans else None
-    queue = _batches(spans)
+    queue = list(_batches(spans))
     taken = 0
     while queue:
         batch = queue.pop(0)

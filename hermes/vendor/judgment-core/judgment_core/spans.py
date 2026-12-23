@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -597,7 +598,7 @@ _TEXT_KEYS = ("judgment.input", "judgment.output", "gen_ai.system_instructions",
 _PLACEHOLDER = "[REDACTED:"
 
 
-def _apply_redaction(spans: list[dict], root: dict, redaction: dict) -> None:
+def _apply_redaction(spans: Iterable[dict], root: dict, redaction: dict) -> None:
     """Record the turn's redactions on its root, and on each other span the placeholders its text holds."""
     for span in spans:
         if span is not root:
@@ -638,10 +639,12 @@ def build_request(
     history: list[dict] | None = None,
     agent_history: dict[str, list[dict]] | None = None,
     redaction: dict | None = None,
+    on_model: Callable[[dict], None] | None = None,
 ) -> Turn | None:
     """``history`` is the messages the session's earlier turns added to the main thread, oldest first.
 
     ``redaction`` is ``redact.turn_redaction``'s record, or None for raw (``capture: full``) text.
+    ``on_model`` can pack each request as soon as the renderer creates the span.
     """
     usable = _usable(events)
     if not usable:
@@ -837,6 +840,8 @@ def build_request(
                 error=bool(event.get("is_error")),
             )
         )
+        if on_model:
+            on_model(spans[-1])
 
     def add_tool(event: dict, index: int, parent: str, agent_id: str) -> None:
         name = str(event.get("tool_name") or "tool")

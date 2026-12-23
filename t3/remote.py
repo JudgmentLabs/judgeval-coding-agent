@@ -52,6 +52,8 @@ def request(host: Host, data: dict) -> dict:
             raise store.Unavailable(f"Cannot reach {host.alias}. Check SSH and the remote installation.") from None
         raise store.Unavailable(f"The T3 exporter on {host.alias} did not return a valid result for this swarm.") from None
     if reply.get("error"):
+        if data.get("live") and reply.get("changed"):
+            raise store.SnapshotChanged("A remote T3 thread changed during export.")
         raise store.Unavailable(f"T3 on {host.alias}: {reply['error']}")
     return reply
 
@@ -59,14 +61,18 @@ def request(host: Host, data: dict) -> dict:
 def encode(tree: store.Tree, groups: dict) -> dict:
     # Never serialize a raw Turn. It can include prompts, file paths, and provider data.
     keys = ("thread", "run", "attempt", "provider_turn", "driver", "session", "native_turn", "start", "end",
-            "status", "opening_message", "delegated_task", "sender_thread")
+            "status", "opening_message", "delegated_task", "sender_thread", "awaiting_sender", "native_tasks",
+            "tool_count", "failed_tools", "last_tool_at")
     return {
-        "turns": [[{key: getattr(t, key) for key in keys}, export.trace_spans(groups[t])] for t in tree.turns],
+        "turns": [[{key: getattr(t, key) for key in keys}, export.trace_spans(groups[t]) if t.end else None]
+                  for t in tree.turns],
         "links": [asdict(link) for link in tree.links],
         "outgoing": [asdict(link) for link in tree.outgoing],
+        "attachment_tasks": [asdict(link) for link in tree.attachment_tasks],
         "incoming": [asdict(message) for message in tree.incoming],
         "stopped": tree.stopped,
         "launch_run": tree.launch_run,
+        "active_tasks": tree.active_tasks,
     }
 
 
@@ -110,7 +116,7 @@ def _redact_text(key: str, text: str, kind: str, pairs: list, counts: Counter) -
     value = json.loads(text)
     for item in value:
         for part in item.get("parts", [item]):
-            for field in ("content", "arguments", "response", "uri", "name", "description", "args", "inputSchema"):
+            for field in ("content", "arguments", "response", "uri", "mime_type", "name", "description", "args", "inputSchema"):
                 if field in part:
                     part[field] = _payload(part[field], pairs, counts)
     return json.dumps(value, ensure_ascii=False)
@@ -147,7 +153,7 @@ def protect(groups: dict, options: dict, creds: dict) -> None:
     for body in groups.values():
         group = export.trace_spans(body)
         counts = Counter()
-        for span in group:
+        for span in export.edit_inputs(group):
             kind = export.field(span, "judgment.span_kind")
             if kind == "tool" or (kind == "agent" and span is not group[-1]):
                 span["name"] = _payload(span["name"], secrets, counts)
@@ -168,69 +174,116 @@ def protect(groups: dict, options: dict, creds: dict) -> None:
         audit = redact.turn_redaction([], previous + records)
         if counts["redaction_error"] and not any(a["key"] == "judgment.redaction_error" for a in group[-1]["attributes"]):
             audit["error"] = True
-        spans._apply_redaction(group, group[-1], audit)
+        spans._apply_redaction(export.edit_inputs(group), group[-1], audit)
 
 
-def decode(reply: dict, root: str, session: str) -> tuple[store.Tree, dict]:
+def decode(reply: dict, root: str, session: str, *, live: bool = False) -> tuple[store.Tree, dict]:
     trace_id = spans._ident(32, "t3-trace", session)
     groups = {}
+    turns = []
     for fields, group in reply["turns"]:
         turn = store.Turn(**fields)
+        turns.append(turn)
+        if not turn.end:
+            if not live or group is not None or (turn.provider_turn and not turn.session):
+                raise store.Unavailable("The remote T3 exporter returned an invalid active turn.")
+            continue
         if (turn in groups or not group or any(s["traceId"] != trace_id for s in group)
                 or export.field(group[-1], "judgment.session_id") != session
                 or export.field(group[-1], "agent.t3.thread_id") != spans._ident(32, "t3-thread", turn.thread)
                 or export.field(group[-1], "agent.t3.run_id") != spans._ident(32, "t3-run", turn.run)):
             raise store.Unavailable("The remote T3 spans do not match the requested trace.")
         groups[turn] = {"resourceSpans": [{"scopeSpans": [{"spans": group}]}]}
-    if groups and next(iter(groups)).thread != root:
+    if turns and turns[0].thread != root:
         raise store.Unavailable("The remote T3 exporter returned the wrong thread.")
-    tree = store.Tree(list(groups), [store.Link(**data) for data in reply["links"]],
+    tree = store.Tree(turns, [store.Link(**data) for data in reply["links"]],
                       [store.Link(**data) for data in reply["outgoing"]],
                       [store.Message(**data) for data in reply["incoming"]], [tuple(row) for row in reply["stopped"]],
-                      reply["launch_run"])
+                      reply["launch_run"], reply.get("active_tasks", 0),
+                      [store.Link(**data) for data in reply.get("attachment_tasks", [])])
     return tree, groups
 
 
-def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, list[store.Link]]:
+def _attachment(link: store.Link, target: store.Message, tasks: list[store.Link], machine: str) -> store.Link:
+    run = link.child_run or target.run
+    # The active task owns its launch. A steer to that run does not create a second task.
+    if run == target.run and target.intent in ("steer", "promoted_queued_to_steer"):
+        return link
+    matches = [task for task in tasks if task.child_run == run
+               or (not task.child_run and target.run == run and task.task == target.task)]
+    if len(matches) > 1:
+        raise store.Unavailable("Two T3 attachment tasks claim the same run.")
+    if not matches:
+        if not target.task and any(not task.child_run for task in tasks):
+            return replace(link, awaiting_task=True)
+        return link
+    task = matches[0]
+    if task.environment != machine or (target.run == run and target.task and target.task != task.task):
+        raise store.Unavailable("The T3 attachment task does not match its recipient.")
+    return replace(link, task=task.task, child_run=run, status=task.status, delivery=task.delivery)
+
+
+def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree]:
     """Walk verified launches first. Only then can a peer message refer to a known recipient."""
     machines = {}
     provider_runs = {}
     by_turn = {}
     links = []
     sends = []
+    attachment_tasks = defaultdict(list)
     messages = {}
     stopped = []
     groups = {}
+    turns = []
+    active_tasks = 0
     pending = [(environment, tree, {})]
     launches = {}
+    inferred = []
     while pending:
         # A wide swarm needs one SSH connection per machine at this depth.
         fetch = defaultdict(dict)
+        new_launches = []
         for machine, part, rendered in pending:
+            turns.extend(part.turns)
+            active_tasks += part.active_tasks
             threads = {turn.thread for turn in part.turns}
             if threads.intersection(machines):
                 raise store.Unavailable("Two T3 launches claim the same thread.")
             machines.update(dict.fromkeys(threads, machine))
             for turn in part.turns:
-                if turn.provider_turn in by_turn:
-                    raise store.Unavailable("T3 reported a duplicate provider turn.")
-                by_turn[turn.provider_turn] = turn
+                if turn.provider_turn:
+                    if turn.provider_turn in by_turn:
+                        raise store.Unavailable("T3 reported a duplicate provider turn.")
+                    by_turn[turn.provider_turn] = turn
                 provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
             groups.update(rendered)
             for message in part.incoming:
                 key = (message.thread, message.message, message.sender, message.sender_environment or machine)
                 messages.setdefault(key, []).append(message)
             sends.extend(part.outgoing)
+            for task in part.attachment_tasks:
+                attachment_tasks[task.provider_turn, task.child].append(task)
             stopped.extend(part.stopped)
             for launch in part.links:
                 if not launch.environment:
                     links.append(launch)
-                    continue
-                if launch.child in launches or launch.child in machines or launch.environment == machine:
-                    raise store.Unavailable("T3 reported a repeated remote launch or a cycle.")
-                launches[launch.child] = launch
-                sender = by_turn[launch.provider_turn]
-                fetch[launch.environment][launch.child] = store.Origin(machine, sender.thread, launch.child_run)
+                elif launch.inferred_launch:
+                    inferred.append(launch)
+                else:
+                    new_launches.append(launch)
+        if not new_launches:
+            # A send can stop before T3 saves its receipt. A known peer already has a verified owner.
+            new_launches = [task for task in inferred if machines.get(task.child) != task.environment]
+            inferred.clear()
+        for launch in new_launches:
+            sender = by_turn.get(launch.provider_turn)
+            if not sender:
+                raise store.Pending("A remote task has no provider turn yet.")
+            machine = machines[sender.thread]
+            if launch.child in launches or launch.child in machines or launch.environment == machine:
+                raise store.Unavailable("T3 reported a repeated remote launch or a cycle.")
+            launches[launch.child] = launch
+            fetch[launch.environment][launch.child] = store.Origin(machine, sender.thread, launch.child_run)
         pending = []
         for target, sources in fetch.items():
             parts = read(target, sources)
@@ -247,6 +300,7 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, list[store
     for _, _, sender, expected in messages:
         if sender in machines and expected != machines[sender]:
             raise store.Unavailable("The T3 message recipient recorded a different sender environment.")
+    delegated = {link.child for link in links if not link.message}
     for link in sends:
         if link.child not in machines:
             continue
@@ -254,9 +308,17 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, list[store
             raise store.Unavailable("The T3 send has no message ID.")
         if link.environment and link.environment != machines[link.child]:
             raise store.Unavailable("The T3 send refers to the wrong environment.")
-        sender = by_turn[link.provider_turn].thread
+        source = by_turn.get(link.provider_turn)
+        sender = source.thread if source else link.sender_thread
+        if sender not in machines or (link.sender_thread and link.sender_thread != sender):
+            raise store.Unavailable("T3 could not verify the sender thread.")
         key = (link.child, link.message, sender, machines[sender])
-        confirmed = store.delivery(link, messages.get(key, []), provider_runs, stopped)
+        targets = messages.get(key, [])
+        if link.attachments and not link.task and len(targets) == 1:
+            link = _attachment(link, targets[0], attachment_tasks[link.provider_turn, link.child], machines[link.child])
+        if not targets:
+            targets = messages.get((link.child, link.message, None, machines[link.child]), [])
+        confirmed = store.delivery(link, targets, provider_runs, stopped, delegated)
         if confirmed:
             links.append(confirmed)
-    return groups, links
+    return groups, store.Tree(turns, links, [], [], stopped, active_tasks=active_tasks, machines=machines)

@@ -572,6 +572,20 @@ class HiddenCallTests(unittest.TestCase):
     CFG = {"redactPaths": [".env*", "secrets.yaml"]}
     BLANK = "[REDACTED:custom_path]"
 
+    def test_replays_reuse_the_clean_message_only_within_one_agent(self):
+        message = {"role": "tool", "parts": [{"type": "tool_call_response", "id": "call", "response": "sample"}]}
+        first, second, peer = redact.blank_calls(
+            [{"event": "model", "agent_id": agent, "input_messages": [message]} for agent in ("a", "a", "b")],
+            redact.ruleset(self.CFG), prior={("a", "call"): "custom_path"},
+        )
+        self.assertIs(first["input_messages"][0], second["input_messages"][0])
+        for event in (first, second):
+            self.assertEqual(event["input_messages"][0]["parts"][0]["response"], self.BLANK)
+            self.assertEqual(event["redactions"], [{"rule": "custom_path", "field": "input_messages", "count": 1}])
+        self.assertEqual(peer["input_messages"][0]["parts"][0]["response"], "sample")
+        self.assertNotIn("redactions", peer)
+        self.assertEqual(message["parts"][0]["response"], "sample")
+
     def test_a_patch_counts_by_the_files_it_names(self):
         head = "*** Begin Patch\n*** Update File: "
         events = [tool_event("ok", tool_name="apply_patch", tool_input={"input": head + "config/.env.local\n+A=1\n"}),

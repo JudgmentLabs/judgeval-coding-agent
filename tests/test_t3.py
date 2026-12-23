@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import hashlib
+import http.client
+import io
 import json
 import os
 import sqlite3
 import subprocess
 import unittest
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from unittest import mock
+from urllib.error import HTTPError
 
 from fake_sink import Sink, attrs, roots
 from support import REPO, SECRETS, Sandbox, claude_transcript, iso
@@ -22,6 +27,16 @@ END = iso(START + 6000)
 
 def agents(spans: list[dict]) -> list[dict]:
     return [span for span in spans if attrs(span)["judgment.span_kind"] == "agent"]
+
+
+def stored_graph(sink: Sink) -> str:
+    latest = {s["spanId"]: s for s in sink.spans()}
+    rows = []
+    for span in latest.values():
+        target = attrs(span).get("judgment.link.target_span_id", "")
+        source = attrs(span).get("judgment.link.source_span_id", "")
+        rows.append(f"{span['spanId']}:{span.get('parentSpanId', '')}:{target}:{source}\n")
+    return hashlib.sha256("".join(sorted(rows)).encode("ascii")).hexdigest()
 
 
 def write_log(path: Path, rows: list[dict]):
@@ -158,6 +173,16 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(child)["judgment.link.source_span_id"], invocation["spanId"])
         self.assertNotIn("Review this", self.box.state_text())
 
+    def test_a_thread_link_keeps_the_first_prompt_across_live_exports(self):
+        link = "t3-thread://v2/env/main"
+        self.trace("--live", thread=link)
+        self.codex_follow_up()
+        self.trace("--live", thread=link)
+        first, last = map(attrs, roots(self.sink.spans()))
+        self.assertEqual(first["judgment.input"], "Check the number")
+        self.assertEqual(last["judgment.input"], first["judgment.input"])
+        self.assertEqual(last["judgment.output"], "Done")
+
     def test_waits_for_the_entire_tree(self):
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE thread_id='review'")
         self.assertIn("active", self.trace(success=False))
@@ -165,6 +190,143 @@ class T3Test(unittest.TestCase):
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?", (END,))
         self.trace()
         self.assertEqual(len(agents(self.sink.spans())), 2)
+
+    def export_one_turn_per_page(self):
+        self.db.commit()
+        page = partial(cli.export.LivePage, remaining=1)
+        with mock.patch.dict(os.environ, self.box.env, clear=True), \
+                mock.patch.object(cli.export, "LivePage", page):
+            args = self.db, self.box.home / ".t3", self.box.project, "p", "main", False
+            cli.collect(*args, live=True)
+            self.assertEqual(cli.collect(*args, live=True), 0)
+
+    def test_live_catch_up_finishes_each_turn_and_reconnects_the_next_page(self):
+        self.export_one_turn_per_page()
+        first, last = roots(self.sink.spans())
+        self.assertEqual(first["spanId"], last["spanId"])
+        self.assertEqual(attrs(first)["agent.t3.snapshot"], "partial")
+        self.assertNotIn("agent.t3.snapshot", attrs(last))
+        launch, updated = [s for s in self.sink.spans() if s["name"] == "delegate_task"]
+        self.assertNotIn("judgment.link.target_span_id", attrs(launch))
+        self.assertEqual(attrs(updated)["judgment.link.target_span_id"], agents(self.sink.spans())[-1]["spanId"])
+        calls = [s for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all(attrs(s)["judgment.input"] for s in calls))
+        self.assertNotIn("livePage", self.sink.text())
+
+    def test_live_page_can_verify_a_sender_on_a_later_page(self):
+        self.claude_child(self.box.project)
+        child = self.claude.parent / "review/subagents/agent-inspector.jsonl"
+        rows = [json.loads(line) for line in self.claude.read_text().replace('"send"', '"peer-send"').splitlines()]
+        write_log(child, [dict(row, agentId="inspector", isSidechain=True) for row in rows])
+        self.thread("scene", "antigravity", "main")
+        self.launch("main", "scene", "draw")
+        self.turn("scene", "antigravity", "scene:turn:1")
+        self.turn("scene", "antigravity", "scene:turn:2", ordinal=2)
+        self.antigravity_log("scene", [request("Count"), response("17"), request("Add four"), response("21")])
+        self.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "mcp__t3-code__t3_thread_send", "nativeItemRef": {"nativeId": "peer-send", "strength": "strong"},
+            "output": {"threadId": "scene", "runId": "scene2", "messageId": "note", "delivery": "started"},
+        }))
+        self.add("turn_items", "scene", "scene2", None, "user_message", None, "completed",
+                 '{"messageId":"note","senderThreadId":"review","inputIntent":"turn_start"}')
+        self.export_one_turn_per_page()
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[-1]["agent.t3.sender_agent_id"], "inspector")
+        self.assertEqual(calls[-1]["judgment.parent_agent_id"], "main")
+        self.assertNotIn("agent.t3.snapshot", attrs(roots(self.sink.spans())[-1]))
+
+    def test_live_wait_for_a_native_sender_keeps_the_session_and_allows_other_pages(self):
+        # A standard export leaves receipts without a live page index.
+        self.trace()
+        self.codex_follow_up()
+        self.codex_child("helper", "main", "main", "main2", ["t2"])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='main2'")
+        for name in ("planner", "audio"):
+            self.thread(name, "antigravity", "main")
+            self.turn(name, "antigravity", name + ":turn:1")
+            self.antigravity_log(name, [request("Count"), response("17")])
+        self.launch("main", "audio", "sound")
+        self.add("subagents", "main", "main2", "plan", "planner", None, "app_owned", "completed",
+                 "acknowledged", iso(START), END, "{}")
+        self.add("turn_items", "main", "main2", "main2", "subagent", "plan", "completed", "{}")
+        self.export_one_turn_per_page()
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["conversations"]["audio"]["accepted"], 1)
+        self.assertEqual(report["conversations"]["planner"]["accepted"], 0)
+        self.switch_antigravity_session()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status='completed' WHERE run_id='main2'", (END,))
+        self.trace("--live")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["conversations"]["planner"]["accepted"], 1)
+        self.assertEqual(report["conversations"]["next"]["accepted"], 1)
+
+    def test_live_preview_reads_a_long_codex_session_once(self):
+        self.thread("long", "codex")
+        log = self.codex.with_name("rollout-date-long.jsonl")
+        rows = [dict(type="session_meta", payload=dict(id="long", cwd=str(self.box.project)))]
+        for index in range(1, 141):
+            turn = f"round{index}"
+            self.turn("long", "codex", turn, index)
+            rows.append(dict(type="turn_context", timestamp=iso(START), payload=dict(turn_id=turn, model="gpt-5")))
+            for request_id in range(20):
+                message = dict(type="message", role="assistant", content=[dict(type="output_text", text="Done")])
+                usage = dict(turn_id=turn, thread_id="long", response_id=f"{turn}-{request_id}",
+                             model="gpt-5", usage=dict(input_tokens=5, output_tokens=1))
+                rows.append(dict(type="response_item", timestamp=iso(START), payload=message))
+                rows.append(dict(type="token_usage_record", timestamp=iso(START + request_id), payload=usage))
+            rows.append(dict(type="event_msg", timestamp=END, payload=dict(type="task_complete", turn_id=turn)))
+        write_log(log, rows)
+        self.db.commit()
+        providers = cli.export.providers
+        with mock.patch.dict(os.environ, self.box.env, clear=True), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch.object(providers, "records", wraps=providers.records) as read, \
+                mock.patch.object(providers.codex, "_records", side_effect=AssertionError("Repeated transcript read")):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "long", True, live=True)
+        read.assert_called_once_with(log.resolve())
+        self.assertEqual(json.loads(out.getvalue())["conversations"]["long"]["calls"], 2800)
+        self.assertFalse(self.sink.requests)
+
+    def test_live_preview_reads_a_resumed_codex_helper_once(self):
+        self.codex_follow_up()
+        self.codex_follow_up(3)
+        log, _ = self.codex_child("helper", "main", "main", "main3", ["t1", "t2", "t3"])
+        self.db.commit()
+        providers = cli.export.providers
+        with mock.patch.dict(os.environ, self.box.env, clear=True), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch.object(providers, "records", wraps=providers.records) as read, \
+                mock.patch.object(providers.codex, "_records", side_effect=AssertionError("Repeated transcript read")):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", True, live=True)
+        self.assertEqual(read.call_args_list.count(mock.call(log.resolve())), 1)
+        self.assertEqual(sum(c["calls"] for c in json.loads(out.getvalue())["conversations"].values()), 8)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if attrs(s).get("judgment.agent_id") == "helper"
+                 and attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual([c["gen_ai.response.id"] for c in calls], ["helpert1", "helpert2", "helpert3"])
+        self.assertIn("helpert1", calls[-1]["judgment.input"])
+        watched = {}
+        with mock.patch.dict(os.environ, self.box.env, clear=True), \
+                mock.patch.object(providers.codex, "read_thread", wraps=providers.codex.read_thread) as render:
+            self.assertEqual(cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False, watched, live=True), 0)
+        self.assertIn(log.resolve(), watched["main"][1])
+        # Each accepted request needs only its own rows and the session metadata.
+        lengths = [len(c.kwargs["rows"]) for c in render.call_args_list if c.args[0] == log.resolve()]
+        self.assertEqual(lengths, [6, 6, 6])
+
+    def test_live_watcher_finds_a_rollout_after_codex_archives_it(self):
+        active = self.codex.parents[1] / "sessions/2026/01/01" / self.codex.name
+        active.parent.mkdir(parents=True)
+        self.codex.rename(active)
+        self.db.commit()
+        watched = {}
+        args = self.db, self.box.home / ".t3", self.box.project, "p", "main", False, watched
+        with mock.patch.dict(os.environ, self.box.env, clear=True):
+            self.assertEqual(cli.collect(*args, live=True), 2)
+            self.assertIn(active, watched["main"][1])
+            active.rename(self.codex)
+            self.assertEqual(cli.collect(*args, live=True), 0)
+            self.assertIn(self.codex, watched["main"][1])
 
     def test_rejects_an_incomplete_attempt_binding(self):
         self.db.execute(f"UPDATE {PREFIX}run_attempts SET payload_json='{{}}' WHERE thread_id='review'")
@@ -188,6 +350,30 @@ class T3Test(unittest.TestCase):
         launch, = [attrs(s) for s in spans if s["name"] == "delegate_task"]
         self.assertEqual(launch["agent.t3.task_status"], "cancelled")
         self.assertNotIn("judgment.link.target_span_id", launch)
+
+    def test_live_watcher_finalizes_a_queue_cancellation_without_a_new_turn(self):
+        self.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE thread_id='review'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='queued', completed_at=NULL WHERE thread_id='review'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='running', completed_at=NULL")
+        self.db.commit()
+        watched = {}
+        with mock.patch.dict(os.environ, self.box.env, clear=True):
+            args = self.db, self.box.home / ".t3", self.box.project, "p", "main", False, watched
+            self.assertEqual(cli.collect(*args, live=True), 1)
+            self.assertEqual(cli.collect(*args, live=True), 0)
+            self.db.execute(f"UPDATE {PREFIX}runs SET status='cancelled', completed_at=? WHERE thread_id='review'", (END,))
+            self.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled', completed_at=?", (END,))
+            self.db.commit()
+            self.assertEqual(cli.collect(*args, live=True), 1)
+        spans = self.sink.spans()
+        self.assertEqual(len([s for s in spans if attrs(s)["judgment.span_kind"] == "llm"]), 1)
+        launch, canceled = [s for s in spans if s["name"] == "delegate_task"]
+        self.assertEqual(attrs(launch)["agent.t3.task_status"], "running")
+        self.assertEqual(attrs(canceled)["agent.t3.task_status"], "cancelled")
+        first, final = roots(spans)
+        self.assertEqual(attrs(first)["agent.t3.snapshot"], "partial")
+        self.assertNotIn("agent.t3.snapshot", attrs(final))
+        self.assertGreater(int(attrs(final)["judgment.update_id"]), int(attrs(first)["judgment.update_id"]))
 
     def test_stopped_requests_do_not_block_a_later_turn(self):
         self.add("runs", "main", "queued", 2, END, "cancelled", "{}")
@@ -276,6 +462,46 @@ class T3Test(unittest.TestCase):
             request("Remember 17"), response("17"), request("Add four"), response("21"), request("Add two"), response("23"),
         ])
 
+    def test_a_late_helper_cannot_remove_an_accepted_peer_delivery(self):
+        self.peer()
+        self.codex_follow_up()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,'$.nativeItemRef') "
+                        "WHERE thread_id='review' AND type='dynamic_tool'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2' WHERE subagent_id IN ('other-launch','resume')")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2',provider_turn_id='main2' WHERE thread_id='main' "
+                        "AND (node_id IN ('other-launch','resume') OR json_extract(payload_json,'$.output.taskId')='other-launch')")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='main2'")
+        self.trace("--live")
+        self.assertTrue(any(s["name"] == "T3 send" for s in self.sink.spans()))
+        log, rows = self.codex_child("late", "main", "main", "main2", ["t2"])
+        self.assertIn("No new turns", self.trace("--live"))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 0)
+        rows[3:3] = [
+            dict(rows[3], payload=dict(type="custom_tool_call", name="exec", call_id="files", input="list()")),
+            dict(rows[3], payload=dict(type="custom_tool_call_output", call_id="files", output="README.md")),
+        ]
+        write_log(log, rows)
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?,status='completed' WHERE run_id='main2'", (END,))
+        checkpoint, = (self.box.state / "t3/checkpoints").iterdir()
+        checkpoint.unlink()
+        self.trace("--live")
+        workers = {s["spanId"]: attrs(s) for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "counter"}
+        self.assertEqual([w.get("judgment.parent_agent_id") for w in workers.values()], ["main", "main"])
+        self.assertCountEqual([w.get("agent.t3.sender_agent_id") for w in workers.values()], [None, "review"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_missing_page_index_does_not_remove_an_accepted_peer_delivery(self):
+        self.peer()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,'$.nativeItemRef') "
+                        "WHERE thread_id='review' AND type='dynamic_tool'")
+        self.trace("--live")
+        self.assertTrue(any(s["name"] == "T3 send" for s in self.sink.spans()))
+        checkpoint, = (self.box.state / "t3/checkpoints").iterdir()
+        checkpoint.unlink()
+        before = len(self.sink.requests)
+        self.export_one_turn_per_page()
+        self.assertEqual(len(self.sink.requests), before)
+
     def test_peer_resumes_the_same_conversation_without_changing_its_parent(self):
         self.peer()
         self.trace()
@@ -357,6 +583,24 @@ class T3Test(unittest.TestCase):
         self.steer_peer_task("review")
         self.check_steer_during_peer_task("review")
 
+    def test_interrupted_antigravity_turn_keeps_the_last_delivery_for_the_next_request(self):
+        self.steer_peer_task("review")
+        self.db.execute(f"UPDATE {PREFIX}provider_turns SET status='interrupted' WHERE provider_turn_id='counter2'")
+        self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)
+        self.box.set_tracing({"redactPatterns": ["private-note"]})
+        self.antigravity_log("counter", [
+            request("Remember 17"), response("17"), request("Add four"), response("21"),
+            notice("system", "Before correction"), request("Add two private-note"), request("Confirm"), response("23"),
+        ])
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertNotIn("Add two", calls[1]["judgment.input"])
+        history = calls[-1]["judgment.input"]
+        self.assertLess(history.index("Before correction"), history.index("Add two"))
+        self.assertLess(history.index("Add two"), history.index("Confirm"))
+        self.assertEqual(history.count("Add two"), 1)
+        self.assertNotIn("private-note", self.sink.text())
+
     def test_steer_before_the_peer_in_thread_order_keeps_both_deliveries(self):
         self.steer_peer_task("main")
         self.check_steer_during_peer_task("main")
@@ -402,7 +646,7 @@ class T3Test(unittest.TestCase):
         self.assertEqual(tool["status"]["code"], 2)
         self.assertNotIn("judgment.link.target_span_id", attrs(tool))
 
-    def test_compact_attachment_receipt_uses_the_verified_start_task(self):
+    def compact_attachment(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','note','delegatedTaskId','resume') "
                         "WHERE run_id='counter2'")
@@ -411,12 +655,45 @@ class T3Test(unittest.TestCase):
         self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.toolName', "
                         "'t3-code.t3_thread_send_attachments') WHERE type='dynamic_tool' AND thread_id='review'")
         self.encode_receipts("review", lambda result: {k: result[k] for k in ("threadId", "messageId")})
+
+    def test_compact_attachment_receipt_uses_the_verified_start_task(self):
+        self.compact_attachment()
         self.trace()
         spans = self.sink.spans()
         send, = [attrs(s) for s in spans if attrs(s).get("agent.t3.delivery")]
         target = next(s for s in spans if s["spanId"] == send["judgment.link.target_span_id"])
         self.assertEqual(send["agent.t3.task_id"], attrs(target)["agent.t3.task_id"])
         self.assertEqual(send["agent.t3.task_status"], "completed")
+
+    def test_local_attachment_can_arrive_before_the_task_status(self):
+        self.compact_attachment()
+        self.db.execute(f"DELETE FROM {PREFIX}subagents WHERE subagent_id='resume'")
+        self.assertIn("model calls 5", self.trace("--live"))
+        self.add("subagents", "main", "main1", "resume", "counter", None, "app_owned", "completed",
+                 "acknowledged", iso(START), END, "{}")
+        self.assertIn("model calls 0", self.trace("--live"))
+        send = [attrs(s) for s in self.sink.spans() if attrs(s).get("agent.t3.delivery")][-1]
+        self.assertEqual(send["agent.t3.task_status"], "completed")
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_compact_queued_attachment_waits_for_the_recipient_task(self):
+        self.peer()
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','note') "
+                        "WHERE run_id='counter2'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.inputIntent','queued_turn') "
+                        "WHERE type='user_message'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.toolName', "
+                        "'t3-code.t3_thread_send_attachments') WHERE type='dynamic_tool' AND thread_id='review'")
+        self.encode_receipts("review", lambda result: {k: result[k] for k in ("threadId", "messageId")})
+        self.assertIn("attachment task", self.trace(success=False))
+        self.assertIn("model calls 4", self.trace("--live"))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','resume') "
+                        "WHERE run_id='counter2'")
+        self.assertIn("model calls 1", self.trace("--live"))
+        send, = [attrs(s) for s in self.sink.spans() if attrs(s).get("agent.t3.delivery") == "queued"]
+        _, call = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(send["agent.t3.task_id"], call["agent.t3.task_id"])
 
     def test_host_spans_use_the_tool_times_when_native_ids_are_missing(self):
         self.steer_peer_task("review")
@@ -484,6 +761,58 @@ class T3Test(unittest.TestCase):
                         "WHERE json_extract(payload_json,'$.messageId')='correction'")
         self.antigravity_log("counter", [request("Remember 17"), response("17"), request("Add four"), response("21")])
         self.trace()
+        self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
+
+    def test_a_canceled_send_does_not_need_a_codex_helper_receipt(self):
+        self.steer_review("main")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='cancelled' "
+                        "WHERE json_extract(payload_json,'$.messageId')='note'")
+        self.run_helper_script()
+        self.trace()
+        self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
+
+    def run_helper_script(self):
+        log, rows = self.codex_child("helper", "main", "main", "main1", ["t1"])
+        rows[3:4] = [
+            dict(rows[3], payload={"type": "custom_tool_call", "name": "exec", "call_id": "script", "input": "run()"}),
+            dict(rows[3], payload={"type": "custom_tool_call_output", "call_id": "script", "output": "Done"}),
+        ]
+        write_log(log, rows)
+        return log
+
+    def test_an_unanswered_codex_script_can_own_a_later_launch(self):
+        log = self.run_helper_script()
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        del rows[4]
+        write_log(log, rows)
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.nativeItemRef.strength','weak','$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""",
+                        (iso(START + 35), iso(START + 45)))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.trace("--live")
+        self.assertNotIn("Review this", self.sink.text())
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE type='dynamic_tool'""")
+        self.trace("--live")
+        review, = [s for s in agents(self.sink.spans()) if attrs(s).get("judgment.agent_id") == "review"]
+        self.assertEqual(attrs(review)["judgment.parent_agent_id"], "main")
+
+    def test_a_launch_canceled_before_start_needs_no_helper_receipt(self):
+        self.thread("late", "codex", "main")
+        self.add("subagents", "main", "main1", "late-task", "late", None, "app_owned", "cancelled",
+                 "acknowledged", iso(START), END, "{}")
+        self.add("turn_items", "main", "main1", "main1", "subagent", "late-task", "cancelled", "{}")
+        self.run_helper_script()
+        self.trace()
+        self.assertEqual(sum(bool(attrs(s).get("judgment.link.target_span_id")) for s in self.sink.spans()), 1)
+
+    def test_a_canceled_send_needs_no_provider_turn(self):
+        self.steer_review("main")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='cancelled' "
+                        "WHERE json_extract(payload_json,'$.messageId')='note'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET provider_turn_id=NULL "
+                        "WHERE json_extract(payload_json,'$.output.messageId')='note'")
+        self.assertIn("model calls 3", self.trace("--live"))
         self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
 
     def requeue_correction(self, sender="main"):
@@ -585,6 +914,22 @@ class T3Test(unittest.TestCase):
                         "WHERE node_id='next'")
         self.check_promoted_delivery("restarted")
 
+    def test_a_promoted_restart_waits_for_the_sender_before_its_first_model_upload(self):
+        self.restart_peer_task()
+        self.queue_original_send()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_set(payload_json,
+            '$.inputIntent','promoted_queued_to_steer','$.createdBy','agent'),'$.senderThreadId') WHERE node_id='next'""")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual((report["awaiting_link"], report["awaiting_sender"]), (1, 1))
+        self.trace("--live")
+        self.assertEqual(sum(s["name"] == "gemini-4-carbon-high" for s in self.sink.spans()), 2)
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.senderThreadId','main') WHERE node_id='next'""")
+        self.assertIn("model calls 1", self.trace("--live"))
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, "review", "main"])
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_peer_run_without_tool_records_keeps_the_sender_without_a_false_link(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('delegatedTaskId','resume','userMessageId','note') "
@@ -636,11 +981,66 @@ class T3Test(unittest.TestCase):
         self.assertEqual(last["agent.t3.task_id"], send["agent.t3.task_id"])
         self.assertEqual(first["agent.t3.task_id"], send["agent.t3.task_id"])
 
-    def test_canceled_launch_and_later_peer_run_do_not_share_a_delivery(self):
+    def cancel_peer_launch(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}runs SET status='cancelled' WHERE run_id='counter1'")
         self.db.execute(f"DELETE FROM {PREFIX}run_attempts WHERE run_id='counter1'")
         self.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled' WHERE subagent_id='other-launch'")
+
+    def unverified_peer_launch(self):
+        self.cancel_peer_launch()
+        self.run_helper_script()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak')
+            WHERE json_extract(payload_json,'$.output.taskId')='other-launch'""")
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.startedAt',?,'$.completedAt',?)
+            WHERE thread_id='review' AND type='dynamic_tool'""", (iso(START + 1000), iso(START + 1500)))
+
+    def test_a_legacy_peer_run_can_still_need_proof_of_its_original_parent(self):
+        self.unverified_peer_launch()
+        self.export_without_native_receipts("codex", "main", "t1")
+        self.use_policy_receipt("claudeAgent", "review", "final")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual((report["awaiting_link"], report["awaiting_sender"]), (1, 0))
+        self.trace("--live")
+        self.check_peer_parent("main")
+        self.assertIn("No new turns", self.trace("--live"))
+        self.confirm_peer_launch()
+
+    def test_a_new_peer_receipt_cannot_link_to_a_frozen_recipient(self):
+        self.unverified_peer_launch()
+        self.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.userMessageId','note')
+            WHERE run_id='counter2'""")
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET status='running',
+            payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.export_without_native_receipts("codex", "main", "t1")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='completed' WHERE thread_id='review' AND type='dynamic_tool'")
+        self.trace("--live")
+        child, = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "counter"]
+        self.assertNotIn("judgment.link.source_span_id", attrs(child))
+        self.assertFalse(any(attrs(s).get("judgment.link.target_span_id") == child["spanId"] for s in self.sink.spans()))
+        self.assertIn("No new turns", self.trace("--live"))
+        self.confirm_peer_launch()
+
+    def confirm_peer_launch(self):
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.nativeItemRef.nativeId','script','$.nativeItemRef.strength','strong')
+            WHERE json_extract(payload_json,'$.output.taskId')='other-launch'""")
+        self.assertIn("model calls 0", self.trace("--live"))
+        self.check_peer_parent("helper")
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def check_peer_parent(self, parent):
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        child, = [s for s in agents(latest.values()) if attrs(s)["judgment.agent_id"] == "counter"]
+        self.assertEqual(attrs(child)["judgment.parent_agent_id"], parent)
+        self.assertTrue(attrs(child)["agent.t3.parent_conversation_id"])
+        self.assertEqual(attrs(child)["agent.t3.sender_agent_id"], "review")
+        sender, = [s for s in latest.values() if attrs(s).get("judgment.link.target_span_id") == child["spanId"]]
+        self.assertEqual(attrs(child)["judgment.link.source_span_id"], sender["spanId"])
+
+    def test_canceled_launch_and_later_peer_run_do_not_share_a_delivery(self):
+        self.cancel_peer_launch()
         self.trace()
         spans = self.sink.spans()
         sender, = [attrs(s) for s in spans if attrs(s).get("gen_ai.tool.call.id") == "send"]
@@ -769,6 +1169,19 @@ class T3Test(unittest.TestCase):
         self.assertEqual(len(agents(self.sink.spans())), 2)
         self.assertNotIn("agent.t3.message_id", self.sink.text())
 
+    def test_a_message_queued_for_the_coordinator_cannot_hide_the_finished_worker(self):
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='running', completed_at=NULL WHERE run_id='main1'")
+        self.add("runs", "main", "queued", 2, None, "queued", '{"userMessageId":"note"}')
+        self.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "nativeItemRef": {"nativeId": "send", "strength": "strong"},
+            "output": {"threadId": "main", "runId": "queued", "messageId": "note", "delivery": "queued"},
+        }))
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertCountEqual([turn["status"] for turn in report["open_turns"]], ["running", "queued"])
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.assertNotIn("agent.t3.message_id", self.sink.text())
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_compact_receipt_for_a_queue_entry_that_never_started(self):
         self.add("runs", "main", "queued", 2, END, "cancelled", '{"userMessageId":"note"}')
         self.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({
@@ -791,6 +1204,11 @@ class T3Test(unittest.TestCase):
             "toolName": "t3-code-direct.t3_thread_send", "nativeItemRef": {"nativeId": "send", "strength": "strong"},
             "output": {"threadId": "main", "runId": "failed", "messageId": "note", "delivery": "started"},
         }))
+        for intent in ("turn_start", "promoted_queued_to_steer", None):
+            self.db.execute(f"""UPDATE {PREFIX}turn_items SET status='pending',
+                            payload_json=json_set(payload_json, '$.inputIntent', ?) WHERE run_id='failed'""", (intent,))
+            self.assertIn("Preview", self.trace("--dry-run"))
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='completed' WHERE run_id='failed'")
         self.trace()
         self.assertEqual(len(agents(self.sink.spans())), 2)
         send, = [s for s in self.sink.spans() if attrs(s).get("gen_ai.tool.call.id") == "send"]
@@ -963,6 +1381,198 @@ class T3Test(unittest.TestCase):
     def test_antigravity_late_reply_after_a_receipt_adds_only_the_new_call(self):
         self.check_late_antigravity_reply(iso(START + 1000), iso(START + 7000), iso(START + 8000))
 
+    def test_a_late_reply_before_an_upgrade_updates_the_antigravity_turn(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        log = self.antigravity_log("planner", [request("Count"), response("17")])
+        self.trace(thread="planner")
+        self.use_legacy_planner_receipt()
+        append_steps(log, iso(START + 7000), notice("system", "Add four"), response("21"))
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+        first, updated = agents(self.sink.spans())
+        self.assertEqual(updated["spanId"], first["spanId"])
+        self.assertGreater(int(updated["endTimeUnixNano"]), int(first["endTimeUnixNano"]))
+        self.assertIn("21", attrs(updated)["judgment.output"])
+
+    def test_the_watcher_rechecks_a_late_antigravity_reply_with_an_unchanged_file_time(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        log = self.antigravity_log("planner", [request("Start"), response("Waiting")])
+        modified = log.stat().st_mtime_ns
+        watched = {}
+        args = self.db, self.box.home / ".t3", self.box.project, "p", "planner", False, watched
+        self.db.commit()
+        with mock.patch.dict(os.environ, self.box.env, clear=True):
+            self.assertEqual(cli.collect(*args, live=True), 1)
+            append_steps(log, iso(START + 7000), notice("system", "Check again"), response("Done"))
+            os.utime(log, ns=(modified, modified))
+            due = watched["planner"][0] + cli.remote.RECHECK_SECONDS * 10**9
+            with mock.patch.object(cli.time, "time_ns", return_value=due):
+                self.assertEqual(cli.collect(*args, live=True), 1)
+        calls = [s for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(len(calls), 2)
+
+    def switch_antigravity_session(self, ordinal=2):
+        self.turn("planner", "antigravity", f"next:turn:{ordinal}", ordinal=ordinal)
+        self.db.execute(f"""UPDATE {PREFIX}provider_threads SET payload_json=json_set(payload_json,
+                        '$.nativeThreadRef.nativeId','next') WHERE thread_id='planner'""")
+        self.db.execute(f"""UPDATE {PREFIX}run_attempts SET payload_json=json_set(payload_json,
+                        '$.providerThreadId','planner','$.nativeThreadId',
+                        CASE run_id WHEN ? THEN 'next' ELSE 'planner' END) WHERE thread_id='planner'""", (f"planner{ordinal}",))
+        self.add("turn_items", "planner", f"planner{ordinal}", None, "user_message", "second", "completed",
+                 '{"inputIntent":"turn_start","messageId":"second","text":"Choose the budget"}')
+        self.antigravity_log("next", [request("Choose the budget"), response("25")])
+
+    def test_live_antigravity_keeps_a_verified_history_after_a_session_change(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.antigravity_log("planner", [request("Original plan"), response("17")])
+        self.trace("--live", thread="planner")
+        self.switch_antigravity_session()
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+        report = json.loads(self.trace("--live", "--dry-run", thread="planner"))
+        self.assertEqual({cid: c["accepted"] for cid, c in report["conversations"].items()}, {"planner": 1, "next": 1})
+        first, last = [s for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(first["traceId"], last["traceId"])
+        self.assertEqual(attrs(first)["agent.t3.thread_id"], attrs(last)["agent.t3.thread_id"])
+        self.assertNotIn("Original plan", attrs(last)["judgment.input"])
+        self.assertIn("Choose the budget", attrs(last)["judgment.input"])
+
+    def test_antigravity_session_change_cannot_authorize_an_unverified_history(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.antigravity_log("planner", [request("Original plan"), response("17")])
+        self.switch_antigravity_session()
+        self.assertIn("binding", self.trace("--live", thread="planner", success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_the_first_open_antigravity_turn_can_restart_before_any_upload(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='running', completed_at=NULL WHERE run_id='planner1'")
+        self.trace("--live", "--dry-run", thread="planner")
+        self.assertFalse(self.box.state.exists())
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        self.assertFalse(self.sink.requests)
+        self.antigravity_log("planner", [request("Initial plan"), response("17")])
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='interrupted', completed_at=? WHERE run_id='planner1'", (END,))
+        self.switch_antigravity_session()
+        self.assertIn("model calls 2", self.trace("--live", thread="planner"))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+
+    def test_a_session_change_can_follow_a_missed_antigravity_turn(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        steps = [request("Original plan"), response("17")]
+        self.antigravity_log("planner", steps)
+        self.trace(thread="planner")
+        self.turn("planner", "antigravity", "planner:turn:2", ordinal=2)
+        self.antigravity_log("planner", steps + [request("Refine"), response("19")])
+        self.switch_antigravity_session(ordinal=3)
+        self.assertIn("model calls 2", self.trace(thread="planner"))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c["gen_ai.conversation.id"] for c in calls], ["planner", "planner", "next"])
+        self.assertIn("Original plan", calls[1]["judgment.input"])
+        self.assertNotIn("Original plan", calls[2]["judgment.input"])
+
+    def test_an_upgrade_after_an_antigravity_session_change_uses_the_original_receipt(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.antigravity_log("planner", [request("Initial plan"), response("17")])
+        self.trace(thread="planner")
+        self.use_legacy_planner_receipt()
+        self.switch_antigravity_session()
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c["gen_ai.conversation.id"] for c in calls], ["planner", "next"])
+        self.assertNotIn("Initial plan", calls[-1]["judgment.input"])
+
+    def test_standard_export_keeps_antigravity_bindings_for_the_live_watcher(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        steps = [request("Original plan"), response("17")]
+        self.antigravity_log("planner", steps)
+        self.trace("--live", thread="planner")
+        self.turn("planner", "antigravity", "planner:turn:2", ordinal=2)
+        self.antigravity_log("planner", steps + [request("Refine"), response("19")])
+        self.trace(thread="planner")
+        self.switch_antigravity_session(ordinal=3)
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+
+    def test_live_antigravity_recovers_a_session_change_after_an_interrupted_upload(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.antigravity_log("planner", [request("Original plan"), response("17")])
+        self.sink.status = 400
+        self.assertIn("400", self.trace("--live", thread="planner", success=False))
+        self.sink.status = 200
+        self.switch_antigravity_session()
+        before = json.loads(self.trace("--live", "--dry-run", thread="planner"))
+        self.assertEqual(before["conversations"]["planner"]["accepted"], 0)
+        self.assertIn("model calls 2", self.trace("--live", thread="planner"))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+
+    def test_session_change_after_a_crash_between_receipt_and_checkpoint(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.antigravity_log("planner", [request("Original plan"), response("17")])
+        self.db.commit()
+        write = cli.flush._private_write
+
+        def stop_after_receipt(path, data):
+            if path.parent.name == "checkpoints" and "turns" in json.loads(data):
+                raise OSError("Stop after the receipt.")
+            write(path, data)
+
+        with mock.patch.dict(os.environ, self.box.env, clear=True), \
+                mock.patch.object(cli.flush, "_private_write", stop_after_receipt), self.assertRaisesRegex(OSError, "receipt"):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "planner", False, live=True)
+        self.switch_antigravity_session()
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+        calls = [s["spanId"] for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(set(calls)), 2)
+
+    def test_late_antigravity_reply_reopens_a_receipt_until_queue_cancellation(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        log = self.antigravity_log("planner", [request("Start"), response("17")])
+        self.trace(thread="planner")
+        self.add("runs", "planner", "planner2", 2, None, "queued", "{}")
+        append_steps(log, iso(START + 7000), notice("system", "Add four"), response("21"))
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='cancelled', completed_at=? WHERE run_id='planner2'", (END,))
+        self.assertIn("model calls 0", self.trace("--live", thread="planner"))
+        original, partial, final = roots(self.sink.spans())
+        self.assertEqual(attrs(partial)["agent.t3.snapshot"], "partial")
+        self.assertNotIn("agent.t3.snapshot", attrs(final))
+        self.assertEqual(original["spanId"], final["spanId"])
+
+    def test_late_antigravity_launch_updates_both_links_after_the_child_finishes(self):
+        self.thread("sender", "antigravity")
+        self.turn("sender", "antigravity", "sender:turn:1")
+        log = self.antigravity_log("sender", [request("Wait"), response("Ready")])
+        self.trace("--live", thread="sender")
+        self.thread("target", "antigravity", "sender")
+        self.turn("target", "antigravity", "target:turn:1")
+        self.launch("sender", "target", "start")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='target1'")
+        call = {"name": "mcp_t3-code_delegate_task", "args": {"task": "Count"}}
+        receipt = {"taskId": "start", "childThreadId": "target", "childRunId": "target1"}
+        append_steps(log, iso(START + 7000), notice("system", "Continue"), response("", call),
+                     {"type": "GENERIC", "source": "MODEL", "content": json.dumps(receipt)}, response("Sent"))
+        self.assertIn("model calls 2", self.trace("--live", thread="sender"))
+        self.antigravity_log("target", [request("Count"), response("17")])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status='completed' WHERE run_id='target1'", (END,))
+        self.assertIn("model calls 1", self.trace("--live", thread="sender"))
+        before, after = [s for s in self.sink.spans() if s["name"] == call["name"]]
+        target, = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "target"]
+        self.assertEqual(before["spanId"], after["spanId"])
+        self.assertEqual(attrs(after)["judgment.link.target_span_id"], target["spanId"])
+        self.assertEqual(attrs(target)["judgment.link.source_span_id"], after["spanId"])
+
     def test_antigravity_notice_in_the_closing_second_can_resume_after_a_receipt(self):
         second = "2026-01-01T00:00:06Z"
         self.check_late_antigravity_reply(second, second, second)
@@ -1008,6 +1618,7 @@ class T3Test(unittest.TestCase):
         self.antigravity_log("planner", rows)
         self.trace(thread="planner")
         self.antigravity_log("planner", rows[:2])
+        self.assertIn("lost a recorded span", self.trace("--live", "--dry-run", thread="planner", success=False))
         self.assertIn("lost a recorded span", self.trace(thread="planner", success=False))
         self.antigravity_log("planner", rows)
         self.assertIn("No new turns", self.trace(thread="planner"))
@@ -1087,6 +1698,94 @@ class T3Test(unittest.TestCase):
         self.trace()
         self.assertEqual(roots(self.sink.spans())[1], rejected)
         self.assertEqual(len(roots(self.sink.spans())), 2)
+
+    def test_the_watcher_closes_an_http_error_before_the_next_attempt(self):
+        body = io.BytesIO(b"Unavailable")
+        error = HTTPError("http://localhost", 503, "Unavailable", {}, body)
+        with mock.patch("urllib.request.urlopen", side_effect=error):
+            self.assertEqual(cli.flush._post(error.url, b"{}", {}), 503)
+        self.assertTrue(body.closed)
+
+    def test_live_upload_expands_only_the_inputs_for_the_current_batch(self):
+        self.db.commit()
+        posted = []
+        post = cli.flush._post_retrying
+
+        def send(*args, **kwargs):
+            posted.append(render.call_count)
+            return post(*args, **kwargs)
+
+        with mock.patch.dict(os.environ, self.box.env, clear=True), mock.patch.object(cli.flush, "REQUEST_BYTES", 1), \
+                mock.patch.object(cli, "_wire_span", wraps=cli._wire_span) as render, \
+                mock.patch.object(cli.flush, "_post_retrying", send):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False, live=True)
+        self.assertLess(posted[0], len(posted))
+        self.assertNotIn("inputSuffix", self.sink.text())
+        first, last = [json.loads(attrs(s)["judgment.input"]) for s in self.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual(last[:len(first)], first)
+        self.assertEqual(last[-1]["role"], "tool")
+
+    def test_partial_success_does_not_create_receipts_or_retry_the_batch(self):
+        self.sink.reply = b'{"partialSuccess":{"rejectedSpans":"1","errorMessage":"private detail"}}'
+        failure = self.trace("--live", success=False)
+        self.assertIn("rejected", failure)
+        self.assertNotIn("private detail", failure)
+        self.assertEqual(len(self.sink.requests), 1)
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertFalse(any(row["accepted"] for row in report["conversations"].values()))
+        self.sink.reply = b'{"partialSuccess":{"rejectedSpans":0,"errorMessage":"warning"}}'
+        self.assertIn("model calls 3", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_an_unset_partial_success_does_not_stop_the_watcher(self):
+        cli._check_ack(io.BytesIO(b'{"partialSuccess":null}'))
+        with self.assertRaises(cli._RejectedBatch):
+            cli._check_ack(io.BytesIO(b'{"partialSuccess":false}'))
+
+    def test_a_truncated_acknowledgment_retries_without_a_receipt(self):
+        self.db.commit()
+        short = io.BytesIO(b"{}")
+        short.status = 200
+        short.length = 10
+        with mock.patch.dict(os.environ, self.box.env, clear=True), mock.patch.object(cli.flush.time, "sleep"), \
+                mock.patch.object(cli.flush.urllib.request, "urlopen",
+                                  side_effect=[http.client.IncompleteRead(b"private"), short, OSError()]) as post:
+            with self.assertRaisesRegex(cli.store.Unavailable, "HTTP 0"):
+                cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False, live=True)
+        self.assertEqual(post.call_count, 3)
+        self.assertIn("model calls 3", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_checkpoint_loss_cannot_reverse_the_update_order(self):
+        self.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE thread_id='review'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='queued', completed_at=NULL WHERE thread_id='review'")
+        for status in ("running", "waiting"):
+            self.db.execute(f"UPDATE {PREFIX}subagents SET status=?, completed_at=NULL", (status,))
+            self.trace("--live")
+        checkpoint, = (self.box.state / "t3/checkpoints").iterdir()
+        checkpoint.unlink()
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='cancelled', completed_at=? WHERE thread_id='review'", (END,))
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled', completed_at=?", (END,))
+        self.trace("--live")
+        tasks = [attrs(s) for s in self.sink.spans() if s["name"] == "delegate_task"]
+        self.assertEqual([t["agent.t3.task_status"] for t in tasks], ["running", "waiting", "cancelled"])
+        versions = [int(t["judgment.update_id"]) for t in tasks]
+        self.assertEqual(versions, sorted(set(versions)))
+
+    def test_live_retry_increases_the_version_when_the_task_status_changes(self):
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE thread_id='review'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=NULL, status='running'")
+        self.sink.status = 400
+        self.assertIn("400", self.trace("--live", success=False))
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=?, status='failed'", (END,))
+        self.sink.status = 200
+        self.trace("--live")
+        before, after = [s for s in self.sink.spans() if s["name"] == "delegate_task"]
+        self.assertEqual(before["spanId"], after["spanId"])
+        self.assertEqual(attrs(before)["agent.t3.task_status"], "running")
+        self.assertEqual(attrs(after)["agent.t3.task_status"], "failed")
+        self.assertGreater(int(attrs(after)["judgment.update_id"]), int(attrs(before)["judgment.update_id"]))
+        self.assertIn("No new turns", self.trace("--live"))
 
     def test_watcher_keeps_the_start_time_when_the_database_is_locked(self):
         self.db.commit()
@@ -1181,6 +1880,23 @@ class T3Test(unittest.TestCase):
         self.assertIn("workspace", self.trace(success=False))
         self.assertFalse(self.sink.requests)
 
+    def test_new_claude_helper_without_a_log_does_not_block_an_earlier_reply(self):
+        self.turn("review", "claudeAgent", "next", ordinal=2)
+        self.claude_child(self.box.project)
+        log = self.claude.parent / "review/subagents/agent-inspector.jsonl"
+        log.unlink()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='review2',provider_turn_id='review2' WHERE node_id='inspect'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='review2',status='running',completed_at=NULL "
+                        "WHERE subagent_id='inspect'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='review2'")
+        self.assertIn("model calls 3", self.trace("--live"))
+        log.touch()
+        self.assertEqual(set(json.loads(self.trace("--live", "--dry-run"))["conversations"]), {"main", "review"})
+        write_log(log, [{"type": "fork-context-ref"}])
+        self.assertIn("No new turns", self.trace("--live"))
+        write_log(log, [{"type": "fork-context-ref", "sessionId": "unrelated"}])
+        self.assertIn("native task", self.trace("--live", success=False))
+
     def test_stopped_child_without_a_reply_does_not_block_a_later_turn(self):
         self.claude_child(self.box.project)
         child = self.claude.parent / "review/subagents/agent-inspector.jsonl"
@@ -1191,6 +1907,17 @@ class T3Test(unittest.TestCase):
         self.codex_follow_up()
         self.assertIn("conversations in trace 2", self.trace())
         self.assertNotIn("Child only", self.sink.text())
+
+    def test_claude_can_cancel_a_fork_before_its_first_prompt(self):
+        self.claude_child(self.box.project)
+        log = self.claude.parent / "review/subagents/agent-inspector.jsonl"
+        log.unlink()
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='interrupted' WHERE subagent_id='inspect'")
+        self.assertIn("model calls 3", self.trace("--live"))
+        write_log(log, [{"type": "fork-context-ref", "parentSessionId": "review"}])
+        self.assertIn("No new turns", self.trace())
+        write_log(log, [{"type": "fork-context-ref", "parentSessionId": "other"}])
+        self.assertIn("native task", self.trace("--live", success=False))
 
     def test_claude_child_tool_result_waits_for_the_last_reply(self):
         self.claude_child(self.box.project)
@@ -1320,6 +2047,23 @@ class T3Test(unittest.TestCase):
         self.assertNotIn("Ready", first["judgment.input"])
         self.assertIn("Ready", last["judgment.input"])
         self.assertIn("17", last["judgment.output"])
+
+    def test_queued_claude_notice_does_not_expand_other_preview_prompts(self):
+        self.claude_resume()
+        rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
+        rows.append(dict(rows[0], promptId="queued", uuid="queued", queueTranscriptOnly=True, isMeta=True))
+        write_log(self.claude, rows)
+        self.db.commit()
+        claude = cli.export.providers.claude
+        with mock.patch.dict(os.environ, self.box.env, clear=True), mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                mock.patch.object(claude, "_records", side_effect=AssertionError("Repeated helper read")), \
+                mock.patch.object(claude, "_add_context", side_effect=AssertionError("Preview rebuilt model inputs")), \
+                mock.patch.object(claude, "enrich_claude_events", wraps=claude.enrich_claude_events) as read:
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", True, live=True)
+        self.assertEqual(len(read.call_args_list[0].kwargs["parent_rows"]), 4)
+        conversations = json.loads(out.getvalue())["conversations"]
+        self.assertEqual(conversations["review"]["calls"], 4)
+        self.assertEqual(sorted(row["calls"] for row in conversations.values()), [1, 2, 4])
 
     def test_claude_compaction_keeps_the_logical_parent(self):
         rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
@@ -1496,6 +2240,205 @@ class T3Test(unittest.TestCase):
         self.assertIn("17", call["judgment.output"])
         self.assertNotIn("Add 4", call["judgment.input"])
 
+    def background_claude_send(self):
+        self.peer()
+        child = self.claude_resume()
+        resumed = [json.loads(line) for line in child.read_text().splitlines()[2:]]
+        child.unlink()
+        claude_transcript(child, "review", "prompt", "Send", START, "helper-send", "send", "Sent", "Done")
+        rows = [dict(json.loads(line), agentId="helper", isSidechain=True) for line in child.read_text().splitlines()]
+        rows[0]["cwd"] = str(self.box.project)
+        rows[1]["message"]["content"][1]["name"] = "mcp__t3-code__t3_thread_send"
+        write_log(child, rows + resumed)
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET run_id='review2',provider_turn_id='review2',
+            payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','helper-send','$.nativeItemRef.strength','weak',
+                                  '$.startedAt',?,'$.completedAt',?)
+            WHERE thread_id='review' AND type='dynamic_tool'""", (iso(START + 1100), iso(START + 1800)))
+
+    def test_antigravity_helper_send_spans_the_request_and_result(self):
+        seed = dict(ts=START, agent_id="helper")
+        turn = mock.Mock(driver="antigravity", provider_turn="earlier")
+        for result_ms, latest_ms in ((1000, 1999), (2000, 2999), (2100, 2100)):
+            with self.subTest(result_ms=result_ms):
+                steps = {
+                    0: dict(response("", {"name": "mcp_t3-code_t3_thread_send"}), created_at=iso(START + 1000)),
+                    1: dict(type="GENERIC", source="MODEL", content="Sent", created_at=iso(START + result_ms)),
+                }
+                events = list(cli.export.antigravity._calls(seed, steps, [], None))
+                command, = cli.export._commands(events, turn, {})
+                self.assertEqual((command.start, command.end), (START + 1000, START + latest_ms))
+                tool, = [e for e in events if e["event"] == "tool"]
+                self.assertEqual(tool["ts"], START + result_ms)
+
+    def test_a_background_claude_helper_can_send_during_its_parents_next_turn(self):
+        self.background_claude_send()
+        self.check_pending_claude_send()
+
+    def test_an_interrupted_claude_helper_can_send_before_its_result(self):
+        self.interrupt_claude_send()
+        self.check_pending_claude_send()
+
+    def interrupt_claude_send(self):
+        self.background_claude_send()
+        child = self.claude.parent / "review/subagents/agent-helper.jsonl"
+        rows = [json.loads(line) for line in child.read_text().splitlines()]
+        write_log(child, rows[:2] + rows[4:])
+
+    def test_a_resumed_claude_helper_cannot_hold_a_later_parent_send(self):
+        self.interrupt_claude_send()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.startedAt',?,'$.completedAt',?) WHERE thread_id='review' AND type='dynamic_tool'""",
+                        (iso(START + 4500), iso(START + 5000)))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 0)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, "review"])
+        self.assertIn("No new turns", self.trace())
+
+    def check_pending_claude_send(self):
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.assertEqual(sum(s["name"] == "gemini-4-carbon-high" for s in self.sink.spans()), 1)
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, "helper"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_recorded_send_waits_for_the_helper_without_losing_its_span(self):
+        self.background_claude_send()
+        self.check_recorded_send()
+
+    def test_a_recorded_send_can_move_to_a_helper_in_the_same_turn(self):
+        self.background_claude_send()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='review1',provider_turn_id='review1' "
+                        "WHERE thread_id='review' AND type='dynamic_tool'")
+        self.check_recorded_send()
+
+    def check_recorded_send(self):
+        self.db.commit()
+        with mock.patch.dict(os.environ, self.box.env, clear=True), \
+                mock.patch.object(cli.export, "_native_receipts", return_value={}):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False, live=True)
+        original, = [s for s in self.sink.spans() if s["name"] == "T3 send"]
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_link"], 1)
+        self.trace("--live")
+        self.assertIn("No new turns", self.trace("--live"))
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.assertIn("model calls 0", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        send = latest[original["spanId"]]
+        helper = attrs(latest[send["parentSpanId"]])
+        self.assertEqual(helper["judgment.agent_id"], "helper")
+        self.assertEqual(attrs(send)["gen_ai.conversation.id"], helper["gen_ai.conversation.id"])
+        self.assertEqual(attrs(latest[attrs(send)["judgment.link.target_span_id"]])["judgment.link.source_span_id"], send["spanId"])
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["graph_sha256"], stored_graph(self.sink))
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def export_without_native_receipts(self, driver, session, turn):
+        self.db.commit()
+        # The previous exporter used the projected turn and had no native helper receipts.
+        with mock.patch.dict(os.environ, self.box.env, clear=True), \
+                mock.patch.object(cli.export, "_native_receipts", return_value={}):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False)
+        self.use_policy_receipt(driver, session, turn)
+
+    def use_policy_receipt(self, driver, session, turn):
+        receipt = self.box.state / "t3" / cli.spans._ident(32, driver, session, turn)
+        receipt.write_text(receipt.read_text().splitlines()[0])
+
+    def export_legacy_claude_send(self):
+        self.export_without_native_receipts("claudeAgent", "review", "next")
+        original, = [s for s in self.sink.spans() if s["name"] == "T3 send"]
+        return original
+
+    def test_a_sibling_delivery_cannot_erase_the_legacy_link_of_a_claude_helper(self):
+        self.background_claude_send()
+        rows = [json.loads(row) for row in self.claude.read_text().splitlines()]
+        rows[5]["message"]["content"][1]["name"] = "mcp__t3-code__t3_thread_send"
+        write_log(self.claude, rows)
+        self.add("turn_items", "review", "review2", "review2", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "nativeItemRef": {"nativeId": "sum", "strength": "strong"},
+            "startedAt": iso(START + 4400), "completedAt": END,
+            "output": {"threadId": "main", "messageId": "second", "runId": "main1", "delivery": "steered"},
+        }))
+        self.add("turn_items", "main", "main1", "main1", "user_message", None, "completed", json.dumps({
+            "messageId": "second", "senderThreadId": "review", "startedAt": iso(START + 4800),
+        }))
+        original = self.export_legacy_claude_send()
+        target = attrs(original)["judgment.link.target_span_id"]
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_link"], 1)
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        self.assertEqual(attrs(latest[target]).get("judgment.link.source_span_id"), original["spanId"])
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.assertIn("model calls 0", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        send, = [s for s in latest.values() if attrs(s).get("judgment.link.target_span_id") == target]
+        self.assertEqual(send["spanId"], original["spanId"])
+        self.assertEqual(attrs(latest[send["parentSpanId"]])["judgment.agent_id"], "helper")
+        self.assertEqual(attrs(latest[target])["judgment.link.source_span_id"], send["spanId"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def steer_from_background_claude(self):
+        self.background_claude_send()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id='counter2',
+            payload_json=json_set(payload_json,'$.startedAt',?,'$.inputIntent','steer','$.text','Add two')
+            WHERE run_id='counter2' AND type='user_message'""", (iso(START + 2500),))
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET
+            payload_json=json_set(payload_json,'$.output.structuredContent.delivery','steered')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+
+    def test_an_unverified_steer_reports_a_pending_link_before_the_first_upload(self):
+        self.steer_from_background_claude()
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual((report["awaiting_link"], report["awaiting_sender"]), (1, 0))
+        self.trace("--live")
+        root, = roots(self.sink.spans())
+        self.assertEqual(attrs(root)["agent.t3.snapshot"], "partial")
+        message, = [s for s in self.sink.spans() if s["name"] == "T3 message"]
+        self.assertNotIn("agent.t3.sender_agent_id", attrs(message))
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_an_unverified_legacy_steer_keeps_its_message_until_the_helper_is_known(self):
+        self.steer_from_background_claude()
+        original = self.export_legacy_claude_send()
+        message = attrs(original)["judgment.link.target_span_id"]
+        self.codex_follow_up()
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_link"], 1)
+        self.assertIn("model calls 1", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        self.assertEqual(attrs(latest[message]).get("judgment.link.source_span_id"), original["spanId"])
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.assertIn("model calls 0", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        self.assertEqual(attrs(latest[message])["agent.t3.sender_agent_id"], "helper")
+        self.assertEqual(attrs(latest[message])["judgment.link.source_span_id"], original["spanId"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_policy_only_recipient_keeps_a_pending_steer_during_a_launch_upgrade(self):
+        self.background_claude_send()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_set(payload_json,
+            '$.output.structuredContent.threadId','main','$.output.structuredContent.runId','main1',
+            '$.output.structuredContent.delivery','steered','$.startedAt',?,'$.completedAt',?),
+            '$.output.structuredContent.taskId') WHERE thread_id='review' AND type='dynamic_tool'""",
+            (iso(START + 1000), iso(START + 1500)))
+        self.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE run_id='counter2' AND type='user_message'")
+        self.add("turn_items", "main", "main1", "main1", "user_message", None, "completed", json.dumps({
+            "messageId": "note", "senderThreadId": "review", "inputIntent": "steer", "startedAt": iso(START + 1500),
+        }))
+        original = self.export_legacy_claude_send()
+        self.use_policy_receipt("codex", "main", "t1")
+        message = attrs(original)["judgment.link.target_span_id"]
+        self.assertIn("model calls 0", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        self.assertEqual(attrs(latest[message]).get("judgment.link.source_span_id"), original["spanId"])
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_claude_send_message_moves_the_task_but_keeps_both_child_requests(self):
         self.claude_resume()
         self.trace()
@@ -1521,15 +2464,22 @@ class T3Test(unittest.TestCase):
         before = len(self.sink.spans())
 
         write_log(child, original + resumed)
-        self.add("runs", "review", "review2", 2, END, "completed", "{}")
-        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='review2', status='completed' WHERE subagent_id='task'")
+        self.add("runs", "review", "review2", 2, None, "running", "{}")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='review2', status='running', completed_at=NULL WHERE subagent_id='task'")
         self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='review2', provider_turn_id='review2' WHERE node_id='task'")
+        self.assertIn("No new turns", self.trace("--live"))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status='completed' WHERE run_id='review2'", (END,))
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=?, status='completed' WHERE subagent_id='task'", (END,))
         self.assertIn("model calls 3", self.trace())
         calls = [attrs(s) for s in self.sink.spans()[before:] if attrs(s)["judgment.span_kind"] == "llm"]
         answer, = [c for c in calls if c["judgment.agent_id"] == "helper"]
         self.assertIn("Add 4", answer["judgment.input"])
         self.assertIn("21", answer["judgment.output"])
         self.assertIn("No new turns", self.trace())
+        stopped, finished = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "helper"]
+        self.assertEqual(stopped["status"]["code"], 2)
+        self.assertNotIn("status", finished)
+        self.assertNotEqual(stopped["spanId"], finished["spanId"])
 
     def bind_antigravity_child(self, child, run, status, start_ms=START, end_ms=START + 6000):
         self.thread(child, "antigravity", "boss")
@@ -1596,11 +2546,84 @@ class T3Test(unittest.TestCase):
         ])
         return child
 
+    def test_live_antigravity_waits_for_the_turn_that_resumed_the_child(self):
+        child = self.resumed_antigravity_child()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='boss2'")
+        first = [notice("boss", "Count"), response("17")]
+        self.antigravity_log(child, first + [notice("boss", "Resume"), response("21")])
+        self.assertIn("model calls 3", self.trace("--live", thread="boss"))
+        self.assertIn("17", self.sink.text())
+        self.assertNotIn("Resume", self.sink.text())
+        self.assertIn("No new turns", self.trace("--live", thread="boss"))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status='completed' WHERE run_id='boss2'", (END,))
+        self.assertIn("model calls 3", self.trace("--live", thread="boss"))
+        calls = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                 and attrs(s)["judgment.agent_id"] == child]
+        self.assertEqual(len(calls), 2)
+        self.assertIn("17", calls[0]["judgment.output"])
+        self.assertIn("Resume", calls[1]["judgment.input"])
+        self.assertIn("21", calls[1]["judgment.output"])
+
+    def test_live_antigravity_still_rejects_an_unmatched_child_request(self):
+        child = self.resumed_antigravity_child()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='boss2'")
+        self.antigravity_log(child, [notice("boss", "Count"), response("17"), notice("other", "Resume"), response("21")])
+        self.assertIn("unmatched child request", self.trace("--live", thread="boss", success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_live_antigravity_launch_waits_for_a_helper_without_a_t3_task(self):
+        self.thread("boss", "antigravity")
+        self.turn("boss", "antigravity", "boss:turn:1")
+        child = "11111111-1111-1111-1111-111111111111"
+        launch = {"conversationId": child, "workspaceUris": [self.box.project.as_uri()]}
+        self.antigravity_log("boss", [
+            request("Start"), response("", {"name": "invoke_subagent", "args": {"Prompt": "Count"}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(launch)}, response("Ready"),
+        ])
+        self.thread("worker", "antigravity", "boss")
+        self.turn("worker", "antigravity", "worker:turn:1")
+        self.launch("boss", "worker", "work")
+        self.antigravity_log("worker", [request("Count"), response("17")])
+        self.antigravity_log(child, [
+            notice("boss", "Count"), response("", {"name": "mcp_t3-code_delegate_task", "args": {}}),
+            {"type": "GENERIC", "source": "MODEL", "content": '{"taskId":"work","childThreadId":"worker"}'},
+            response("Sent"),
+        ])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='boss1'")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run", thread="boss"))["awaiting_sender"], 1)
+        self.assertIn("No new turns", self.trace("--live", thread="boss"))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status='completed' WHERE run_id='boss1'", (END,))
+        self.trace("--live", thread="boss")
+        call, = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                 and attrs(s)["gen_ai.conversation.id"] == "worker"]
+        self.assertEqual(call["judgment.parent_agent_id"], child)
+
+    def test_an_antigravity_child_can_launch_a_worker_before_the_result(self):
+        child = self.resumed_antigravity_child()
+        self.antigravity_log(child, [
+            notice("boss", "Count"), response("", {"name": "mcp_t3-code_delegate_task", "args": {"task": "Do work"}}),
+            notice("boss", "Resume"), response("17"),
+        ])
+        self.thread("worker", "antigravity", "boss")
+        self.turn("worker", "antigravity", "worker:turn:1")
+        self.launch("boss", "worker", "work")
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,'$.nativeItemRef')
+            WHERE thread_id='boss' AND type='dynamic_tool'""")
+        self.antigravity_log("worker", [request("Do work"), response("42")])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='boss2'")
+        report = json.loads(self.trace("--live", "--dry-run", thread="boss"))
+        self.assertEqual(report["awaiting_sender"], 1)
+        self.trace("--live", thread="boss")
+        self.assertNotIn("worker", [attrs(s).get("gen_ai.conversation.id") for s in self.sink.spans()])
+
     def test_antigravity_child_can_resume_after_a_tool_request_without_a_result(self):
         child = self.resumed_antigravity_child()
         self.antigravity_log(child, [notice("boss", "Count"), response("", {"name": "run_command", "args": {}}),
                                      notice("boss", "Resume"), response("17")])
-        self.trace(thread="boss")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='boss2'")
+        self.assertIn("model calls 3", self.trace("--live", thread="boss"))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status='completed' WHERE run_id='boss2'", (END,))
+        self.assertIn("model calls 3", self.trace("--live", thread="boss"))
         first, last = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
                        and attrs(s)["judgment.agent_id"] == child]
         self.assertIn("run_command", first["judgment.output"])
@@ -1975,6 +2998,104 @@ class T3Test(unittest.TestCase):
         self.assertEqual(intervals, [(START + 10, START + 50), (START + 60, START + 100)])
         self.assertEqual(child[0]["status"]["code"], 2)
 
+    def test_new_codex_helper_without_a_log_does_not_block_an_independent_worker(self):
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='review1'")
+        self.trace("--live")
+        self.codex_follow_up()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='main2'")
+        path, rows = self.codex_child("helper", "main", "main", "main2", ["t2"])
+        path.unlink()
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=NULL,status='running' WHERE subagent_id='helper'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?,status='completed' WHERE run_id='review1'", (END,))
+        self.assertIn("model calls 2", self.trace("--live"))
+        path.touch()
+        self.assertIn("No new turns", self.trace("--live"))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?,status='completed' WHERE run_id='main2'", (END,))
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=?,status='completed' WHERE subagent_id='helper'", (END,))
+        self.assertIn("transcript", self.trace("--live", success=False))
+        write_log(path, rows)
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_codex_can_cancel_a_helper_before_its_first_turn(self):
+        path, _ = self.codex_child("helper", "main", "main", "main1", ["t1"])
+        path.unlink()
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled' WHERE subagent_id='helper'")
+        self.assertIn("model calls 3", self.trace("--live"))
+        self.assertIn("No new turns", self.trace())
+
+    def test_live_resumed_codex_child_keeps_earlier_calls_while_a_sibling_finishes(self):
+        log, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t2"])
+        write_log(log, rows[:6])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review1'")
+        self.trace("--live")
+        self.codex_follow_up()
+        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2', status='running', completed_at=NULL "
+                        "WHERE subagent_id='helper'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2', provider_turn_id='main2' WHERE node_id='helper'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='main2'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=? WHERE run_id='review1'", (END,))
+        write_log(log, rows[:-1])
+        self.assertIn("model calls 2", self.trace("--live"))
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(len(report["conversations"]), 3)
+        self.assertNotIn("helpert2", self.sink.text())
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?", (END,))
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=?, status='completed'", (END,))
+        write_log(log, rows)
+        self.trace("--live")
+        calls = [attrs(s)["gen_ai.response.id"] for s in self.sink.spans()
+                 if attrs(s).get("judgment.agent_id") == "helper" and attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(calls, ["helpert1", "helpert2"])
+
+    def test_live_claude_resume_keeps_only_the_closed_child_reply(self):
+        child = self.claude_resume()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review2'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET completed_at=NULL, status='running' WHERE subagent_id='task'")
+        write_log(child, [json.loads(line) for line in child.read_text().splitlines()[:-1]])
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if attrs(s).get("judgment.agent_id") == "helper"
+                 and attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(len(calls), 1)
+        self.assertIn("17", calls[0]["judgment.output"])
+        self.assertNotIn("Add 4", self.sink.text())
+
+    def test_live_resume_waits_for_the_provider_turn_of_a_moved_helper(self):
+        self.claude_resume()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review2'")
+        self.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE provider_turn_id='review2'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET provider_turn_id=NULL WHERE node_id='task'")
+        self.assertIn("native task", self.trace("--live", success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_live_peer_waits_for_a_background_helper_from_an_earlier_turn(self):
+        self.peer()
+        self.claude_child(self.box.project)
+        self.turn("review", "claudeAgent", "next", ordinal=2)
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='running', completed_at=NULL WHERE subagent_id='inspect'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review2'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='review2',provider_turn_id='review2' "
+                        "WHERE thread_id='review' AND type='dynamic_tool'")
+        self.trace("--live")
+        self.assertNotIn("Add four", self.sink.text())
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+
+    def test_live_follow_up_cannot_skip_an_earlier_message_awaiting_its_sender(self):
+        self.peer()
+        self.claude_child(self.box.project)
+        self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='review1'")
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 2)
+        self.assertNotIn("Add four", self.sink.text())
+        self.assertNotIn("Add two", self.sink.text())
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=? WHERE run_id='review1'", (END,))
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(len(calls), 3)
+        self.assertIn("Add four", calls[1]["judgment.input"])
+        self.assertIn("Add two", calls[2]["judgment.input"])
+
     def test_stopped_codex_child_without_a_terminal_record_can_resume_after_export(self):
         path, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t2"])
         stop = next(i for i, row in enumerate(rows) if row["payload"].get("type") == "task_complete")
@@ -2239,6 +3360,115 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(sender)["judgment.link.target_span_id"], delivery["spanId"])
         self.assertEqual(attrs(sender)["agent.t3.message_id"], attrs(delivery)["agent.t3.message_id"])
 
+    def test_a_local_upgrade_connects_a_late_send_between_two_accepted_turns(self):
+        self.trace()
+        for receipt in (self.box.state / "t3").iterdir():
+            if receipt.is_file() and len(receipt.name) == 32:
+                receipt.write_text(receipt.read_text().splitlines()[0])
+        self.steer_review("main")
+        self.assertIn("model calls 0", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        delivery, = [s for s in latest.values() if s["name"] == "T3 message"]
+        sender = latest[attrs(delivery)["judgment.link.source_span_id"]]
+        self.assertEqual(attrs(sender)["judgment.link.target_span_id"], delivery["spanId"])
+
+    def antigravity_planner(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        result = {"taskId": "native-id", "childThreadId": "review", "childRunId": "review1"}
+        return self.antigravity_log("planner", [
+            request("Ask"), response("", {"name": "mcp_t3-code_delegate_task", "args": {}}),
+            {"type": "GENERIC", "source": "MODEL", "content": "Duration: 0.42s\n" + json.dumps(result)}, response("17"),
+        ])
+
+    def launch_from_planner(self):
+        self.db.execute(f"UPDATE {PREFIX}threads SET payload_json=json_set(payload_json,'$.lineage.parentThreadId','planner') "
+                        "WHERE thread_id='review'")
+        self.launch("planner", "review", "native-id")
+
+    def use_legacy_planner_receipt(self):
+        # The previous release only stored the policy and the span IDs for this turn.
+        state = self.box.state / "t3"
+        for folder in ("checkpoints", "revisions"):
+            entry, = (state / folder).iterdir()
+            entry.unlink()
+        receipt = state / cli.spans._ident(32, "antigravity", "planner", "planner:turn:1")
+        original = [line.partition(":")[0] for line in receipt.read_text().splitlines()]
+        receipt.write_text("\n".join(original))
+
+    def test_an_antigravity_upgrade_preserves_the_step_before_t3_confirms_the_launch(self):
+        self.antigravity_planner()
+        self.trace(thread="planner")
+        self.use_legacy_planner_receipt()
+        self.launch_from_planner()
+        self.assertIn("model calls 2", self.trace("--live", thread="planner"))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        first, linked = [s for s in self.sink.spans() if s["name"] == "mcp_t3-code_delegate_task"]
+        self.assertEqual(linked["spanId"], first["spanId"])
+        self.assertIn("judgment.link.target_span_id", attrs(linked))
+
+    def test_a_stronger_antigravity_tool_id_keeps_the_published_step_in_later_requests(self):
+        log = self.antigravity_planner()
+        self.launch_from_planner()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak') "
+                        "WHERE thread_id='planner' AND type='dynamic_tool'")
+        self.trace("--live", thread="planner")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong') "
+                        "WHERE thread_id='planner' AND type='dynamic_tool'")
+        self.assertIn("No new turns", self.trace(thread="planner"))
+        checkpoint, = (self.box.state / "t3/checkpoints").iterdir()
+        checkpoint.unlink()
+        self.turn("planner", "antigravity", "planner:turn:2", ordinal=2)
+        append_steps(log, END, request("Confirm"), response("17"))
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+        spans = self.sink.spans()
+        tool, = [attrs(s) for s in spans if s["name"] == "mcp_t3-code_delegate_task"]
+        self.assertEqual(tool["gen_ai.tool.call.id"], "step-2")
+        calls = [attrs(s) for s in spans if s["name"] == "gemini-4-carbon-high"]
+        parts = [part for msg in json.loads(calls[-1]["judgment.input"]) for part in msg["parts"]]
+        self.assertEqual([p["id"] for p in parts if p["type"].startswith("tool_call")], ["step-2", "step-2"])
+        self.assertIn("Duration: 0.42s", calls[-1]["judgment.input"])
+
+    def test_an_upgrade_keeps_an_antigravity_step_for_a_send_outside_the_tree(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        result = {"threadId": "external", "messageId": "outside", "runId": "external1", "delivery": "started"}
+        self.antigravity_log("planner", [
+            request("Send"), response("", {"name": "mcp_t3-code_t3_thread_send", "args": {}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(result)}, response("Sent"),
+        ])
+        self.trace(thread="planner")
+        self.use_legacy_planner_receipt()
+        self.add("turn_items", "planner", "planner1", "planner1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "nativeItemRef": {"nativeId": "native", "strength": "strong"},
+            "output": result,
+        }))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run", thread="planner"))["links"], 0)
+
+    def test_a_canceled_steer_keeps_the_accepted_antigravity_call_id(self):
+        self.thread("sender", "antigravity", "main")
+        self.turn("sender", "antigravity", "sender:turn:1")
+        self.launch("main", "sender", "start")
+        result = self.steer_review("sender")
+        self.antigravity_log("sender", [
+            request("Send"), response("", {"name": "mcp_t3-code_t3_thread_send", "args": {}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(result)}, response("Sent"),
+        ])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='review1'")
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET status='pending',
+                            payload_json=json_set(payload_json,'$.inputIntent','steer')
+                            WHERE json_extract(payload_json,'$.messageId')='note'""")
+        self.trace("--live")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='cancelled' WHERE status='pending'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?,status='completed' WHERE run_id='review1'", (END,))
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.assertIn("No new turns", self.trace())
+        sent, = [attrs(s) for s in self.sink.spans() if s["name"] == "mcp_t3-code_t3_thread_send"]
+        self.assertEqual(sent["gen_ai.tool.call.id"], "steer")
+        self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
+
     def test_antigravity_wrapper_links_only_the_first_send_to_the_recipient(self):
         self.thread("sender", "antigravity", "main")
         self.turn("sender", "antigravity", "sender:turn:1")
@@ -2258,6 +3488,31 @@ class T3Test(unittest.TestCase):
         self.assertEqual(attrs(sender)["gen_ai.tool.call.id"], "steer")
         self.assertEqual(attrs(delivery)["judgment.link.source_span_id"], sender["spanId"])
         self.assertEqual(attrs(delivery)["agent.t3.sender_agent_id"], "sender")
+
+    def test_live_steer_waits_for_the_native_sender_before_it_names_the_agent(self):
+        self.thread("sender", "antigravity", "main")
+        self.turn("sender", "antigravity", "sender:turn:1")
+        self.launch("main", "sender", "start")
+        result = self.steer_review("sender")
+        child = "11111111-1111-1111-1111-111111111111"
+        launch = {"conversationId": child, "workspaceUris": [self.box.project.as_uri()]}
+        self.antigravity_log("sender", [
+            request("Start"), response("", {"name": "invoke_subagent", "args": {"Prompt": "Send"}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(launch)}, response("Done"),
+        ])
+        self.antigravity_log(child, [
+            notice("sender", "Send"), response("", {"name": "mcp_t3-code_t3_thread_send", "args": {}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(result)}, response("Sent"),
+        ])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='sender1'")
+        self.trace("--live")
+        first, = [s for s in self.sink.spans() if s["name"] == "T3 message"]
+        self.assertNotIn("agent.t3.sender_agent_id", attrs(first))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status='completed' WHERE run_id='sender1'", (END,))
+        self.trace("--live")
+        _, final = [s for s in self.sink.spans() if s["name"] == "T3 message"]
+        self.assertEqual(final["spanId"], first["spanId"])
+        self.assertEqual(attrs(final)["agent.t3.sender_agent_id"], child)
 
     def test_compact_antigravity_send_keeps_the_native_call_id(self):
         self.thread("sender", "antigravity", "main")
@@ -2336,6 +3591,28 @@ class T3Test(unittest.TestCase):
         self.assertIn("Adjustment", attrs(last)["judgment.input"])
         self.assertLessEqual(int(first["endTimeUnixNano"]), int(last["startTimeUnixNano"]))
 
+    def test_codex_opaque_reasoning_before_a_steer_creates_no_empty_reply(self):
+        rows = [json.loads(row) for row in self.codex.read_text().splitlines()]
+        usage = dict(thread_id="main", turn_id="t1", model="gpt-5", usage={"input_tokens": 12, "output_tokens": 65})
+        rows[5]["payload"].update(usage, response_id="final")
+        rows[3:3] = [
+            {"timestamp": iso(START + 21), "type": "response_item",
+             "payload": {"type": "reasoning", "summary": [], "encrypted_content": "opaque"}},
+            {"timestamp": iso(START + 22), "type": "token_usage_record", "payload": dict(usage, response_id="stopped")},
+            {"timestamp": iso(START + 23), "type": "response_item",
+             "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Adjust"}]}},
+        ]
+        write_log(self.codex, rows)
+        self.trace()
+        first, last = [attrs(s) for s in self.sink.spans() if s["name"] == "gpt-5"]
+        self.assertNotIn("judgment.output", first)
+        self.assertEqual(first["error.type"], "IncompleteResponse")
+        self.assertEqual(first["gen_ai.usage.output_tokens"], "65")
+        self.assertNotIn("opaque", self.sink.text())
+        self.assertIn("Adjust", last["judgment.input"])
+        self.assertIn("delegate_task", last["judgment.output"])
+        self.assertNotIn("error.type", last)
+
     def test_codex_counts_compaction_usage_without_an_extra_assistant_message(self):
         rows = [json.loads(line) for line in self.codex.read_text().splitlines()]
         request = dict(thread_id="main", turn_id="t1", model="gpt-5")
@@ -2404,6 +3681,24 @@ class T3Test(unittest.TestCase):
         self.assertNotIn("judgment.link.target_trace_id", attrs(tool))
         self.assertNotIn("agent.t3.delivery", attrs(tool))
         self.assertEqual(int(tool["endTimeUnixNano"]) - int(tool["startTimeUnixNano"]), 100_000_000)
+
+    def test_inner_command_failure_stays_visible_without_an_invented_tool_call(self):
+        self.add("turn_items", "main", "main1", "main1", "command_execution", None, "failed", json.dumps({
+            "nativeItemRef": {"nativeId": "exec-child", "strength": "weak"},
+        }))
+        self.add("turn_items", "main", "main1", "main1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "output": {"isError": True},
+        }))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='main1'")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["open_turns"][0]["failed_tools"], 2)
+        self.assertEqual(report["open_turns"][0]["machine"], cli.spans._ident(32, "t3-environment", "env"))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=? WHERE run_id='main1'", (END,))
+        self.trace("--live")
+        spans = self.sink.spans()
+        parent, _ = agents(spans)
+        self.assertEqual(attrs(parent)["agent.t3.failed_tools"], "2")
+        self.assertNotIn("exec-child", self.sink.text())
 
     def test_claude_command_in_a_subdirectory_keeps_its_failure_and_duration(self):
         rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
