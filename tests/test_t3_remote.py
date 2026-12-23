@@ -357,25 +357,57 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(attrs(issuer)["judgment.agent_id"], "helper")
         self.assertIn("No new turns", self.trace("--live"))
 
-    def test_a_later_wait_identifies_a_coordinator_script_before_its_first_t3_task(self):
+    def start_coordinator_script(self):
         self.record_task_on_next_turn("launch")
-        self.wrapped_helper("File list", turn=2)
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
             '$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""", (iso(START + 30), iso(START + 50)))
         rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
         rows[3]["payload"] = dict(type="custom_tool_call", name="exec", call_id="script", input="launch()")
         rows[4]["payload"] = dict(type="custom_tool_call_output", call_id="script", output="Script running with cell ID g3:7\n")
-        receipt = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        local.write_log(self.mac.codex, rows)
+
+    def poll_coordinator_script(self, output):
+        rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        call = f"wait-{len(rows)}"
+        start = START + (len(rows) - 4) * 10
         rows[-3:-3] = [
-            dict(rows[3], timestamp=iso(START + 75), payload=dict(type="function_call", name="wait",
-                 call_id="wait", arguments='{"cell_id":"g3:7"}')),
-            dict(rows[4], timestamp=iso(START + 76), payload=dict(type="function_call_output", call_id="wait", output=receipt)),
+            dict(rows[3], timestamp=iso(start + 5), payload=dict(type="function_call", name="wait",
+                 call_id=call, arguments='{"cell_id":"g3:7"}')),
+            dict(rows[4], timestamp=iso(start + 6), payload=dict(type="function_call_output", call_id=call, output=output)),
         ]
         local.write_log(self.mac.codex, rows)
+
+    def collect_coordinator_launch(self):
+        self.poll_coordinator_script(json.dumps({"taskId": "launch", "remoteChild": self.child}))
         self.trace("--live")
         calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
         self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["main", "main"])
+        spans = {s["spanId"]: s for s in self.mac.sink.spans()}
+        launch, = [s for s in spans.values() if s["name"] == "T3 delegation"]
+        owner = attrs(spans[launch["parentSpanId"]])
+        self.assertEqual(owner["agent.t3.run_id"], cli.spans._ident(32, "t3-run", "main1"))
         self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_later_wait_identifies_a_coordinator_script_before_its_first_t3_task(self):
+        self.start_coordinator_script()
+        self.wrapped_helper("File list", turn=2)
+        self.collect_coordinator_launch()
+
+    def test_a_launch_between_a_coordinator_script_and_its_wait_keeps_the_original_turn(self):
+        self.start_coordinator_script()
+        self.poll_coordinator_script("Script running with cell ID g3:7\n")
+        self.trace("--live")
+        self.assertFalse(any(s["name"] == "T3 delegation" for s in self.mac.sink.spans()))
+        self.mac.codex_follow_up(3)
+        self.collect_coordinator_launch()
+
+    def test_a_coordinator_receipt_in_a_third_turn_releases_a_launch_that_overlaps_a_helper(self):
+        self.start_coordinator_script()
+        self.wrapped_helper("File list", turn=2)
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.mac.codex_follow_up(3)
+        self.collect_coordinator_launch()
 
     def test_one_helper_wrapper_can_print_adjacent_launch_and_send_receipts(self):
         self.follow_up()
@@ -396,6 +428,17 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.trace("--live")
         calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
         self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["main", "main"])
+
+    def test_a_helper_in_a_later_turn_cannot_take_an_interrupted_launch(self):
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET status='cancelled',
+            payload_json=json_remove(payload_json,'$.output') WHERE type='dynamic_tool'""")
+        self.trace("--live")
+        self.mac.codex_follow_up()
+        self.wrapped_helper("File list", turn=2)
+        self.trace("--live")
+        workers = [attrs(s) for s in agents(self.mac.sink.spans()) if attrs(s)["judgment.agent_id"] == "review"]
+        self.assertEqual([w["judgment.parent_agent_id"] for w in workers], ["main"])
+        self.assertIn("No new turns", self.trace("--live"))
 
     def test_wrapper_can_label_or_group_complete_receipts(self):
         launch = {"taskId": "launch", "remoteChild": self.child}
@@ -554,6 +597,13 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("model calls 5", self.trace("--live"))
         self.send("main", delivery="started")
         self.assertIn("model calls 0", self.trace("--live"))
+        self.check_late_delivery()
+
+    def test_live_can_add_a_link_to_a_turn_from_a_standard_export(self):
+        self.assertIn("model calls 3", self.trace())
+        self.follow_up()
+        self.resume("main")
+        self.assertIn("model calls 2", self.trace("--live"))
         self.check_late_delivery()
 
     def antigravity_sender(self):

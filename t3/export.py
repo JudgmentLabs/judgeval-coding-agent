@@ -124,8 +124,8 @@ def _host_span(group: list[dict], name: str, identity: str, start: str, end: str
 
 def _native_results(output, wrapped: bool) -> Iterator[dict]:
     if isinstance(output, str):
-        # Most scripts print no T3 IDs. Avoid a JSON parse at every brace in unrelated output.
-        if wrapped and "messageId" not in output and "taskId" not in output and "\\u" not in output:
+        # A receipt needs a complete JSON object. Avoid a parse at every brace of a truncated script log.
+        if wrapped and ("}" not in output or ("messageId" not in output and "taskId" not in output and "\\u" not in output)):
             return
         output = re.sub(r"^(?:Script completed\n)?Wall time:? [0-9.]+ seconds\nOutput:\n", "", output)
     if not wrapped or not isinstance(output, str):
@@ -164,6 +164,7 @@ class _Command:
     start: int
     end: int | None
     results: list[dict]
+    yielded: bool = False
 
     @property
     def wrapped(self) -> bool:
@@ -186,25 +187,28 @@ def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]
         output = event.get("tool_output")
         if turn.driver == "antigravity" and isinstance(output, str):
             output = antigravity.result_body(output)
-        command = _Command(turn.provider_turn, name, event.get("tool_call_id"), agent, event.get("start_ts", event["ts"]),
-                           event.get("end_ts", event["ts"]), [])
+        # Keep one command in the turn that started the script. Each wait updates that command.
+        pending = None
+        if name == "wait" and isinstance(args, dict):
+            pending = cells.pop((turn.session, agent, str(args.get("cell_id"))), None)
+        command = pending or _Command(turn.provider_turn, name, event.get("tool_call_id"), agent,
+                                      event.get("start_ts", event["ts"]), None, [])
+        command.end = event.get("end_ts", event["ts"])
         if wrapped:
-            # An exec can yield more than once. A later turn can collect its receipt.
-            if name == "wait" and isinstance(args, dict):
-                command = cells.pop((turn.session, agent, str(args.get("cell_id"))), command)
-                command.end = event.get("end_ts", event["ts"])
             cell = running_cell(output) if isinstance(output, str) else None
             if cell:
                 command.end = None
+                command.yielded = True
                 cells[turn.session, agent, cell] = command
         for result in _native_results(output, wrapped):
             if isinstance(result.get("messageId") or result.get("taskId"), str):
                 command.results.append({k: result[k] for k in ("taskId", "childThreadId", "childRunId", "remoteChild",
                                                                "threadId", "messageId") if k in result})
-        yield command
+        if pending is None:
+            yield command
 
 
-def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], helpers: list[_Command],
+def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], background: list[_Command],
                      codex_owners: dict) -> dict:
     calls = {}
     if turn.driver == "antigravity":
@@ -234,8 +238,7 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], he
         # T3 can assign a command to a newer parent turn before the helper returns its receipt.
         start = milliseconds(link.start) if link.start else None
         end = milliseconds(link.end) if link.end else None
-        other = (c for c in helpers if c.turn != turn.provider_turn)
-        for command in chain(commands, other):
+        for command in chain(commands, background):
             if link.native_sender and command.agent != link.native_sender:
                 continue
             overlap = ((end is None or command.start <= end)
@@ -246,7 +249,9 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], he
                     continue
                 if command.turn != turn.provider_turn and not overlap:
                     continue
-                if command.agent and overlap and not (link.inferred_launch and link.task in stopped):
+                if overlap and (command.agent or command.turn != turn.provider_turn) and not (
+                    link.inferred_launch and link.task in stopped
+                ):
                     unverified = True
             elif bool(link.message) != (command.name in SEND_TOOLS):
                 continue
@@ -615,7 +620,6 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     for link in links:
         by_turn[link.provider_turn].append(link)
     commands = {}
-    helpers = defaultdict(list)
     cells = {}
     claude_turns = defaultdict(list)
     for turn in turns:
@@ -640,7 +644,6 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                                   links, session_state, compact=compact)
         # A later turn can collect a cell even if this turn has no T3 task yet.
         commands[turn] = list(_commands(events, turn, cells))
-        helpers[turn.thread, turn.session].extend(c for c in commands[turn] if c.agent and c.turn == turn.provider_turn)
         compaction_usage = events[0].pop("compaction_usage", [])
         compacted = events[0].get("turn_origin") == "compaction"
         if page or turn.driver == "antigravity":
@@ -731,9 +734,13 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             elif previous is None:
                 page.remaining -= packer.packed_input_bytes + sum(len(field(s, "judgment.input").encode()) for s in group)
         result[turn] = built.payload
+    # A later wait can finish an earlier command. A command that starts later cannot own an earlier delivery.
+    background = defaultdict(list)
     for turn, tools in commands.items():
-        receipts = _native_receipts(tools, turn, by_turn[turn.provider_turn], helpers[turn.thread, turn.session],
+        earlier = background[turn.thread, turn.session]
+        receipts = _native_receipts(tools, turn, by_turn[turn.provider_turn], earlier,
                                     sessions[turn.driver, turn.session].codex_owners)
+        earlier.extend(c for c in tools if c.agent or c.yielded)
         if receipts:
             trace_spans(result[turn])[-1]["nativeReceipts"] = receipts
     # T3 moves an interrupted helper to the open turn that resumed it.

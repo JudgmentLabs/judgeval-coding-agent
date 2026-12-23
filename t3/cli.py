@@ -149,8 +149,8 @@ def _link_version(span: dict) -> str:
     return spans._ident(16, json.dumps(fields, sort_keys=True), span["startTimeUnixNano"], span["endTimeUnixNano"])
 
 
-def _new_receipts(groups: dict, sent: dict, policy: str, active: bool, live: bool) -> tuple[dict[store.Turn, str], set[str]]:
-    # Keep IDs for live coverage and for Antigravity, which can append late calls.
+def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[dict[store.Turn, str], set[str]]:
+    # A later export can add a link even if the first export saw a settled swarm.
     pending = {}
     unchanged = set()
     for turn, body in groups.items():
@@ -176,9 +176,7 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool, live: boo
                 if kind == "agent" and ids != previous.keys():
                     continue
                 unchanged.add(key)
-        if not live and previous is None and turn.driver != "antigravity":
-            versions.clear()
-        elif active and versions != previous:
+        if active and versions != previous:
             # Finalize the host once the swarm settles. Keep link versions for late receipts.
             versions[group[-1]["spanId"]] += ":partial"
         if versions != previous:
@@ -536,7 +534,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         if preview:
             sent.clear()
         active = bool(more or waiting or swarm.active_tasks or any(not t.end for t in swarm.turns))
-        pending, unchanged = _new_receipts(groups, sent, policy, active, live)
+        pending, unchanged = _new_receipts(groups, sent, policy, active)
         # A link update or late reply needs the original fields and redaction audit. Rebuild only those turns.
         missing = {export.binding(t) for t in pending if t in sent and
                    any(s.get("summaryOnly") and s["spanId"] not in unchanged for s in export.trace_spans(groups[t]))}

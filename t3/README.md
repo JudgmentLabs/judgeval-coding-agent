@@ -109,7 +109,7 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   Divide large tasks at review points.
 - The T3 root describes the completed work. It has `agent.t3.snapshot=partial` if work was open or another page remained at export.
   Each update can trigger trace evaluations. Check the project settings before a long run.
-- The watcher saves span IDs and link versions for unfinished work. It does not send the same model call again to update a link.
+- Each export saves span IDs and link versions. The watcher can then add a late link without a second upload of the model call.
   A remote outage, missing consent, or invalid data still blocks the update.
 
 ### Instructions for the coordinator
@@ -269,5 +269,5 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
   If Codex archives a rollout, the watcher checks the archive and verifies the session and workspace again.
 - The exporter splits a batch if Judgment returns HTTP 413. If one span still exceeds the limit, the watcher stops exports for that thread. Other threads continue. Check the request size before you retry with `--thread`.
 - If the collector reports rejected spans with HTTP 200, the watcher stops that thread without new receipts. Check the stored span IDs before you retry.
-- A receipt prevents a second upload of the same call. An Antigravity receipt also stores span IDs. A late reply updates the agent and T3 root spans. The first sanitized user label stays with the session.
+- A receipt prevents a second upload of the same call. A late reply updates the agent and T3 root spans. The first sanitized user label stays with the session.
 - A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.
