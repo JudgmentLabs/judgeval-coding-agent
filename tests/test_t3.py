@@ -756,14 +756,26 @@ class T3Test(unittest.TestCase):
         self.steer_review("main")
         self.db.execute(f"UPDATE {PREFIX}turn_items SET status='cancelled' "
                         "WHERE json_extract(payload_json,'$.messageId')='note'")
+        self.run_helper_script()
+        self.trace()
+        self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
+
+    def run_helper_script(self):
         log, rows = self.codex_child("helper", "main", "main", "main1", ["t1"])
         rows[3:4] = [
             dict(rows[3], payload={"type": "custom_tool_call", "name": "exec", "call_id": "script", "input": "run()"}),
             dict(rows[3], payload={"type": "custom_tool_call_output", "call_id": "script", "output": "Done"}),
         ]
         write_log(log, rows)
+
+    def test_a_launch_canceled_before_start_needs_no_helper_receipt(self):
+        self.thread("late", "codex", "main")
+        self.add("subagents", "main", "main1", "late-task", "late", None, "app_owned", "cancelled",
+                 "acknowledged", iso(START), END, "{}")
+        self.add("turn_items", "main", "main1", "main1", "subagent", "late-task", "cancelled", "{}")
+        self.run_helper_script()
         self.trace()
-        self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
+        self.assertEqual(sum(bool(attrs(s).get("judgment.link.target_span_id")) for s in self.sink.spans()), 1)
 
     def test_a_canceled_send_needs_no_provider_turn(self):
         self.steer_review("main")
@@ -1320,6 +1332,20 @@ class T3Test(unittest.TestCase):
         self.switch_antigravity_session()
         self.assertIn("binding", self.trace("--live", thread="planner", success=False))
         self.assertFalse(self.sink.requests)
+
+    def test_the_first_open_antigravity_turn_can_restart_before_any_upload(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='running', completed_at=NULL WHERE run_id='planner1'")
+        self.trace("--live", "--dry-run", thread="planner")
+        self.assertFalse(self.box.state.exists())
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        self.assertFalse(self.sink.requests)
+        self.antigravity_log("planner", [request("Initial plan"), response("17")])
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='interrupted', completed_at=? WHERE run_id='planner1'", (END,))
+        self.switch_antigravity_session()
+        self.assertIn("model calls 2", self.trace("--live", thread="planner"))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
 
     def test_a_session_change_can_follow_a_missed_antigravity_turn(self):
         self.thread("planner", "antigravity")
@@ -2101,7 +2127,7 @@ class T3Test(unittest.TestCase):
         self.assertIn("17", call["judgment.output"])
         self.assertNotIn("Add 4", call["judgment.input"])
 
-    def test_a_background_claude_helper_can_send_during_its_parents_next_turn(self):
+    def background_claude_send(self):
         self.peer()
         child = self.claude_resume()
         resumed = [json.loads(line) for line in child.read_text().splitlines()[2:]]
@@ -2114,6 +2140,9 @@ class T3Test(unittest.TestCase):
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET run_id='review2',provider_turn_id='review2',
             payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','helper-send','$.nativeItemRef.strength','weak')
             WHERE thread_id='review' AND type='dynamic_tool'""")
+
+    def test_a_background_claude_helper_can_send_during_its_parents_next_turn(self):
+        self.background_claude_send()
         self.trace("--live")
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
@@ -2121,6 +2150,29 @@ class T3Test(unittest.TestCase):
         self.trace("--live")
         calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, "helper"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_legacy_send_keeps_one_link_when_a_claude_helper_claims_it_in_an_earlier_turn(self):
+        self.background_claude_send()
+        self.db.commit()
+        # The previous exporter used the projected turn and had no native helper receipts.
+        with mock.patch.dict(os.environ, self.box.env, clear=True), \
+                mock.patch.object(cli.export, "_native_receipts", return_value={}):
+            cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False)
+        original, = [s for s in self.sink.spans() if s["name"] == "T3 send"]
+        receipt = self.box.state / "t3" / cli.spans._ident(32, "claudeAgent", "review", "next")
+        receipt.write_text(receipt.read_text().splitlines()[0])
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_link"], 1)
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.assertIn("model calls 0", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        target = attrs(original)["judgment.link.target_span_id"]
+        send, = [s for s in latest.values() if attrs(s).get("judgment.link.target_span_id") == target]
+        self.assertEqual(send["spanId"], original["spanId"])
+        self.assertEqual(attrs(latest[send["parentSpanId"]])["judgment.agent_id"], "helper")
+        self.assertEqual(attrs(latest[target])["judgment.link.source_span_id"], send["spanId"])
         self.assertIn("No new turns", self.trace("--live"))
 
     def test_claude_send_message_moves_the_task_but_keeps_both_child_requests(self):

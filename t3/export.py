@@ -366,7 +366,9 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
             invocation = None
     # A policy-only receipt cannot tell us if the original tool ID was strong.
     # Use the same host ID for either case. The migration clears any old link on the tool.
-    if previous is not None and (not previous or spans._ident(16, source_turn[-1]["traceId"], name, message or task) in previous):
+    if (previous == {} and link.start and link.end) or (
+        previous and spans._ident(16, source_turn[-1]["traceId"], name, message or task) in previous
+    ):
         invocation = None
     if not invocation and parent and link.end:
         outcome = link.transport if arrival and link.transport else link.status
@@ -480,11 +482,15 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
                 raise Unavailable("Two T3 tasks claim the same run.")
         if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
+        previous = sent.get(parent)
         source = groups.get(parent) or deferred.get(parent)
         verified = source[-1].get("nativeReceipts", {}) if source else {}
         key = delivery_id(link)
         if key in verified:
             if verified[key] is None:
+                # Older exporters could accept the recipient before they identified the actual sender.
+                if arrival in sent:
+                    pending_links += 1
                 continue
             provider_turn, call, agent = verified[key]
             if provider_turn is None:
@@ -494,10 +500,13 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
             issuer = by_turn.get(provider_turn)
             if not issuer or issuer.thread != parent.thread or issuer.session != parent.session:
                 raise Unavailable("A T3 command belongs to another provider session.")
+            # A policy-only receipt on the projected turn can own an old host link for this helper.
+            if previous != {}:
+                previous = sent.get(issuer)
             parent = issuer
             link = replace(link, call_id=call, native_sender=agent)
         _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival),
-              parent.session, deferred.get(parent, []), sent.get(parent))
+              parent.session, deferred.get(parent, []), previous)
     for turn, group in groups.items():
         # Previews and uploads must both account for the spans in the last accepted graph.
         if previous := sent.get(turn):

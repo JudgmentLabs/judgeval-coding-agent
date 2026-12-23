@@ -817,6 +817,20 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("Refine", calls[1]["judgment.input"])
         self.assertNotIn("Initial plan", calls[-1]["judgment.input"])
 
+    def test_a_remote_antigravity_session_can_restart_during_its_first_turn(self):
+        self.dev.thread("planner", "antigravity", "review")
+        self.dev.turn("planner", "antigravity", "planner:turn:1")
+        self.dev.launch("review", "planner", "plan")
+        self.set_run(self.dev, "planner1", "running")
+        self.assertIn("model calls 3", self.trace("--live"))
+        self.dev.antigravity_log("planner", [local.request("Initial plan"), local.response("17")])
+        self.set_run(self.dev, "planner1", "completed")
+        self.dev.switch_antigravity_session()
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.mac.codex_follow_up()
+        self.assertIn("model calls 1", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_a_remote_binding_request_cannot_read_an_arbitrary_local_path(self):
         folder = self.mac.box.dir / "receipts"
         folder.mkdir()
@@ -1486,6 +1500,23 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         spans = self.mac.sink.spans()
         self.assertEqual(len(agents(spans)), 2)
         self.assertFalse(any("agent.t3.message_id" in attrs(s) for s in spans))
+
+    def test_a_canceled_message_can_move_to_another_run_before_the_sender_binds(self):
+        self.send("main", delivery="steered", runId="review1")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id=NULL
+                                WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
+        self.dev.add("runs", "review", "review2", 2, END, "cancelled", '{"userMessageId":"follow"}')
+        self.assertIn("model calls 3", self.trace("--live"))
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id='main1'
+                                WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
+        self.assertIn("No new turns", self.trace("--live"))
+        self.assertFalse(any("agent.t3.message_id" in attrs(s) for s in self.mac.sink.spans()))
+
+    def test_a_canceled_run_cannot_hide_a_different_message(self):
+        self.send("main", delivery="queued")
+        self.dev.add("runs", "review", "review2", 2, END, "cancelled", '{"userMessageId":"another"}')
+        self.assertIn("recipient", self.trace("--live", success=False))
+        self.assertFalse(self.mac.sink.requests)
 
     def test_remote_follow_up_identifies_its_own_task(self):
         self.follow_up()

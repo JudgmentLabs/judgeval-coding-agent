@@ -278,12 +278,15 @@ def _remember_sessions(checkpoint: Path, saved: dict, groups: dict, policy: str,
             if sender and arrival in groups and not link.native_sender and not link.awaiting_task:
                 machine = spans._ident(32, "t3-environment", swarm.machines.get(sender.thread, environment))
                 verified.setdefault(machine, set()).add(export.primary_delivery(sender, export.delivery_id(link)))
-    for turn, body in groups.items():
-        if turn.driver == "antigravity":
-            root = export.trace_spans(body)[-1]
-            machine = export.field(root, "agent.t3.environment_id") or spans._ident(32, "t3-environment", environment)
-            bindings = verified.setdefault(machine, set())
-            bindings.add(export.binding(turn))
+    for turn in swarm.turns:
+        if turn.driver != "antigravity" or not (turn.provider_turn and turn.session and turn.native_turn):
+            continue
+        # A restart can replace the session before the first turn closes. Save its verified identity without reading the log.
+        machine = spans._ident(32, "t3-environment", swarm.machines.get(turn.thread, environment))
+        bindings = verified.setdefault(machine, set())
+        bindings.add(export.binding(turn))
+        if turn in groups:
+            root = export.trace_spans(groups[turn])[-1]
             # Keep the ACP step ID if T3 confirms its own tool ID after the first upload.
             bindings.update(key for key, match in root.get("nativeReceipts", {}).items() if match)
     keys = {machine: sorted(values) for machine, values in verified.items()}
@@ -468,7 +471,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
     generation = hash((tuple(tree.turns), tuple(tree.links), tuple(tree.outgoing),
                        tuple(tree.incoming), tuple(tree.stopped), tuple(tree.attachment_tasks), tree.active_tasks))
     if not preview and not (plan and (plan.accepted or plan.refresh or plan.held)):
-        if not distributed and not turns:
+        if not distributed and not turns and not any(t.driver == "antigravity" for t in tree.turns):
             return 0, False
         # A remote worker or Antigravity can wake without a new turn on the parent machine.
         if watched and root in watched:
@@ -610,9 +613,12 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
                 return None, True
         unverified = {key for body in groups.values()
                       for key, match in export.trace_spans(body)[-1].get("nativeReceipts", {}).items() if match is None}
-        # A canceled or out-of-tree send has no delivery to attribute.
-        if not live and any(export.delivery_id(link) in unverified for link in swarm.links
-                            if not link.message or link.received_run):
+        # A canceled send or a launch without a child has no delivery to attribute.
+        if not live and unverified and any(
+            export.delivery_id(link) in unverified
+            for link, children, _ in export.deliveries(swarm)
+            if link.received_run or (not link.message and children)
+        ):
             raise store.Unavailable("T3 cannot confirm which native helper issued this request.")
         accepted, deferred, more, waiting = _select_page(groups, swarm, sent, summary, unverified) if live else ({}, {}, False, set())
         pending_links = export.connect(groups, swarm, deferred, sent)

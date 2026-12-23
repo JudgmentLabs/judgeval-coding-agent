@@ -110,6 +110,7 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
 - If the coordinator is the only possible sender, the watcher can publish the worker before it identifies the source turn.
   `awaiting_link` counts deliveries that still need that turn. Collect the result of each pending Codex script with `wait`.
   If T3 has not assigned the send to a provider turn, wait for that assignment. Do not repeat the send.
+  If a completed delegation lacks a provider turn, the watcher must wait before it can export the swarm.
   A canceled send or a send outside the swarm needs no delivery link.
   Check that `awaiting_link` and `awaiting_sender` both reach zero before you close the swarm.
 - The watcher sends a large backlog in pages of complete turns. Each machine can start another turn until its page reaches 64 MiB of input.
@@ -157,6 +158,9 @@ If T3 supplies a tool ID after export, later requests keep the original Antigrav
 The watcher rechecks idle Antigravity logs once a minute to detect late replies with unchanged file timestamps.
 Only a receipt confirms that the collector accepted the upload.
 After an upgrade, run one live export before a sender changes sessions. This preserves the sender of a message without a send record.
+One successful live check can save a hash of the Antigravity session binding while the first turn is open.
+The watcher does not read that turn's log.
+A dry run saves no evidence. Start the watcher before the first session ends.
 The watcher can recover missed Antigravity turns after a session change.
 It first checks the old session's initial turn against a receipt or checkpoint for the same root, destination and capture policy.
 It then checks the turn numbers and available prompts in that log.
@@ -292,4 +296,6 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - Older Codex and Claude receipts can lack span IDs. The first export after an upgrade puts each delivery link on a T3 span.
   It updates tool spans in the affected turns to clear old links. It also updates the recipients and the root.
   It does not upload previous model calls again. Compare the stored IDs with the preview.
+  A delivery from an older export can lack proof of the sender. Check `awaiting_link` before you use those results.
+  A corrected link cannot change the sender on a stored model call. Start a new swarm if the old sender was incorrect.
 - A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.

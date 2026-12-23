@@ -229,9 +229,16 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
 
 
 def stopped_before_start(stopped: list[tuple], link: Link) -> bool:
-    # A canceled queue entry can lack a message item. Compact receipts also omit the run ID.
-    return any(thread == link.child and (run == link.child_run if link.child_run else message and message == link.message)
-               for thread, run, message in stopped)
+    # T3 can move a queued message to a new run before it cancels it. The message ID stays the same.
+    for thread, run, message in stopped:
+        if thread != link.child:
+            continue
+        if message and link.message:
+            if message == link.message:
+                return True
+        elif run == link.child_run and run:
+            return True
+    return False
 
 
 def _messages(db: sqlite3.Connection, thread: str):
