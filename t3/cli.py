@@ -168,6 +168,11 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
         for span in group:
             key = span["spanId"]
             kind = export.field(span, "judgment.span_kind")
+            if previous and key in previous and kind == "agent" and span is not group[-1] and turn.driver == "claudeAgent":
+                # Claude moves the task to the resumed turn. Its log cannot restore the earlier stop time or status.
+                versions[key] = previous[key]
+                unchanged.add(key)
+                continue
             version = _link_version(span) if kind in ("tool", "span", "agent") else ""
             versions[key] = version
             if previous and key in previous:

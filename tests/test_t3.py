@@ -2053,6 +2053,10 @@ class T3Test(unittest.TestCase):
         self.assertIn("Add 4", answer["judgment.input"])
         self.assertIn("21", answer["judgment.output"])
         self.assertIn("No new turns", self.trace())
+        stopped, finished = [s for s in agents(self.sink.spans()) if attrs(s)["judgment.agent_id"] == "helper"]
+        self.assertEqual(stopped["status"]["code"], 2)
+        self.assertNotIn("status", finished)
+        self.assertNotEqual(stopped["spanId"], finished["spanId"])
 
     def bind_antigravity_child(self, child, run, status, start_ms=START, end_ms=START + 6000):
         self.thread(child, "antigravity", "boss")
