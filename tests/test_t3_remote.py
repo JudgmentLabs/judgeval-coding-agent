@@ -289,13 +289,16 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["helper", "helper"])
         self.assertIn("No new turns", self.trace("--live"))
 
+    def record_task_on_next_turn(self, task):
+        self.mac.codex_follow_up()
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2', provider_turn_id='main2' "
+                            "WHERE json_extract(payload_json,'$.output.taskId')=? OR node_id=?", (task, task))
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2' WHERE subagent_id=?", (task,))
+
     def test_a_background_helper_can_launch_while_the_coordinator_starts_another_turn(self):
         self.remove_native_launch()
         self.wrapped_helper({"taskId": "launch", "remoteChild": self.child})
-        self.mac.codex_follow_up()
-        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2', provider_turn_id='main2' "
-                            "WHERE type='dynamic_tool' OR node_id='launch'")
-        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2' WHERE subagent_id='launch'")
+        self.record_task_on_next_turn("launch")
         self.trace("--live")
         spans = self.mac.sink.spans()
         calls = [attrs(s) for s in spans if s["name"] == "claude-sonnet-5-5"]
@@ -382,20 +385,20 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "helper", "helper"])
         self.check_late_delivery()
 
-    def test_a_receipt_in_the_next_turn_releases_the_original_send(self):
-        self.follow_up()
-        self.resume("main")
-        log, rows = self.wrapped_helper({"messageId": "follow", "threadId": "review", "runId": "review2"})
+    def yield_helper_command(self, result):
+        log, rows = self.wrapped_helper(result)
         receipt = rows[4]["payload"]["output"]
         rows[4]["payload"]["output"] = "Script running with cell ID g3:7\n"
         local.write_log(log, rows)
-        self.trace("--live")
-        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
-        self.mac.codex_follow_up()
-        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2' WHERE subagent_id='helper'")
-        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2',provider_turn_id='main2' WHERE node_id='helper'")
+        return log, rows, receipt
+
+    def collect_helper_receipt(self, log, rows, receipt, ordinal):
+        self.mac.codex_follow_up(ordinal)
+        run = f"main{ordinal}"
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET run_id=? WHERE subagent_id='helper'", (run,))
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET run_id=?,provider_turn_id=? WHERE node_id='helper'", (run, run))
         for kind, payload in [
-            ("event_msg", {"type": "task_started", "turn_id": "helpert2", "root_turn_id": "t2"}),
+            ("event_msg", {"type": "task_started", "turn_id": "helpert2", "root_turn_id": f"t{ordinal}"}),
             ("response_item", {"type": "function_call", "name": "wait", "call_id": "collect", "arguments": '{"cell_id":"g3:7"}'}),
             ("response_item", {"type": "function_call_output", "call_id": "collect", "output": receipt}),
             ("token_usage_record", {"response_id": "helpert2", "usage": {"input_tokens": 5, "output_tokens": 1}}),
@@ -403,9 +406,58 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         ]:
             rows.append(dict(timestamp=iso(START + 3000 + len(rows)), type=kind, payload=payload))
         local.write_log(log, rows)
+
+    def test_a_receipt_in_the_next_turn_releases_the_original_send(self):
+        self.follow_up()
+        self.resume("main")
+        pending = self.yield_helper_command({"messageId": "follow", "threadId": "review", "runId": "review2"})
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.collect_helper_receipt(*pending, ordinal=2)
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 0)
         self.trace("--live")
         calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "helper", "helper"])
+        self.check_late_delivery()
+
+    def test_a_background_launch_waits_for_the_receipt_after_the_coordinator_closes_another_turn(self):
+        self.remove_native_launch()
+        pending = self.yield_helper_command({"taskId": "launch", "remoteChild": self.child})
+        self.record_task_on_next_turn("launch")
+        self.trace("--live")
+        self.assertNotIn("Review this", self.mac.sink.text())
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.collect_helper_receipt(*pending, ordinal=3)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["helper", "helper"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_an_unrelated_direct_launch_cannot_claim_an_interrupted_helper_task(self):
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET status='cancelled',
+            payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','inner') WHERE type='dynamic_tool'""")
+        pending = self.yield_helper_command({"taskId": "launch", "remoteChild": self.child})
+        self.trace("--live")
+        self.assertNotIn("Review this", self.mac.sink.text())
+        self.collect_helper_receipt(*pending, ordinal=2)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["helper", "helper"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_background_send_holds_only_the_follow_up_until_the_helper_returns_the_receipt(self):
+        self.follow_up()
+        self.resume("main")
+        pending = self.yield_helper_command({"messageId": "follow", "threadId": "review", "taskId": "resume"})
+        self.record_task_on_next_turn("resume")
+        self.trace("--live")
+        self.assertIn("Review this", self.mac.sink.text())
+        self.assertNotIn("Add 4", self.mac.sink.text())
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.collect_helper_receipt(*pending, ordinal=3)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["main"] * 4)
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "helper", "helper"])
         self.check_late_delivery()
 

@@ -51,6 +51,7 @@ class Tool:
     start: str
     end: str
     status: str
+    stopped_task: str | None = None
 
 
 @dataclass(frozen=True)
@@ -651,17 +652,19 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         ORDER BY r.ordinal, a.attempt_ordinal, v.ordinal
     """, (thread,))
     tools = {}
-    for item, turn_id, call, start, end, status in db.execute("""
+    for item, turn_id, call, start, end, status, stopped_task in db.execute("""
         SELECT rowid, provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
                    THEN json_extract(payload_json, '$.nativeItemRef.nativeId') END,
-               json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.completedAt'), status
+               json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.completedAt'), status,
+               CASE WHEN type = 'dynamic_tool' AND status IN ('cancelled', 'interrupted')
+                   THEN json_extract(payload_json, '$.output.taskId') END
         FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ? AND type IN ('dynamic_tool', 'command_execution', 'file_change')
     """, (thread,)):
         # The MCP transport can succeed when the application rejects the request.
         if item in rejected:
             status = "failed"
-        tools.setdefault(turn_id, []).append(Tool(call, start, end, status))
+        tools.setdefault(turn_id, []).append(Tool(call, start, end, status, stopped_task))
     compactions = {row[0] for row in db.execute("""
         SELECT provider_turn_id FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ? AND type = 'compaction' AND status = 'completed'

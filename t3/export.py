@@ -200,7 +200,7 @@ def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]
         yield command
 
 
-def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], helpers: dict) -> dict:
+def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], helpers: list[_Command]) -> dict:
     calls = {}
     if turn.driver == "antigravity":
         # ACP can publish a step before T3 records the corresponding command.
@@ -209,7 +209,9 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], he
                 for result in command.results:
                     key = _delivery_id(result.get("messageId"), result.get("taskId"))
                     calls.setdefault(key, [command.turn, command.call, command.agent or turn.session])
-    direct_launch = any(c.name == "delegate_task" and not c.agent for c in commands)
+    # An interrupted direct call can still have a verified task. It cannot identify a different launch.
+    direct = {c.call for c in commands if c.name == "delegate_task" and not c.agent and not c.results}
+    stopped = {t.stopped_task for t in turn.tools if t.stopped_task and t.call_id in direct}
     for link in links:
         key = delivery_id(link)
         calls.pop(key, None)
@@ -218,18 +220,20 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], he
             continue
         matches = []
         unverified = False
-        # T3 can assign a background command to a newer parent turn. Require a matching native receipt.
-        other = [c for c in helpers.get((turn.thread, turn.session, key), ()) if c.turn != turn.provider_turn
-                 and (c.end is None or not link.start or c.end >= milliseconds(link.start))]
+        # T3 can assign a command to a newer parent turn before the helper returns its receipt.
+        start = milliseconds(link.start) if link.start else None
+        end = milliseconds(link.end) if link.end else None
+        other = [c for c in helpers if c.turn != turn.provider_turn and (end is None or c.start <= end)
+                 and (c.end is None or start is None or c.end >= start)]
         for command in [*commands, *other]:
             if link.native_sender and command.agent != link.native_sender:
                 continue
             if command.wrapped:
                 # A later status query can echo a task ID. Only the original command owns the link.
-                if link.end and command.start > milliseconds(link.end):
+                if end is not None and command.start > end:
                     continue
-                overlap = command.end is None or not link.start or command.end >= milliseconds(link.start)
-                if command.agent and overlap and not (link.inferred_launch and direct_launch):
+                overlap = command.end is None or start is None or command.end >= start
+                if command.agent and overlap and not (link.inferred_launch and link.task in stopped):
                     unverified = True
             elif command.agent and not command.results and bool(link.message) == (command.name in SEND_TOOLS):
                 unverified = True
@@ -583,6 +587,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     for link in links:
         by_turn[link.provider_turn].append(link)
     commands = {}
+    helpers = defaultdict(list)
     cells = {}
     claude_turns = defaultdict(list)
     for turn in turns:
@@ -607,6 +612,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                                   links, session_state, compact=compact)
         if turn.driver == "antigravity" or turn.provider_turn in by_turn or cells or native.agents:
             commands[turn] = list(_commands(events, turn, cells))
+            if turn.driver == "codex":
+                helpers[turn.thread, turn.session].extend(c for c in commands[turn] if c.agent and c.turn == turn.provider_turn)
         compaction_usage = events[0].pop("compaction_usage", [])
         compacted = events[0].get("turn_origin") == "compaction"
         if page or turn.driver == "antigravity":
@@ -697,15 +704,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             elif previous is None:
                 page.remaining -= packer.packed_input_bytes + sum(len(field(s, "judgment.input").encode()) for s in group)
         result[turn] = built.payload
-    helpers = defaultdict(list)
     for turn, tools in commands.items():
-        for command in tools:
-            if turn.driver == "codex" and command.agent and command.turn == turn.provider_turn:
-                for receipt in command.results:
-                    key = _delivery_id(receipt.get("messageId"), receipt.get("taskId"))
-                    helpers[turn.thread, turn.session, key].append(command)
-    for turn, tools in commands.items():
-        receipts = _native_receipts(tools, turn, by_turn[turn.provider_turn], helpers)
+        receipts = _native_receipts(tools, turn, by_turn[turn.provider_turn], helpers[turn.thread, turn.session])
         if receipts:
             trace_spans(result[turn])[-1]["nativeReceipts"] = receipts
     # T3 moves an interrupted helper to the open turn that resumed it.
