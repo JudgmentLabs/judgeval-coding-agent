@@ -388,6 +388,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             ("agent.t3.thread_id", spans._ident(32, "t3-thread", turn.thread)),
             ("agent.t3.run_id", spans._ident(32, "t3-run", turn.run)),
             ("agent.t3.attempt", turn.attempt),
+            # One native tool can run several T3 commands. Their IDs need not match the wrapper.
+            ("agent.t3.failed_tools", sum(tool.status == "failed" for tool in turn.tools) or None),
         ]))
         if compaction_usage:
             for key in ("input_tokens", "output_tokens"):

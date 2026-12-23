@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -594,7 +595,8 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         children = tuple(agents.pop(turn.provider_turn, ()))
         if not completed or any(not child.end for child in children) or turn.session in waiting:
             # Keep the verified owner for links and opt-outs. Never read an open turn or skip over it.
-            if turn.provider_turn and not (turn.driver and turn.session):
+            if turn.provider_turn and not (turn.driver in ("codex", "claudeAgent", "antigravity")
+                                           and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn.session or "")):
                 raise Pending("An active T3 turn has no verified provider session yet.")
             waiting.add(turn.session)
             activity = db.execute("""
@@ -765,4 +767,5 @@ def tree(db: sqlite3.Connection, project: str, root: str, source: Origin | None 
     result = _links(db, calls, tasks, turns, stopped)
     result.launch_run = launch_run
     result.active_tasks = sum(not task.end for task in tasks.values())
+    result.active_tasks += sum(not agent.end for turn in turns for agent in turn.agents)
     return result

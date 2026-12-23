@@ -162,10 +162,15 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
 
 def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict) -> dict:
     """Report native call coverage without prompts. A receipt does not prove conversation storage."""
+    trace = spans._ident(32, "t3-trace", session)
+    span_ids = [spans._ident(16, trace, "host")] if groups else []
+    links = 0
     conversations = {}
     for turn, body in groups.items():
         group = export.trace_spans(body)
         for span in group:
+            span_ids.append(span["spanId"])
+            links += bool(export.field(span, "judgment.link.target_span_id"))
             if export.field(span, "judgment.span_kind") != "llm":
                 continue
             conversation = export.field(span, "gen_ai.conversation.id")
@@ -189,7 +194,8 @@ def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict) -> dict
                 "run": spans._ident(32, "t3-run", turn.run), "status": turn.status, "started_at": turn.start,
                 "tools": tools, "failed_tools": failures, "last_tool_at": latest,
             })
-    return {"trace_id": spans._ident(32, "t3-trace", session), "session_id": session,
+    return {"trace_id": trace, "session_id": session, "spans": len(span_ids), "links": links,
+            "span_ids_sha256": hashlib.sha256("".join(sorted(span_ids)).encode("ascii")).hexdigest(),
             "completed_turns": len(groups), "active_tasks": swarm.active_tasks, "open_turns": active,
             "conversations": conversations}
 

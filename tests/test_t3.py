@@ -2451,6 +2451,16 @@ class T3Test(unittest.TestCase):
         self.assertNotIn("agent.t3.delivery", attrs(tool))
         self.assertEqual(int(tool["endTimeUnixNano"]) - int(tool["startTimeUnixNano"]), 100_000_000)
 
+    def test_inner_command_failure_stays_visible_without_an_invented_tool_call(self):
+        self.add("turn_items", "main", "main1", "main1", "command_execution", None, "failed", json.dumps({
+            "nativeItemRef": {"nativeId": "exec-child", "strength": "strong"},
+        }))
+        self.trace("--live")
+        spans = self.sink.spans()
+        parent, _ = agents(spans)
+        self.assertEqual(attrs(parent)["agent.t3.failed_tools"], "1")
+        self.assertNotIn("exec-child", self.sink.text())
+
     def test_claude_command_in_a_subdirectory_keeps_its_failure_and_duration(self):
         rows = [json.loads(line) for line in self.claude.read_text().splitlines()]
         rows[0]["cwd"] = str(self.box.project / "src")
