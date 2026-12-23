@@ -73,6 +73,7 @@ class Turn:
     compacted: bool = False
     prior_inline_inputs: int = 0
     inline_inputs: tuple[str, ...] = ()
+    native_tasks: int = 0
     # New tool events in an open turn do not change the completed part of the trace.
     tool_count: int = field(default=0, compare=False)
     failed_tools: int = field(default=0, compare=False)
@@ -84,7 +85,7 @@ class Link:
     provider_turn: str
     task: str
     child: str
-    status: str
+    status: str | None
     delivery: str | None
     start: str
     end: str | None
@@ -96,6 +97,7 @@ class Link:
     target_turn: str | None = None
     received_at: str | None = None
     environment: str | None = None
+    attachments: bool = False
 
 
 @dataclass(frozen=True)
@@ -252,6 +254,9 @@ def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: l
     # Compact receipts can also omit the run. A moved message can have a different task.
     if not link.child_run and (intent in ("turn_start", "steer") or (task and task == link.task)):
         link = replace(link, child_run=run)
+    if link.attachments and not link.task and link.child_run == run and task:
+        # The receiver knows its task ID. A moved message cannot claim the new run's task.
+        link = replace(link, task=task, status=None)
     if delivery in ("queued", "steered") and intent == "promoted_queued_to_steer":
         delivery = "steered"
     elif link.child_run and run != link.child_run:
@@ -387,8 +392,8 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 if not link or (child is not None and child != link.child):
                     raise Unavailable("The T3 launch does not match the child task.")
                 remote = result.get("remoteChild")
-                if link.environment and result.keys() == {"taskId"}:
-                    # A compact receipt retains only the task ID. The remote reader checks the launch.
+                if link.environment and remote is None and child is None and run is None:
+                    # A compact receipt can keep just the task ID and status. The remote reader verifies the launch.
                     launch = link
                 elif remote or link.environment:
                     if (not link.environment or not isinstance(remote, dict) or child or run
@@ -424,7 +429,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 continue
             seen.add(identity)
             sent = Link(turn, task or "", child, "completed", None, start, end, child_run=run, call_id=call,
-                        message=message, transport=result.get("delivery"))
+                        message=message, transport=result.get("delivery"), attachments=name == "t3_thread_send_attachments")
             if child not in calls:
                 # The matching delivery can be in another part of this swarm. A send cannot select a new thread.
                 owner = tasks.get(task)
@@ -441,7 +446,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 continue
             targets = local_messages.get((child, message, thread), [])
             confirmed = delivery(sent, targets, provider_runs, stopped)
-            if confirmed and name == "t3_thread_send_attachments" and not task and confirmed.child_run:
+            if confirmed and confirmed.attachments and not task and confirmed.child_run:
                 # T3 omits the task from attachment receipts. Only the original run can supply it.
                 source = db.execute("""
                     SELECT json_extract(payload_json, '$.delegatedTaskId')
@@ -612,7 +617,7 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         # All tools count toward progress. Only a strong ID can identify an individual native call.
         commands = tools.get(turn.provider_turn, ()) if turn.provider_turn else ()
         latest = max((t.end or t.start for t in commands if t.end or t.start), default=None)
-        turn = replace(turn, agents=children, tool_count=len(commands),
+        turn = replace(turn, agents=children, native_tasks=len(children), tool_count=len(commands),
                        failed_tools=sum(t.status == "failed" for t in commands), last_tool_at=latest)
         if not completed or any(not child.end for child in children) or turn.session in waiting:
             # Keep the verified owner for links and opt-outs. Never read an open turn or skip over it.

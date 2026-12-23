@@ -97,6 +97,8 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
 - Give each worker a task with a clear end. Ask for a result at each review point. An open turn does not publish its model calls.
 - A completed worker can appear before its coordinator. The worker keeps its parent conversation ID.
   The watcher adds both directions of the link when it can verify both spans.
+- If a native helper can own a launch or send, the recipient waits for the sender's tool record.
+  The preview reports the number of affected turns in `awaiting_sender`. Other workers can still export.
 - The watcher sends a large backlog in pages of complete turns. Each machine can start another turn until its page reaches 64 MiB of input.
   A single turn can exceed this target. Divide large tasks at review points.
 - The T3 root describes the completed work. It has `agent.t3.snapshot=partial` if work was open or another page remained at export.

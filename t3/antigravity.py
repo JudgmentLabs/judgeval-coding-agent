@@ -66,7 +66,8 @@ def _tool_result(call: dict, output: str, step: int, links: list[Link]) -> tuple
             else:
                 child = result.get("childThreadId") or (result.get("remoteChild") or {}).get("threadId")
                 matches = (name == "delegate_task" and result.get("taskId") == link.task
-                           and (child == link.child or "childThreadId" not in result and "remoteChild" not in result))
+                           and (child == link.child or (child is None and result.get("remoteChild") is None
+                                                       and result.get("childRunId") is None)))
             if matches:
                 # A retry can return the same delivery. Only the first tool owns the link.
                 links.remove(link)

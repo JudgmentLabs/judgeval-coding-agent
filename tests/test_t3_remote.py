@@ -151,6 +151,28 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(len({s["traceId"] for s in spans}), 1)
         self.assertEqual(len({s["spanId"] for s in roots(spans)}), 1)
 
+    def test_live_remote_launch_waits_for_the_native_sender_identity(self):
+        log, helper = self.mac.codex_child("helper", "main", "main", "main1", ["t1"])
+        main = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        helper[3:4] = main[3:5]
+        main[3:5] = [dict(main[3], payload={"type": "message", "role": "assistant",
+                                          "content": [{"type": "output_text", "text": "Done"}]})]
+        local.write_log(self.mac.codex, main)
+        local.write_log(log, helper)
+        self.set_run(self.mac, "main1", "running")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.assertIn("No new turns", self.trace("--live"))
+        self.assertFalse(self.mac.sink.requests)
+        self.set_run(self.mac, "main1", "completed")
+        self.trace("--live")
+        spans = self.mac.sink.spans()
+        parent, = [attrs(s) for s in agents(spans) if attrs(s)["judgment.agent_id"] == "helper"]
+        calls = [attrs(s) for s in spans if attrs(s)["judgment.span_kind"] == "llm"
+                 and attrs(s)["gen_ai.conversation.id"] == "review"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual({c["judgment.parent_agent_id"] for c in calls}, {"helper"})
+        self.assertEqual({c["agent.t3.parent_conversation_id"] for c in calls}, {parent["gen_ai.conversation.id"]})
+
     def test_live_still_checks_an_active_session_opt_out(self):
         self.set_run(self.dev, "review1", "running")
         (self.dev.box.state / "sessions").mkdir(parents=True)
@@ -291,6 +313,9 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertFalse(self.mac.sink.requests)
 
     def test_compact_remote_launch_uses_the_verified_task(self):
+        self.mac.encode_receipts("main", lambda result: {"taskId": result["taskId"], "status": "completed",
+                                                         "childThreadId": None, "remoteChild": None})
+        self.assertIn("Preview", self.trace("--dry-run"))
         self.mac.encode_receipts("main", lambda result: {"taskId": result["taskId"]})
         self.trace()
         spans = self.mac.sink.spans()
@@ -490,6 +515,21 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         _, original, resumed = [attrs(s) for s in agents(self.mac.sink.spans())]
         self.assertNotEqual(original["agent.t3.task_id"], resumed["agent.t3.task_id"])
         self.assertEqual(resumed["agent.t3.sender_agent_id"], "main")
+
+    def test_remote_attachment_uses_the_task_of_the_verified_start_run(self):
+        self.follow_up()
+        self.resume("main")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+                             '$.toolName','t3-code.t3_thread_send_attachments',
+                             '$.output',json_object('threadId','review','messageId','follow'))
+                             WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
+        self.dev.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,
+                             '$.delegatedTaskId','resume') WHERE run_id='review2'""")
+        self.trace("--live")
+        spans = self.mac.sink.spans()
+        send, = [attrs(s) for s in spans if s["name"] == "T3 send"]
+        target = next(s for s in agents(spans) if s["spanId"] == send["judgment.link.target_span_id"])
+        self.assertEqual(send["agent.t3.task_id"], attrs(target)["agent.t3.task_id"])
 
     def test_secret_values_cannot_change_the_telemetry_protocol(self):
         self.mac.box.env.update(DB_PASSWORD="judgment", CHAT_API_KEY="assistant", TOOL_API_KEY="tool_call",

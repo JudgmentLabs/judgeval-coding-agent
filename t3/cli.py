@@ -161,7 +161,40 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool, live: boo
     return pending, unchanged
 
 
-def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict) -> dict:
+def _select_page(groups: dict, swarm: store.Tree, preview: bool) -> tuple[dict, bool, int]:
+    hints = {t: export.trace_spans(body)[-1].pop("livePage", None) for t, body in groups.items()}
+    if None in hints.values():
+        raise store.Unavailable("Use the same live exporter on all machines.")
+    # A native helper can own the launch or send. The stored model call cannot change its parent later.
+    unknown = {t.provider_turn for t in swarm.turns if t.native_tasks and (not t.end or hints[t]["deferred"])}
+    launches = set()
+    messages = set()
+    for link in swarm.links:
+        if link.provider_turn in unknown and link.call_id:
+            if not link.message:
+                launches.add(link.child)
+            elif link.transport != "steered":
+                messages.add((link.child, link.received_run))
+    accepted = {}
+    more = False
+    waiting = 0
+    for turn, hint in hints.items():
+        if turn.thread in launches or (turn.thread, turn.run) in messages:
+            waiting += 1
+            if not preview:
+                del groups[turn]
+                continue
+        if hint["deferred"]:
+            del groups[turn]
+            more = True
+            continue
+        root = export.trace_spans(groups[turn])[-1]
+        machine = export.field(root, "agent.t3.environment_id")
+        accepted.setdefault(machine, {})[export.turn_id(turn)] = hint["exact"]
+    return accepted, more, waiting
+
+
+def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict, waiting: int) -> dict:
     """Report native call coverage without prompts. A receipt does not prove conversation storage."""
     trace = spans._ident(32, "t3-trace", session)
     span_ids = [spans._ident(16, trace, "host")] if groups else []
@@ -196,7 +229,7 @@ def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict) -> dict
             })
     return {"trace_id": trace, "session_id": session, "spans": len(span_ids), "links": links,
             "span_ids_sha256": hashlib.sha256("".join(sorted(span_ids)).encode("ascii")).hexdigest(),
-            "completed_turns": len(groups), "active_tasks": swarm.active_tasks, "open_turns": active,
+            "completed_turns": len(groups), "awaiting_sender": waiting, "active_tasks": swarm.active_tasks, "open_turns": active,
             "conversations": conversations}
 
 
@@ -382,23 +415,10 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
             for body in children.values():
                 spans._stamp_session(export.trace_spans(body), session, user, None)
             groups.update(children)
-        more = False
-        accepted = {}
-        if live:
-            for turn, body in list(groups.items()):
-                rendered = export.trace_spans(body)
-                hint = rendered[-1].pop("livePage", None)
-                if hint is None:
-                    raise store.Unavailable("Use the same live exporter on all machines.")
-                if hint["deferred"]:
-                    del groups[turn]
-                    more = True
-                    continue
-                machine = export.field(rendered[-1], "agent.t3.environment_id")
-                accepted.setdefault(machine, {})[export.turn_id(turn)] = hint["exact"]
+        accepted, more, waiting = _select_page(groups, swarm, summary) if live else ({}, False, 0)
         export.connect(groups, swarm)
         if summary:
-            print(json.dumps(_progress(session, swarm, groups, sent), sort_keys=True))
+            print(json.dumps(_progress(session, swarm, groups, sent, waiting), sort_keys=True))
             return len(groups), False
         if preview:
             sent.clear()
@@ -411,12 +431,12 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
             refresh.update(missing)
             return 0, True
         if not pending:
-            if more:
+            if more and not waiting:
                 # A crash can leave receipts on disk before the index reaches the same page.
                 flush._private_write(checkpoint, json.dumps(dict(saved, turns=accepted, policy=policy)))
             elif watched is not None:
                 watched[root] = started, tuple(logs.values()), generation
-            return 0, more
+            return 0, more and not waiting
         conversations = {
             export.field(s, "gen_ai.conversation.id")
             for body in groups.values() for s in export.trace_spans(body)
