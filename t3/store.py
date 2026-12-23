@@ -247,7 +247,8 @@ def _messages(db: sqlite3.Connection, thread: str):
         yield Message(*row)
 
 
-def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: list[tuple]) -> Link | None:
+def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: list[tuple],
+             delegated: set[str]) -> Link | None:
     # T3 can move a message between runs. Its ID, sender, and recipient stay the same.
     if not targets and stopped_before_start(stopped, link):
         return None
@@ -277,6 +278,12 @@ def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: l
         delivery = {"turn_start": "started", "queued_turn": "queued", "steer": "steered",
                     "promoted_queued_to_steer": "steered"}.get(intent)
     # Compact receipts can also omit the run. A moved message can have a different task.
+    if (link.attachments and not link.child_run and not link.task and link.child in delegated
+            and intent in ("turn_start", "queued_turn")):
+        if not task:
+            link = replace(link, awaiting_task=True)
+        elif opens_attempt:
+            link = replace(link, child_run=run)
     if not link.child_run and (intent == "turn_start" or (task and task == link.task)):
         link = replace(link, child_run=run)
     if link.attachments and not link.task and link.child_run == run and task and intent in ("turn_start", "queued_turn"):
@@ -400,6 +407,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 local_messages.setdefault((item.thread, item.message, item.sender), []).append(item)
     seen = set()
     matched_tasks = set()
+    delegated = {task.child for task in tasks.values()}
     provider_runs = {}
     for turn in turns:
         provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
@@ -468,7 +476,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 outgoing.append(replace(sent, environment=environment))
                 continue
             targets = local_messages.get((child, message, thread), [])
-            confirmed = delivery(sent, targets, provider_runs, stopped)
+            confirmed = delivery(sent, targets, provider_runs, stopped, delegated)
             if (confirmed and confirmed.attachments and not task and confirmed.child_run
                     and (confirmed.transport not in ("steered", "restarted") or confirmed.child_run != confirmed.received_run)):
                 # T3 omits the task from attachment receipts. Only the original run can supply it.

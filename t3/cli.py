@@ -31,6 +31,9 @@ def _check_ack(response) -> None:
     body = response.read(limit + 1)
     if len(body) > limit:
         raise _RejectedBatch("The collector acknowledgment exceeds 4 MiB. Check the stored trace before you retry.")
+    # A bounded read can succeed after EOF even when the body is shorter than Content-Length.
+    if getattr(response, "length", 0):
+        raise OSError("The collector acknowledgment ended early.")
     try:
         result = json.loads(body or b"{}")
         partial = result.get("partialSuccess")
@@ -172,7 +175,7 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool, live: boo
                 if kind == "agent" and ids != previous.keys():
                     continue
                 unchanged.add(key)
-        if not live and not provisional and turn.driver != "antigravity":
+        if not live and not provisional and previous is None and turn.driver != "antigravity":
             versions.clear()
         if versions != previous:
             lines = [key + (":" + value if value else "") for key, value in versions.items()]
@@ -231,8 +234,12 @@ def _remember_sessions(checkpoint: Path, saved: dict, groups: dict, policy: str,
     verified = {machine: set(keys) for machine, keys in saved.get("verified", {}).items()}
     for turn, body in groups.items():
         if turn.driver == "antigravity":
-            machine = export.field(export.trace_spans(body)[-1], "agent.t3.environment_id")
-            verified.setdefault(machine or spans._ident(32, "t3-environment", environment), set()).add(export.binding(turn))
+            root = export.trace_spans(body)[-1]
+            machine = export.field(root, "agent.t3.environment_id") or spans._ident(32, "t3-environment", environment)
+            bindings = verified.setdefault(machine, set())
+            bindings.add(export.binding(turn))
+            # Keep the ACP step ID if T3 confirms its own tool ID after the first upload.
+            bindings.update(key for key, match in root.get("nativeReceipts", {}).items() if match)
     keys = {machine: sorted(values) for machine, values in verified.items()}
     if keys != saved.get("verified", {}):
         saved.update(verified=keys, policy=policy)
@@ -297,18 +304,21 @@ def _receipt(folder: Path, turn: store.Turn) -> Path:
     return folder / spans._ident(32, turn.driver, turn.session, turn.native_turn)
 
 
-def _reserve_revision(checkpoint: Path, saved: dict, group: list[dict], size: int) -> int:
+def _reserve_revision(path: Path, saved: dict, group: list[dict], size: int) -> int:
     # A lost acknowledgment can leave an older task status in Judgment. Only identical updates can reuse a revision.
     updates = [span for span in group if export.field(span, "judgment.span_kind") in ("agent", "tool", "span")]
     digest = hashlib.sha256()
     for span in updates:
         digest.update(json.dumps(span, sort_keys=True).encode())
     attempt = digest.hexdigest()
-    revision = saved.get("revision", 0)
-    if saved.get("attempt") != attempt:
+    # The page index can be rebuilt. Keep the last attempted revision with the durable export state.
+    previous = json.loads(path.read_text()) if path.exists() else saved
+    revision = max(previous.get("revision", 0), saved.get("revision", 0))
+    if previous.get("attempt") != attempt:
         # Older releases use the span count.
         revision = max(size, revision + 1)
-        flush._private_write(checkpoint, json.dumps(dict(saved, revision=revision, attempt=attempt)))
+        flush._private_write(path, json.dumps(dict(revision=revision, attempt=attempt, policy=saved.get("policy"),
+                                                  verified=saved.get("verified", {}))))
     for span in updates:
         span["attributes"].append(spans._attr("judgment.update_id", revision))
     return revision
@@ -335,7 +345,7 @@ def _fragments(home: Path, data: dict) -> dict:
     sources = {root: store.Origin(**source) for root, source in data["sources"].items()}
     live = data.get("live", False)
     page = export.LivePage(data["accepted"], data["summary"], refresh=frozenset(data["refresh"]),
-                           verified=frozenset(data["verified"]), held=frozenset(data["held"])) if live else None
+                           held=frozenset(data["held"])) if live else None
     with contextlib.closing(store.connect(home)) as db:
         project = store.project_id(db, cwd)
         trees = {root: _read(db, project, root, source, live=live) for root, source in sources.items()}
@@ -348,7 +358,7 @@ def _fragments(home: Path, data: dict) -> dict:
         for root, tree in trees.items():
             groups, logs = export.build(home, cwd, data["session"], tree.turns, tree.links + tree.outgoing,
                                         options, creds, "", data["environment"],
-                                        page=page)
+                                        page=page, verified=frozenset(data.get("verified", ())))
             sessions.update(logs)
             result[root] = remote.encode(tree, groups)
         if any(_read(db, project, root, source, live=live) != trees[root] for root, source in sources.items()):
@@ -415,16 +425,20 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
                     watched.pop(root)
     started = time.time_ns()
     checkpoint = folder / "checkpoints" / session
-    saved = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
+    reservation = folder / "revisions" / session
+    source = checkpoint if checkpoint.exists() else reservation
+    saved = json.loads(source.read_text()) if source.exists() else {}
     summary = live and preview
+    index = saved if saved.get("policy") == policy else {}
+
+    def verified(machine: str) -> list[str]:
+        return index.get("verified", {}).get(spans._ident(32, "t3-environment", machine), [])
 
     def page_for(machine: str) -> export.LivePage | None:
         if not plan:
             return None
         key = spans._ident(32, "t3-environment", machine)
-        index = saved if saved.get("policy") == policy else {}
-        return replace(plan, accepted={**plan.accepted, **index.get("turns", {}).get(key, {})},
-                       verified=frozenset(index.get("verified", {}).get(key, ())))
+        return replace(plan, accepted={**plan.accepted, **index.get("turns", {}).get(key, {})})
 
     sessions = store.session_ids(tree.turns)
     _check_sessions(cwd, tree.turns, options, sessions)
@@ -434,10 +448,9 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         def read(target: str, sources: dict[str, store.Origin]):
             page = page_for(target)
             data = dict(environment=target, sources={k: asdict(v) for k, v in sources.items()}, rules=_rules(options),
-                        policy=policy, session=session, live=live, summary=summary)
+                        policy=policy, session=session, live=live, summary=summary, verified=verified(target))
             if page:
-                data.update(accepted=page.accepted, verified=sorted(page.verified),
-                            refresh=sorted(page.refresh), held=sorted(page.held))
+                data.update(accepted=page.accepted, refresh=sorted(page.refresh), held=sorted(page.held))
             if target == environment:
                 reply = _fragments(home, dict(data, project=str(cwd)))
             elif target in hosts:
@@ -448,8 +461,6 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
 
         try:
             children, swarm = remote.assemble(environment, tree, read)
-            if not live and any(link.awaiting_task for link in swarm.links):
-                raise store.Pending("T3 has not confirmed the run for the remote attachment task.")
         except store.Pending as error:
             if live and isinstance(error, store.SnapshotChanged):
                 raise
@@ -457,6 +468,9 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
             raise store.Unavailable(str(error)) from None
         remote.protect(children, options, creds)
         receipts.update({turn: _receipt(folder, turn) for turn in children})
+
+    if not live and any(link.awaiting_task for link in swarm.links):
+        raise store.Unavailable("T3 has not confirmed the run for the attachment task.")
 
     # SSH can take time. Keep the upload lock free and check ownership again after collection.
     with contextlib.nullcontext() if preview else _lock(folder):
@@ -467,7 +481,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         user = label.read_text() if label.exists() else export.customer_user(creds)
         groups, logs = export.build(home, cwd, session, tree.turns, tree.links + tree.outgoing,
                                     options, creds, user, environment if distributed or live else "",
-                                    page=page_for(environment))
+                                    page=page_for(environment), verified=frozenset(verified(environment)))
         sessions.update(logs)
         # New text in an open turn cannot change a closed Codex or Claude turn. ACP can append late replies.
         open_logs = {t.session for t in tree.turns if not t.end and t.driver != "antigravity"}
@@ -540,7 +554,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
             if not label.exists():
                 flush._private_write(label, export.field(group[-1], "judgment.customer_user_id"))
             size = sum(len(export.trace_spans(body)) for body in groups.values())
-            revision = _reserve_revision(checkpoint, saved, group, size)
+            revision = _reserve_revision(reservation, saved, group, size)
             _send(folder, payload, creds)
             for turn, record in pending.items():
                 flush._private_write(receipts[turn], record)

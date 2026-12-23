@@ -40,6 +40,7 @@ if __name__ == "__main__" and "--detach" in sys.argv[1:]:
 import fcntl
 import gzip
 import hashlib
+import http.client
 import json
 import socket
 import time
@@ -579,7 +580,7 @@ def _post_retrying(state: Path, url: str, body: bytes, headers: dict[str, str], 
     for attempt in range(ATTEMPTS):
         try:
             status = _post(url, body, headers, check_ack)
-        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, ValueError) as exc:
+        except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, http.client.HTTPException, ValueError) as exc:
             _log(state, f"post attempt {attempt + 1}: {type(exc).__name__}")
             status = 0
         if status == 200 or status in (400, 401, 403, 404, 413):

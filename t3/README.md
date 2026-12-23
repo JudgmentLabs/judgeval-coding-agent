@@ -143,7 +143,8 @@ Keep large files in the workspace. Ask workers to return a path, test results, a
 Judgment limits each span to 8 MiB of attributes. This includes the input, output, and tool definitions.
 Check large spans before the next task. The exporter does not shorten a recorded request to fit this limit.
 
-Keep the checkpoint and receipts together. A checkpoint can prove which Antigravity session owned an earlier turn after a session change.
+Keep the checkpoint, revisions and receipts together. The exporter saves Antigravity session bindings and the last update number.
+If T3 supplies a tool ID after export, later requests keep the original Antigravity step ID.
 Only a receipt confirms that the collector accepted the upload. Use `--live` to resume with an earlier session.
 
 ## Select an existing thread
@@ -177,6 +178,10 @@ Suppose Codex delegates to Claude and Antigravity. Claude then sends Antigravity
 - A failed send has no delivery link. A host acknowledgment alone cannot show that the recipient used a message.
 
 The adapter checks the sender, message, recipient, and run before it links a delivery. It uses a separate T3 span when it cannot match a native tool ID.
+
+For a command inside Codex `exec`, return the full T3 result to the caller. The adapter can then verify the native helper.
+One wrapper can issue several commands. Each command has its own delivery span.
+If the adapter cannot verify which helper issued the command, it defers the export for that swarm.
 
 T3 can shorten a tool result to a set of IDs. The adapter checks those IDs against the task and the message on the recipient thread. A rejected tool request has no delivery link, even if the MCP call completed.
 

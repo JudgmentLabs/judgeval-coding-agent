@@ -299,6 +299,7 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree
     for _, _, sender, expected in messages:
         if sender in machines and expected != machines[sender]:
             raise store.Unavailable("The T3 message recipient recorded a different sender environment.")
+    delegated = {link.child for link in links if not link.message}
     for link in sends:
         if link.child not in machines:
             continue
@@ -311,7 +312,7 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree
         targets = messages.get(key, [])
         if link.attachments and not link.task and len(targets) == 1:
             link = _attachment(link, targets[0], attachment_tasks[link.provider_turn, link.child], machines[link.child])
-        confirmed = store.delivery(link, targets, provider_runs, stopped)
+        confirmed = store.delivery(link, targets, provider_runs, stopped, delegated)
         if confirmed:
             links.append(confirmed)
     return groups, store.Tree(turns, links, [], [], stopped, active_tasks=active_tasks, machines=machines)

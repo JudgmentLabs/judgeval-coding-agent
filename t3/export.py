@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
@@ -22,7 +23,6 @@ class LivePage:
     accepted: dict[str, bool]
     preview: bool = False
     refresh: frozenset[str] = frozenset()
-    verified: frozenset[str] = frozenset()
     held: frozenset[str] = frozenset()
     remaining: int = 64 * 1024 * 1024
 
@@ -100,9 +100,10 @@ def edit_inputs(group: list[dict]) -> Iterator[dict]:
         packer.pack(span)
 
 
-def _host_span(group: list[dict], name: str, identity: str, start: str, end: str, status: str) -> dict:
+def _host_span(group: list[dict], name: str, identity: str, start: str, end: str, status: str,
+               source: dict | None = None) -> dict:
     # T3 can report an event without a native tool ID. Do not count a second tool or model.
-    root = group[-1]
+    root = source or group[-1]
     span = spans._span(
         trace_id=root["traceId"], span_id=spans._ident(16, root["traceId"], name, identity),
         parent=root["spanId"], name=name, start_ms=milliseconds(start), end_ms=milliseconds(end),
@@ -118,36 +119,67 @@ def _host_span(group: list[dict], name: str, identity: str, start: str, end: str
     return span
 
 
+def _native_results(output, wrapped: bool) -> list[dict]:
+    # Codex prefixes native results with an execution header. An exec wrapper can print several receipts.
+    if isinstance(output, str):
+        output = re.sub(r"^(?:Script completed\n)?Wall time:? [0-9.]+ seconds\nOutput:\n", "", output)
+        if wrapped and "\n" in output and not output.strip().startswith("["):
+            records = [tool_receipt(line) for line in output.splitlines() if line.startswith("{") and line.endswith("}")]
+            if records:
+                return records
+    return [tool_receipt(output)]
+
+
 def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
-    # A weak T3 item ID cannot identify a helper. The native tool result can confirm the same task or message.
+    # A strong T3 ID can name a command inside a wrapper. Verify the native owner before redaction.
     own = [link for link in links if link.provider_turn == turn.provider_turn]
-    missing = [link for link in own if not link.call_id]
-    bound = {link.call_id for link in own if link.call_id}
+    if not own:
+        return {}
+    tools = [e for e in events if e["event"] == "tool" and not e.get("is_error")]
+    bound = {e["tool_call_id"] for e in tools if e.get("tool_call_id")}
+    missing = [link for link in own if link.call_id not in bound]
+    if not missing:
+        return {}
+    helpers = any(e.get("agent_id") for e in tools)
+    candidates = defaultdict(list)
     unverified = set()
-    calls = {}
-    for event in events:
-        if not missing:
-            break
-        if event["event"] != "tool" or event.get("is_error") or event.get("tool_call_id") in bound:
-            continue
+    for event in tools:
         tool = event.get("tool_name")
         name = T3_TOOLS.get(tool, tool)
         if name == "tool_call" and tool in T3_TOOLS and isinstance(event.get("tool_input"), dict):
             name = event["tool_input"].get("name")
-        if name not in ("delegate_task", *SEND_TOOLS):
+        wrapped = turn.driver == "codex" and name in ("exec", "wait")
+        if wrapped and not helpers:
             continue
-        result = tool_receipt(event.get("tool_output"))
-        for link in missing:
-            if link.matches_receipt(name, result):
-                calls[_delivery_id(link)] = event.get("tool_call_id")
-                missing.remove(link)
-                break
-        else:
-            if event.get("agent_id"):
-                unverified.add(name)
+        if not wrapped and name not in ("delegate_task", *SEND_TOOLS):
+            continue
+        for result in _native_results(event.get("tool_output"), wrapped):
+            if wrapped:
+                name = "t3_thread_send" if result.get("messageId") else "delegate_task"
+            for link in missing:
+                # A status query can echo a task ID. Require the child on a wrapped launch.
+                if wrapped and not link.message and not (result.get("childThreadId") or result.get("remoteChild")):
+                    continue
+                if link.matches_receipt(name, result):
+                    candidates[link].append((event, wrapped))
+                    break
+            else:
+                if event.get("agent_id"):
+                    unverified.update(("delegate_task", *SEND_TOOLS) if wrapped else (name,))
+    calls = {}
     for link in missing:
-        if unverified.intersection(SEND_TOOLS if link.message else ("delegate_task",)):
-            calls[_delivery_id(link)] = None
+        matches = candidates[link]
+        key = _delivery_id(link)
+        if matches:
+            # Native events are grouped by agent. An idempotent retry must not take the first caller's link.
+            first, wrapped = min(matches, key=lambda m: m[0].get("start_ts", m[0]["ts"]))
+            if any(e.get("agent_id") != first.get("agent_id") and
+                   e.get("start_ts", e["ts"]) <= first.get("end_ts", first["ts"]) for e, _ in matches):
+                calls[key] = None
+            else:
+                calls[key] = [first.get("tool_call_id"), first.get("agent_id") or turn.session, wrapped]
+        elif unverified.intersection(SEND_TOOLS if link.message else ("delegate_task",)):
+            calls[key] = None
     return calls
 
 
@@ -162,32 +194,36 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
     task = spans._ident(32, "t3-task", link.task) if link.task else None
     message = spans._ident(32, "t3-message", link.message) if link.message else None
     source_turn = parent or deferred
-    call_id = link.call_id
-    if not call_id and source_turn:
-        verified = source_turn[-1].get("nativeReceipts", {})
-        call_id = verified.get(message or task)
-        if not call_id and (message or task) in verified:
-            raise Unavailable("T3 cannot confirm which native helper issued this request.")
     name = "T3 send" if message else "T3 delegation"
-    # A stronger ID can arrive after the collector accepted a host span. Keep its published link.
-    if previous and spans._ident(16, source_turn[-1]["traceId"], name, message or task) in previous:
-        call_id = None
-    matches = [s for s in source_turn if call_id and field(s, "gen_ai.tool.call.id") == call_id]
+    verified = source_turn[-1].get("nativeReceipts", {}) if source_turn else {}
+    match = verified.get(message or task, (link.call_id, None, False))
+    if match is None:
+        raise Unavailable("T3 cannot confirm which native helper issued this request.")
+    call_id, agent, wrapped = match
+    source = next((s for s in source_turn if agent and field(s, "judgment.agent_id") == agent
+                   and field(s, "judgment.span_kind") == "agent"), None)
+    if agent and not source:
+        raise Unavailable("T3 cannot verify the native owner of a command.")
+    matches = [s for s in source_turn if call_id and field(s, "gen_ai.tool.call.id") == call_id
+               and (not source or s["parentSpanId"] == source["spanId"])]
     if len(matches) > 1:
         raise Unavailable("Two tools refer to the same T3 launch.")
     invocation = matches[0] if matches else None
-    if not invocation and parent and link.end:
-        outcome = link.transport if arrival and link.transport else link.status
-        invocation = _host_span(parent, name, message or task, link.start, link.end, outcome)
-    # An open provider turn has a verified session but no exported tool yet.
-    sender = conversation = owner
     if invocation:
         source = next(s for s in source_turn if s["spanId"] == invocation["parentSpanId"])
-        sender = field(source, "judgment.agent_id")
-        conversation = field(source, "gen_ai.conversation.id")
-        # A later page has the verified tool owner. Link the spans only after both pages are available.
-        if not parent:
-            invocation = None
+        if field(source_turn[-1], "agent.harness") == "codex" and field(invocation, "gen_ai.tool.name") in ("exec", "wait"):
+            wrapped = True
+    # One wrapper can run multiple commands. Keep a separate host span for each delivery.
+    if wrapped or (previous and spans._ident(16, source_turn[-1]["traceId"], name, message or task) in previous):
+        invocation = None
+    if not invocation and parent and link.end:
+        outcome = link.transport if arrival and link.transport else link.status
+        invocation = _host_span(parent, name, message or task, link.start, link.end, outcome, source)
+    # An open turn has a verified session but no tool span. A deferred turn can already identify the owner.
+    sender = field(source, "judgment.agent_id") if source else owner
+    conversation = field(source, "gen_ai.conversation.id") if source else owner
+    if not parent:
+        invocation = None
     if not message:
         # A later run in the same child thread keeps the parent even if the launch was canceled.
         for group in children:
@@ -436,7 +472,7 @@ def _redact_events(events: list[dict], rules, secrets) -> list[dict]:
 
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
           config: dict, creds: dict, user: str, environment: str = "", *,
-          page: LivePage | None = None) -> tuple[dict[Turn, dict], dict[str, Path]]:
+          page: LivePage | None = None, verified: frozenset[str] = frozenset()) -> tuple[dict[Turn, dict], dict[str, Path]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
     trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
@@ -450,6 +486,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     result = {}
     logs = {}
     preview = page is not None and page.preview
+    if verified:
+        links = [replace(link, call_id=None) if link.call_id and _delivery_id(link) in verified else link for link in links]
     # A resume moves the native task to the open turn. Earlier calls still belong to the closed turns.
     closed = {(t.driver, t.session) for t in turns if t.end}
     turns = [t for t in turns if (t.driver, t.session) in closed]
@@ -469,7 +507,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         key = binding(turn)
         previous = page.accepted.get(key) if page else None
         # A session switch overwrites the provider thread. Only a prior verified binding can select the old log.
-        if turn.previous_session and previous is None and (not page or key not in page.verified):
+        if turn.previous_session and previous is None and (not page or key not in verified):
             raise Unavailable("Use --live with the original checkpoint to verify the previous Antigravity binding.")
         deferred = page is not None and previous is None and (page.remaining <= 0 or key in page.held)
         summary = preview or deferred or (previous is not None and key not in page.refresh)

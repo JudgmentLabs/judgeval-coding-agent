@@ -76,8 +76,14 @@ class Session:
     pending_tools: set[str] = field(default_factory=set)
 
 
+class _MissingTranscript(Unavailable):
+    """The provider has not created a log yet."""
+
+
 def _one_path(base: Path, *patterns: str) -> Path:
     files = {p.resolve() for pattern in patterns for p in base.glob(pattern) if p.is_file() and not p.is_symlink()}
+    if not files and not base.is_symlink():
+        raise _MissingTranscript("The native transcript is missing.")
     if len(files) != 1 or base.is_symlink() or not next(iter(files)).is_relative_to(base.resolve()):
         raise Unavailable("The native transcript is missing or ambiguous.")
     return files.pop()
@@ -166,7 +172,12 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
     claimed = set()
     for turn in owners.values():
         for agent in turn.agents:
-            log = _codex_child(agent, turn, turn.worktree or cwd)
+            try:
+                log = _codex_child(agent, turn, turn.worktree or cwd)
+            except _MissingTranscript:
+                if turn.end or agent.end or agent.expected_turn_ids:
+                    raise
+                continue
             rows = _codex_child_rows(log)
             roots = set()
             for child_turn, root in _codex_child_turns(rows, agent, turn, owners).items():
@@ -419,7 +430,12 @@ def _claude_children(session: Session, turns: list[Turn], cwd: Path) -> None:
     for child, agent in agents.items():
         if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", child):
             raise Unavailable("Invalid native agent ID.")
-        log = _one_path(session.claude_path.parent / parent, f"subagents/agent-{child}.jsonl")
+        try:
+            log = _one_path(session.claude_path.parent / parent, f"subagents/agent-{child}.jsonl")
+        except _MissingTranscript:
+            if agent.end:
+                raise
+            continue
         rows = records(log)
         prompts = [row for row in rows if claude._is_prompt(row)]
         if not prompts or any(row.get("agentId") != child or row.get("sessionId") != parent for row in prompts):

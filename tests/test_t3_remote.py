@@ -213,7 +213,8 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
 
     def test_native_receipt_identifies_the_helper_before_t3_confirms_the_tool_id(self):
         log, helper = self.native_helper_launch()
-        helper[4]["payload"]["output"] = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        result = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        helper[4]["payload"]["output"] = "Wall time: 0.4 seconds\nOutput:\n" + result
         local.write_log(log, helper)
         self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak') "
                             "WHERE type='dynamic_tool'")
@@ -225,6 +226,64 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong') "
                             "WHERE type='dynamic_tool'")
         self.assertIn("No new turns", self.trace("--live"))
+
+    def wrapped_helper(self, result):
+        log, helper = self.mac.codex_child("helper", "main", "main", "main1", ["t1"])
+        helper[3:4] = [
+            dict(helper[3], payload={"type": "custom_tool_call", "name": "exec", "call_id": "wrapper", "input": "run()"}),
+            dict(helper[3], payload={"type": "custom_tool_call_output", "call_id": "wrapper", "output": [
+                {"type": "input_text", "text": "Script completed\nWall time 0.4 seconds\nOutput:\n"},
+                {"type": "input_text", "text": json.dumps(result)},
+            ]}),
+        ]
+        local.write_log(log, helper)
+
+    def test_wrapped_helper_owns_the_launch_when_the_strong_id_only_identifies_the_inner_command(self):
+        rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        rows[3:5] = [dict(rows[3], payload={"type": "message", "role": "assistant",
+                                          "content": [{"type": "output_text", "text": "Done"}]})]
+        local.write_log(self.mac.codex, rows)
+        self.wrapped_helper({"taskId": "launch", "remoteChild": self.child})
+        self.trace("--live")
+        group = self.mac.sink.spans()
+        host, = [s for s in group if s["name"] == "T3 delegation"]
+        owner = next(s for s in group if s["spanId"] == host["parentSpanId"])
+        self.assertEqual(attrs(owner)["judgment.agent_id"], "helper")
+        self.assertEqual([attrs(s)["judgment.parent_agent_id"] for s in group if s["name"] == "claude-sonnet-5-5"],
+                         ["helper", "helper"])
+
+    def test_wrapped_helper_can_send_a_message_without_becoming_the_parent(self):
+        self.follow_up()
+        self.resume("main")
+        self.wrapped_helper({"messageId": "follow", "threadId": "review", "runId": "review2"})
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "helper", "helper"])
+        self.assertEqual({c["judgment.parent_agent_id"] for c in calls}, {"main"})
+
+    def test_a_helper_status_query_cannot_claim_a_launch_without_proof(self):
+        self.wrapped_helper({"taskId": "launch", "status": "completed"})
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','inner') "
+                            "WHERE type='dynamic_tool'")
+        self.assertIn("native helper", self.trace("--live", success=False))
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_a_later_helper_retry_does_not_take_the_original_launch(self):
+        log, helper = self.native_helper_launch()
+        result = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        helper[4]["payload"]["output"] = result
+        for i, row in enumerate(helper):
+            row["timestamp"] = iso(START + 4500 + i)
+        local.write_log(log, helper)
+        main = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        main[3:4] = [dict(row, timestamp=iso(START + 30 + i), payload=dict(row["payload"], call_id="original"))
+                     for i, row in enumerate(helper[3:5])]
+        local.write_log(self.mac.codex, main)
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak') "
+                            "WHERE type='dynamic_tool'")
+        self.trace("--live")
+        source, = [attrs(s) for s in self.mac.sink.spans() if attrs(s).get("judgment.link.target_span_id")]
+        self.assertEqual(source["gen_ai.tool.call.id"], "original")
 
     def test_an_unverified_native_launch_cannot_name_the_parent_in_place_of_a_helper(self):
         self.native_helper_launch()
@@ -693,6 +752,18 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         call, = [attrs(s) for s in self.mac.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
                  and "Here" in attrs(s)["judgment.input"]]
         self.assertEqual(send["agent.t3.task_id"], call["agent.t3.task_id"])
+
+    def test_remote_attachment_can_arrive_before_the_task_record(self):
+        target = {"environmentId": "env", "threadId": "counter"}
+        self.remote_peer_attachment(target)
+        self.dev.db.execute(f"DELETE FROM {PREFIX}subagents WHERE subagent_id='peer'")
+        self.dev.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE node_id='peer'")
+        self.assertIn("model calls 4", self.trace("--live"))
+        self.remote_peer_task(target)
+        self.mac.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','peer')
+                                WHERE run_id='counter2'""")
+        self.assertIn("model calls 1", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
 
     def test_remote_peer_attachment_is_a_follow_up_on_the_verified_queued_run(self):
         self.remote_peer_attachment({"environmentId": "env", "threadId": "counter", "runId": "counter2"})
