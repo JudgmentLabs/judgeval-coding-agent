@@ -29,6 +29,7 @@ Tracing stays off until a project opts in. A hook writes each event to a local q
 
 [Trace a T3 Code thread](t3/README.md) to see Codex, Claude Code, and Antigravity in one trace. Open **Conversations** to select each agent's history.
 For a [swarm on multiple machines](t3/README.md#trace-a-swarm-on-multiple-machines), run one watcher on the machine that owns the parent thread.
+Add [`--live`](t3/README.md#review-a-swarm-while-it-runs) to review completed turns while other agents still work.
 
 ## Install
 
