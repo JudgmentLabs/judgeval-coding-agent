@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import io
 import json
@@ -26,6 +27,16 @@ END = iso(START + 6000)
 
 def agents(spans: list[dict]) -> list[dict]:
     return [span for span in spans if attrs(span)["judgment.span_kind"] == "agent"]
+
+
+def stored_graph(sink: Sink) -> str:
+    latest = {s["spanId"]: s for s in sink.spans()}
+    rows = []
+    for span in latest.values():
+        target = attrs(span).get("judgment.link.target_span_id", "")
+        source = attrs(span).get("judgment.link.source_span_id", "")
+        rows.append(f"{span['spanId']}:{span.get('parentSpanId', '')}:{target}:{source}\n")
+    return hashlib.sha256("".join(sorted(rows)).encode("ascii")).hexdigest()
 
 
 def write_log(path: Path, rows: list[dict]):
@@ -776,7 +787,7 @@ class T3Test(unittest.TestCase):
         write_log(log, rows)
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
             '$.nativeItemRef.strength','weak','$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""",
-                        (iso(START + 1000), iso(START + 1500)))
+                        (iso(START + 35), iso(START + 45)))
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
         self.trace("--live")
         self.assertNotIn("Review this", self.sink.text())
@@ -2283,6 +2294,15 @@ class T3Test(unittest.TestCase):
 
     def test_a_recorded_send_waits_for_the_helper_without_losing_its_span(self):
         self.background_claude_send()
+        self.check_recorded_send()
+
+    def test_a_recorded_send_can_move_to_a_helper_in_the_same_turn(self):
+        self.background_claude_send()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='review1',provider_turn_id='review1' "
+                        "WHERE thread_id='review' AND type='dynamic_tool'")
+        self.check_recorded_send()
+
+    def check_recorded_send(self):
         self.db.commit()
         with mock.patch.dict(os.environ, self.box.env, clear=True), \
                 mock.patch.object(cli.export, "_native_receipts", return_value={}):
@@ -2296,8 +2316,11 @@ class T3Test(unittest.TestCase):
         self.assertIn("model calls 0", self.trace("--live"))
         latest = {s["spanId"]: s for s in self.sink.spans()}
         send = latest[original["spanId"]]
-        self.assertEqual(attrs(latest[send["parentSpanId"]])["judgment.agent_id"], "helper")
+        helper = attrs(latest[send["parentSpanId"]])
+        self.assertEqual(helper["judgment.agent_id"], "helper")
+        self.assertEqual(attrs(send)["gen_ai.conversation.id"], helper["gen_ai.conversation.id"])
         self.assertEqual(attrs(latest[attrs(send)["judgment.link.target_span_id"]])["judgment.link.source_span_id"], send["spanId"])
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["graph_sha256"], stored_graph(self.sink))
         self.assertIn("No new turns", self.trace("--live"))
 
     def export_without_native_receipts(self, driver, session, turn):

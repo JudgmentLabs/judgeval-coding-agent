@@ -130,8 +130,9 @@ def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent 
             result = steps.get(number, {})
             if not result and number > max(steps):
                 # A stop or a later message can interrupt this request. Never invent a result.
+                limit = max(when, _latest_step_ms(milliseconds(following["created_at"]))) if following else closed
                 yield dict(seed, event="tool_start", message_id=str(number), tool_call_id=f"step-{number}",
-                           tool_name=call["name"], tool_input=call.get("args", {}), ts=end, native_interval=(stamp, None))
+                           tool_name=call["name"], tool_input=call.get("args", {}), ts=end, native_interval=(stamp, limit))
                 continue
             if number not in results:
                 raise Unavailable("Antigravity has no matching result at the tool step.")

@@ -180,6 +180,7 @@ class _Command:
     end: int | None
     results: list[dict]
     yielded: bool = False
+    interrupted: bool = False
 
     @property
     def wrapped(self) -> bool:
@@ -194,7 +195,7 @@ def _command_tools(events: list[dict], driver: str) -> Iterator[dict]:
         if event["event"] == "tool":
             # Codex emits a tool with an empty output even when the rollout has no result.
             if (agent, event.get("tool_call_id")) in unfinished:
-                yield dict(event, end_ts=None)
+                yield dict(event, event="tool_start", end_ts=None)
             else:
                 yield event
         elif agent and driver == "antigravity" and event["event"] == "tool_start" and "native_interval" in event:
@@ -207,7 +208,7 @@ def _command_tools(events: list[dict], driver: str) -> Iterator[dict]:
                 if driver == "codex":
                     unfinished.add((agent, call["id"]))
                 else:
-                    yield dict(agent_id=agent, tool_name=call["name"], tool_call_id=call["id"],
+                    yield dict(event="tool_start", agent_id=agent, tool_name=call["name"], tool_call_id=call["id"],
                                tool_input=call.get("arguments"), ts=event.get("end_ts") or event["ts"], end_ts=None)
 
 
@@ -236,6 +237,7 @@ def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]
         command = pending or _Command(turn.provider_turn, name, event.get("tool_call_id"), agent,
                                       event.get("start_ts", start), None, [])
         command.end = event.get("end_ts", end)
+        command.interrupted = event["event"] == "tool_start"
         if wrapped:
             cell = running_cell(output) if isinstance(output, str) else None
             if cell:
@@ -267,7 +269,8 @@ def _receipt_owner(turn: Turn, link: Link, matches: list[_Command], pending: lis
                 # A task record alone cannot distinguish overlapping scripts that printed the same result.
                 projected = [c for c in active if c.agent == link.native_sender]
                 if projected:
-                    matches, pending = projected, []
+                    matches = projected
+                    pending = [c for c in pending if not c.wrapped]
     first = min(matches, key=lambda c: c.start)
     if any(c.agent != first.agent and (first.end is None or c.start <= first.end) for c in chain(matches, pending)):
         return None
@@ -300,7 +303,7 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
             owner = codex_owners[native]
             calls[key] = [owner, link.call_id, link.native_sender] if owner else None
             continue
-        if link.call_id and any(c.call == link.call_id and c.end is not None
+        if link.call_id and any(c.call == link.call_id and c.end is not None and not c.interrupted
                                 and (not link.native_sender or c.agent == link.native_sender) for c in commands):
             continue
         matches = []
@@ -326,7 +329,7 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
                     continue
                 if overlap and command.agent:
                     unverified = True
-                if command.end is None:
+                if command.end is None or (command.interrupted and overlap):
                     pending.append(command)
             elif bool(link.message) != (command.name in SEND_TOOLS):
                 continue
@@ -334,6 +337,12 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
                 # A strong direct tool ID also identifies a Claude helper after its parent resumes.
                 matches.append(command)
                 continue
+            elif command.interrupted:
+                if not overlap:
+                    continue
+                # A script can print the receipt of a direct call that never returned.
+                pending.append(command)
+                unverified = True
             elif command.agent and not command.results and (overlap or command.turn == turn.provider_turn):
                 unverified = True
             if link.native_sender and overlap:
@@ -483,7 +492,11 @@ def uses_legacy_links(receipt: dict | None, root: dict) -> bool:
 def link_version(span: dict) -> str:
     # Task status, delivery, and both ends of a link can change after the model has finished.
     fields = [a for a in span["attributes"] if a["key"].startswith(("agent.t3.", "judgment.link."))]
-    version = spans._ident(16, json.dumps(fields, sort_keys=True), span["startTimeUnixNano"], span["endTimeUnixNano"])
+    parts = [json.dumps(fields, sort_keys=True), span["startTimeUnixNano"], span["endTimeUnixNano"]]
+    if span["name"] in ("T3 send", "T3 delegation"):
+        # A helper can replace the projected sender without a change to the delivery or its timing.
+        parts.extend([span["parentSpanId"], field(span, "gen_ai.conversation.id") or ""])
+    version = spans._ident(16, *parts)
     # An ACP reply can extend the turn after its sender switches sessions. Retain the original proof separately.
     sender = field(span, "agent.t3.sender_agent_id")
     if sender and not field(span, "judgment.link.source_span_id"):
@@ -565,7 +578,8 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
             if provider_turn is None:
                 pending_links += 1
                 provider_turn = parent.provider_turn
-                link = replace(link, end=None)
+                if host not in published:
+                    link = replace(link, end=None)
             issuer = by_turn.get(provider_turn)
             if not issuer or issuer.thread != parent.thread or issuer.session != parent.session:
                 raise Unavailable("A T3 command belongs to another provider session.")
@@ -803,9 +817,14 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     commands = {}
     cells = {}
     claude_turns = defaultdict(list)
+    claude_ends = defaultdict(dict)
     for turn in turns:
         if turn.driver == "claudeAgent":
             claude_turns[turn.session].append(turn)
+            for agent in turn.agents:
+                if agent.end:
+                    # T3 can move the task to a later turn. Only that turn has the actual stop time.
+                    claude_ends[turn.session][agent.ref] = milliseconds(agent.end)
     for name, related in claude_turns.items():
         providers.prepare_claude(sessions["claudeAgent", name], related, cwd)
     for turn in turns:
@@ -822,6 +841,14 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                                   links, session_state, compact=compact)
         # A later turn can collect a cell even if this turn has no T3 task yet.
         commands[turn] = list(_commands(events, turn, cells))
+        # A missing result cannot implicate a helper after it stops. A yielded cell can still run.
+        stops = claude_ends.get(turn.session) if turn.driver == "claudeAgent" else None
+        if turn.driver == "codex" and native.agents:
+            stops = {e["agent_id"]: e["ts"] for e in events if e["event"] == "subagent_end"}
+        if stops:
+            for command in commands[turn]:
+                if command.interrupted:
+                    command.end = stops.get(command.agent)
         compaction_usage = events[0].pop("compaction_usage", [])
         compacted = events[0].get("turn_origin") == "compaction"
         if page or turn.driver == "antigravity":

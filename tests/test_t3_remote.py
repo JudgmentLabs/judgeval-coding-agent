@@ -1,6 +1,5 @@
 """Run the real T3 command in two separate homes. Only the SSH transport is a stub."""
 
-import hashlib
 import json
 import os
 import shlex
@@ -137,12 +136,7 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
     def test_preview_verifies_the_parent_and_delivery_target_of_each_stored_span(self):
         report = json.loads(self.trace("--live", "--dry-run"))
         self.trace("--live")
-        rows = []
-        for span in self.mac.sink.spans():
-            target = attrs(span).get("judgment.link.target_span_id", "")
-            source = attrs(span).get("judgment.link.source_span_id", "")
-            rows.append(f"{span['spanId']}:{span.get('parentSpanId', '')}:{target}:{source}\n")
-        self.assertEqual(report["graph_sha256"], hashlib.sha256("".join(sorted(rows)).encode("ascii")).hexdigest())
+        self.assertEqual(report["graph_sha256"], local.stored_graph(self.mac.sink))
 
     def test_live_child_appears_before_the_coordinator_closes(self):
         self.set_run(self.mac, "main1", "running")
@@ -196,6 +190,31 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         local.write_log(self.mac.codex, main)
         local.write_log(log, helper)
         return log, helper
+
+    def test_an_echo_cannot_claim_an_interrupted_direct_helper_launch(self):
+        log, helper = self.native_helper_launch()
+        del helper[4]
+        local.write_log(log, helper)
+        rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        receipt = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        rows[3:4] = [
+            dict(rows[3], timestamp=iso(START + 35), payload=dict(
+                type="custom_tool_call", name="exec", call_id="inspect", input="inspect_task()")),
+            dict(rows[3], timestamp=iso(START + 58), payload=dict(
+                type="custom_tool_call_output", call_id="inspect", output=receipt)),
+        ]
+        local.write_log(self.mac.codex, rows)
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.nativeItemRef.strength','weak','$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""",
+                            (iso(START + 40), iso(START + 50)))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.trace("--live")
+        self.assertNotIn("Review this", self.mac.sink.text())
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.nativeItemRef.strength','strong') WHERE type='dynamic_tool'""")
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["helper", "helper"])
 
     def test_live_remote_launch_waits_for_the_native_sender_identity(self):
         self.native_helper_launch()
@@ -388,6 +407,22 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(attrs(issuer)["judgment.agent_id"], "helper")
         self.assertIn("No new turns", self.trace("--live"))
 
+    def test_an_aborted_helper_cannot_hold_a_later_launch(self):
+        log, rows = self.wrapped_helper()
+        del rows[4]
+        rows[-1]["payload"]["type"] = "turn_aborted"
+        local.write_log(log, rows)
+        self.remove_native_launch()
+        self.record_task_on_next_turn("launch")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.nativeItemRef.strength','weak','$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""",
+                            (iso(START + 71), iso(START + 78)))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 0)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["main", "main"])
+        self.assertIn("No new turns", self.trace())
+
     def start_coordinator_script(self):
         self.record_task_on_next_turn("launch")
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
@@ -434,6 +469,21 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(report["awaiting_link"], 1)
         self.mac.codex_follow_up(3)
         self.collect_coordinator_launch()
+
+    def test_a_published_launch_survives_a_pending_coordinator_script(self):
+        self.start_coordinator_script()
+        self.poll_coordinator_script("Script running with cell ID g3:7\n")
+        self.mac.db.commit()
+        self.dev.db.commit()
+        with mock.patch.dict(os.environ, self.mac.box.env, clear=True), \
+                mock.patch.object(cli.export, "_native_receipts", return_value={}):
+            cli.collect(self.mac.db, self.mac.box.home / ".t3", self.mac.box.project, "p", "main", False,
+                        hosts=remote.hosts([self.remote]), live=True)
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_link"], 1)
+        self.trace("--live")
+        self.mac.codex_follow_up(3)
+        self.collect_coordinator_launch()
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["graph_sha256"], local.stored_graph(self.mac.sink))
 
     def test_an_unrelated_script_cannot_remove_the_parent_when_the_launch_turn_closes(self):
         self.start_coordinator_script()
