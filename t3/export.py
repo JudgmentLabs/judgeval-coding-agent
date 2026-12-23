@@ -19,8 +19,10 @@ class LivePage:
     """Limit new request data per machine. Finish the current turn even if it exceeds the budget."""
 
     accepted: dict[str, bool]
-    refresh: frozenset[str] = frozenset()
     preview: bool = False
+    refresh: frozenset[str] = frozenset()
+    verified: frozenset[str] = frozenset()
+    held: frozenset[str] = frozenset()
     remaining: int = 64 * 1024 * 1024
 
 
@@ -64,10 +66,12 @@ def _host_span(group: list[dict], name: str, identity: str, start: str, end: str
     return span
 
 
-def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None, owner: str) -> None:
+def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None, owner: str,
+          deferred: list[dict]) -> None:
     task = spans._ident(32, "t3-task", link.task) if link.task else None
     message = spans._ident(32, "t3-message", link.message) if link.message else None
-    matches = [s for s in parent if link.call_id and field(s, "gen_ai.tool.call.id") == link.call_id]
+    source_turn = parent or deferred
+    matches = [s for s in source_turn if link.call_id and field(s, "gen_ai.tool.call.id") == link.call_id]
     if len(matches) > 1:
         raise Unavailable("Two tools refer to the same T3 launch.")
     invocation = matches[0] if matches else None
@@ -78,9 +82,12 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
     # An open provider turn has a verified session but no exported tool yet.
     sender = conversation = owner
     if invocation:
-        source = next(s for s in parent if s["spanId"] == invocation["parentSpanId"])
+        source = next(s for s in source_turn if s["spanId"] == invocation["parentSpanId"])
         sender = field(source, "judgment.agent_id")
         conversation = field(source, "gen_ai.conversation.id")
+        # A later page has the verified tool owner. Link the spans only after both pages are available.
+        if not parent:
+            invocation = None
     if not message:
         # A later run in the same child thread keeps the parent even if the launch was canceled.
         for group in children:
@@ -118,7 +125,7 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
             ]))
 
 
-def connect(turns: dict[Turn, dict], tree: Tree) -> None:
+def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]] | None = None) -> None:
     bound = [turn for turn in tree.turns if turn.provider_turn]
     by_turn = {turn.provider_turn: turn for turn in bound}
     if len(by_turn) != len(bound):
@@ -149,7 +156,8 @@ def connect(turns: dict[Turn, dict], tree: Tree) -> None:
                 raise Unavailable("Two T3 tasks claim the same run.")
         if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
-        _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival), parent.session)
+        _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival),
+              parent.session, (deferred or {}).get(parent, []))
     for turn, group in groups.items():
         root = group[-1]
         # The parent belongs to the thread. The task belongs to one run, including its retries.
@@ -337,9 +345,12 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     turns = [t for t in turns if (t.driver, t.session) in closed]
     children = providers.codex_children(turns, cwd)
     sessions = defaultdict(providers.Session)
+    claude_turns = defaultdict(list)
     for turn in turns:
         if turn.driver == "claudeAgent":
-            sessions[turn.driver, turn.session].claude_agents.update((agent.ref, agent) for agent in turn.agents)
+            claude_turns[turn.session].append(turn)
+    for name, related in claude_turns.items():
+        providers.prepare_claude(sessions["claudeAgent", name], related)
     for turn in turns:
         if not turn.end:
             continue
@@ -348,9 +359,9 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         key = binding(turn)
         previous = page.accepted.get(key) if page else None
         # A session switch overwrites the provider thread. Only a prior verified binding can select the old log.
-        if turn.previous_session and previous is None:
+        if turn.previous_session and previous is None and (not page or key not in page.verified):
             raise Unavailable("Use --live with the original checkpoint to verify the previous Antigravity binding.")
-        deferred = page is not None and page.remaining <= 0 and previous is None
+        deferred = page is not None and previous is None and (page.remaining <= 0 or key in page.held)
         summary = preview or deferred or (previous is not None and key not in page.refresh)
         compact = preview or deferred or (summary and previous)
         events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
@@ -422,7 +433,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         if page:
             # A later request may need reconstructed history or the rules that hid an earlier call.
             exact = (turn.driver != "antigravity" and not built.messages and not replay["hidden_calls"]
-                     and replay["replay"] == "transcript" and not native.agents and not session_state.claude_agents)
+                     and replay["replay"] == "transcript" and not native.agents
+                     and not any(event.get("agent_id") for event in events))
             group[-1]["livePage"] = {"deferred": deferred, "exact": exact}
             if summary:
                 for span in group:
@@ -434,11 +446,16 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             elif previous is None:
                 page.remaining -= sum(len(field(s, "judgment.input").encode()) for s in group)
         result[turn] = built.payload
-    if any(state.pending_tools for state in sessions.values()):
-        raise Unavailable("The native log has no final response after a tool request yet.")
+    # T3 moves an interrupted helper to the open turn that resumed it.
+    for turn in turns:
+        if not turn.end:
+            sessions[turn.driver, turn.session].pending_tools.difference_update(
+                agent.session or agent.ref for agent in turn.agents)
     # ACP can identify a native child before T3 records its provider thread.
     active = {t.session for t in turns if t.driver == "antigravity" and not t.end}
     for (_, parent), state in sessions.items():
         antigravity.check_deliveries(state, parent if parent in active else None)
+        if state.pending_tools:
+            raise Unavailable("The native log has no final response after a tool request yet.")
         logs.update((child, task.path) for child, task in state.children.items())
     return result, logs

@@ -151,6 +151,24 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(len({s["traceId"] for s in spans}), 1)
         self.assertEqual(len({s["spanId"] for s in roots(spans)}), 1)
 
+    def test_open_coordinator_log_writes_do_not_trigger_an_ssh_request(self):
+        self.mac.codex_follow_up()
+        self.set_run(self.mac, "main2", "running")
+        self.mac.db.commit()
+        self.dev.db.commit()
+        args = self.mac.db, self.mac.box.home / ".t3", self.mac.box.project, "p", "main", False, {}, remote.hosts([self.remote])
+        with mock.patch.dict(os.environ, self.mac.box.env, clear=True), \
+                mock.patch.object(remote, "request", wraps=remote.request) as request:
+            cli.collect(*args, live=True)
+            with self.mac.codex.open("a") as log:
+                log.write('{"type":"world_state","payload":{}}\n')
+            self.assertEqual(cli.collect(*args, live=True), 0)
+            self.assertEqual(request.call_count, 1)
+            self.set_run(self.mac, "main2", "completed")
+            self.mac.db.commit()
+            self.assertGreater(cli.collect(*args, live=True), 0)
+            self.assertEqual(request.call_count, 2)
+
     def test_live_remote_launch_waits_for_the_native_sender_identity(self):
         log, helper = self.mac.codex_child("helper", "main", "main", "main1", ["t1"])
         main = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
@@ -160,6 +178,9 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         local.write_log(self.mac.codex, main)
         local.write_log(log, helper)
         self.set_run(self.mac, "main1", "running")
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET status='running' WHERE type='dynamic_tool'")
+        self.assertIn("No new turns", self.trace("--live"))
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET status='completed' WHERE type='dynamic_tool'")
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
         self.assertIn("No new turns", self.trace("--live"))
         self.assertFalse(self.mac.sink.requests)
@@ -547,6 +568,39 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         send, = [attrs(s) for s in spans if s["name"] == "T3 send"]
         target = next(s for s in agents(spans) if s["spanId"] == send["judgment.link.target_span_id"])
         self.assertEqual(send["agent.t3.task_id"], attrs(target)["agent.t3.task_id"])
+        self.assertEqual(send["agent.t3.completion_delivery"], "acknowledged")
+
+    def test_remote_peer_attachment_is_a_follow_up_on_the_verified_queued_run(self):
+        self.mac.thread("counter", "antigravity", "main")
+        self.mac.launch("main", "counter", "count")
+        self.mac.turn("counter", "antigravity", "counter:turn:1")
+        self.mac.turn("counter", "antigravity", "counter:turn:2", ordinal=2)
+        self.mac.antigravity_log("counter", [local.request("Count"), local.response("17"),
+                                           local.request("Here"), local.response("21")])
+        self.mac.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','follow',
+                                'delegatedTaskId','peer') WHERE run_id='counter2'""")
+        self.mac.add("turn_items", "counter", "counter2", None, "user_message", None, "completed", json.dumps({
+            "messageId": "follow", "linkedSender": {"environmentId": "box", "threadId": "review"},
+            "inputIntent": "queued_turn", "text": "Here",
+        }))
+        target = {"environmentId": "env", "threadId": "counter", "runId": "counter2"}
+        self.dev.add("subagents", "review", "review1", "peer", None, None, "app_owned", "completed",
+                     "acknowledged", iso(START), END, json.dumps({"remoteChild": target}))
+        self.dev.add("turn_items", "review", "review1", "review1", "subagent", "peer", "completed", "{}")
+        self.dev.add("turn_items", "review", "review1", "review1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send_attachments", "input": {"environmentId": "env"},
+            "startedAt": iso(START), "completedAt": END, "output": {"threadId": "counter", "messageId": "follow"},
+        }))
+        self.trace("--live")
+        spans = self.mac.sink.spans()
+        send, = [attrs(s) for s in spans if s["name"] == "T3 send"]
+        recipient = next(attrs(s) for s in agents(spans) if s["spanId"] == send["judgment.link.target_span_id"])
+        self.assertEqual(send["agent.t3.task_id"], recipient["agent.t3.task_id"])
+        self.assertEqual(send["agent.t3.task_status"], "completed")
+        self.assertEqual(send["agent.t3.delivery"], "queued")
+        self.assertEqual(recipient["agent.t3.sender_agent_id"], "review")
+        self.assertEqual(recipient["judgment.parent_agent_id"], "main")
+        self.assertIn("No new turns", self.trace("--live"))
 
     def test_secret_values_cannot_change_the_telemetry_protocol(self):
         self.mac.box.env.update(DB_PASSWORD="judgment", CHAT_API_KEY="assistant", TOOL_API_KEY="tool_call",

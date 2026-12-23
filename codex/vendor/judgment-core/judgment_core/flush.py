@@ -45,7 +45,7 @@ import socket
 import time
 import urllib.error
 import urllib.request
-from typing import Iterable
+from typing import BinaryIO, Callable, Iterable
 from pathlib import Path
 
 from judgment_core import redact
@@ -538,10 +538,12 @@ def _enrich(events: list[dict], index: dict, key: str) -> list[dict]:
     return enrich_cursor_events(enrich_codex_events(enrich_claude_events(events, prior_stop=prior_stop)))
 
 
-def _post(url: str, body: bytes, headers: dict[str, str]) -> int:
+def _post(url: str, body: bytes, headers: dict[str, str], check_ack: Callable[[BinaryIO], None] | None = None) -> int:
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+            if check_ack and response.status == 200:
+                check_ack(response)
             return response.status
     except urllib.error.HTTPError as exc:
         return exc.code
@@ -569,11 +571,12 @@ def _body(payload: dict, spans: list[dict]) -> bytes:
     return gzip.compress(json.dumps(body).encode("utf-8"), compresslevel=5)
 
 
-def _post_retrying(state: Path, url: str, body: bytes, headers: dict[str, str]) -> int:
+def _post_retrying(state: Path, url: str, body: bytes, headers: dict[str, str], *,
+                   check_ack: Callable[[BinaryIO], None] | None = None) -> int:
     status = 0
     for attempt in range(ATTEMPTS):
         try:
-            status = _post(url, body, headers)
+            status = _post(url, body, headers, check_ack)
         except (urllib.error.URLError, TimeoutError, socket.timeout, OSError, ValueError) as exc:
             _log(state, f"post attempt {attempt + 1}: {type(exc).__name__}")
             status = 0

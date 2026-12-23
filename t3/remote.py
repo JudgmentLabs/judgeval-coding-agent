@@ -98,6 +98,7 @@ def encode(tree: store.Tree, groups: dict, *, live: bool = False) -> dict:
                   for t in tree.turns],
         "links": [asdict(link) for link in tree.links],
         "outgoing": [asdict(link) for link in tree.outgoing],
+        "attachment_tasks": [asdict(link) for link in tree.attachment_tasks],
         "incoming": [asdict(message) for message in tree.incoming],
         "stopped": tree.stopped,
         "launch_run": tree.launch_run,
@@ -230,7 +231,8 @@ def decode(reply: dict, root: str, session: str, *, live: bool = False) -> tuple
     tree = store.Tree(turns, [store.Link(**data) for data in reply["links"]],
                       [store.Link(**data) for data in reply["outgoing"]],
                       [store.Message(**data) for data in reply["incoming"]], [tuple(row) for row in reply["stopped"]],
-                      reply["launch_run"], reply.get("active_tasks", 0))
+                      reply["launch_run"], reply.get("active_tasks", 0),
+                      [store.Link(**data) for data in reply.get("attachment_tasks", [])])
     return tree, groups
 
 
@@ -241,6 +243,7 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree
     by_turn = {}
     links = []
     sends = []
+    attachment_tasks = {}
     messages = {}
     stopped = []
     groups = {}
@@ -269,6 +272,11 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree
                 key = (message.thread, message.message, message.sender, message.sender_environment or machine)
                 messages.setdefault(key, []).append(message)
             sends.extend(part.outgoing)
+            for task in part.attachment_tasks:
+                key = task.provider_turn, task.child, task.child_run
+                if key in attachment_tasks:
+                    raise store.Unavailable("Two T3 attachment tasks claim the same run.")
+                attachment_tasks[key] = task
             stopped.extend(part.stopped)
             for launch in part.links:
                 if not launch.environment:
@@ -304,7 +312,17 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree
             raise store.Unavailable("The T3 send refers to the wrong environment.")
         sender = by_turn[link.provider_turn].thread
         key = (link.child, link.message, sender, machines[sender])
-        confirmed = store.delivery(link, messages.get(key, []), provider_runs, stopped)
+        targets = messages.get(key, [])
+        if link.attachments and not link.task:
+            target = targets[0] if len(targets) == 1 else None
+            run = link.child_run or (target.run if target and target.task else None)
+            task = attachment_tasks.get((link.provider_turn, link.child, run))
+            if task:
+                if task.environment != machines[link.child] or (target and target.run == run and target.task
+                                                               and target.task != task.task):
+                    raise store.Unavailable("The T3 attachment task does not match its recipient.")
+                link = replace(link, task=task.task, child_run=run, status=task.status, delivery=task.delivery)
+        confirmed = store.delivery(link, targets, provider_runs, stopped)
         if confirmed:
             links.append(confirmed)
     return groups, store.Tree(turns, links, [], [], stopped, active_tasks=active_tasks)

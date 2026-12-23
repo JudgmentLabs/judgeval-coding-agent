@@ -11,7 +11,7 @@ import os
 import sqlite3
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,8 +21,23 @@ from t3 import export, remote, store
 _LOCAL_ERRORS = (sqlite3.Error, OSError, ValueError, TypeError, LookupError, AttributeError, RecursionError)
 
 
-class _SpanTooLarge(store.Unavailable):
-    """The server rejected a batch that cannot be split further."""
+class _RejectedBatch(store.Unavailable):
+    """Do not retry a partial success or a single oversized span."""
+
+
+def _check_ack(response) -> None:
+    # A collector can reject spans in a successful HTTP response. Do not log its response text.
+    limit = 4 * 1024 * 1024
+    body = response.read(limit + 1)
+    if len(body) > limit:
+        raise _RejectedBatch("The collector acknowledgment exceeds 4 MiB. Check the stored trace before you retry.")
+    try:
+        result = json.loads(body or b"{}")
+        partial = result.get("partialSuccess", {})
+        if result.get("status", "success") != "success" or partial.get("rejectedSpans", 0) not in (0, "0"):
+            raise _RejectedBatch("The collector rejected spans in this batch. Check the stored trace before you retry.")
+    except (ValueError, AttributeError, RecursionError):
+        raise _RejectedBatch("The collector returned an invalid acknowledgment. Check the stored trace before you retry.") from None
 
 
 def _wire_span(span: dict) -> dict:
@@ -48,10 +63,10 @@ def _send(folder: Path, payload: dict, creds: dict) -> None:
     batches = flush._batches([_wire_span(span) for span in export.trace_spans(payload)])
     while batches:
         batch = batches.pop(0)
-        status = flush._post_retrying(folder, url, flush._body(payload, batch), headers)
+        status = flush._post_retrying(folder, url, flush._body(payload, batch), headers, check_ack=_check_ack)
         if status == 413:
             if len(batch) == 1:
-                raise _SpanTooLarge("Judgment rejected a single span (HTTP 413). Check the request size before you retry.")
+                raise _RejectedBatch(f"Judgment rejected span {batch[0]['spanId']} (HTTP 413). Check its size before you retry.")
             middle = len(batch) // 2
             batches[:0] = [batch[:middle], batch[middle:]]
             continue
@@ -161,37 +176,58 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool, live: boo
     return pending, unchanged
 
 
-def _select_page(groups: dict, swarm: store.Tree, preview: bool) -> tuple[dict, bool, int]:
+def _select_page(groups: dict, swarm: store.Tree, preview: bool) -> tuple[dict, dict, bool, set[str]]:
     hints = {t: export.trace_spans(body)[-1].pop("livePage", None) for t, body in groups.items()}
     if None in hints.values():
         raise store.Unavailable("Use the same live exporter on all machines.")
     # A native helper can own the launch or send. The stored model call cannot change its parent later.
-    unknown = {t.provider_turn for t in swarm.turns if t.native_tasks and (not t.end or hints[t]["deferred"])}
+    # ACP can resume a helper before T3 has created its native task.
+    unknown = {t.provider_turn: t.thread for t in swarm.turns if not t.end and (t.native_tasks or t.driver == "antigravity")}
+    senders = set(unknown.values())
+    openings = set()
     launches = set()
     messages = set()
     for link in swarm.links:
-        if link.provider_turn in unknown and link.call_id:
+        if link.transport != "steered":
+            openings.add((link.child, link.received_run or link.child_run))
+        if link.provider_turn in unknown:
             if not link.message:
                 launches.add(link.child)
             elif link.transport != "steered":
                 messages.add((link.child, link.received_run))
     accepted = {}
+    deferred = {}
     more = False
-    waiting = 0
+    waiting = set()
     for turn, hint in hints.items():
-        if turn.thread in launches or (turn.thread, turn.run) in messages:
-            waiting += 1
+        run = (turn.thread, turn.run)
+        # The recipient can finish before T3 records the native sender's tool receipt.
+        if turn.thread in launches or run in messages or (turn.sender_thread in senders and run not in openings):
+            waiting.add(export.binding(turn))
             if not preview:
-                del groups[turn]
+                deferred[turn] = export.trace_spans(groups.pop(turn))
                 continue
         if hint["deferred"]:
-            del groups[turn]
+            deferred[turn] = export.trace_spans(groups.pop(turn))
             more = True
             continue
         root = export.trace_spans(groups[turn])[-1]
         machine = export.field(root, "agent.t3.environment_id")
         accepted.setdefault(machine, {})[export.binding(turn)] = hint["exact"]
-    return accepted, more, waiting
+    return accepted, deferred, more, waiting
+
+
+def _remember_sessions(checkpoint: Path, saved: dict, groups: dict, policy: str, environment: str) -> None:
+    # A session can change while its sender is open or before Judgment acknowledges the first upload.
+    verified = {machine: set(keys) for machine, keys in saved.get("verified", {}).items()}
+    for turn, body in groups.items():
+        if turn.driver == "antigravity":
+            machine = export.field(export.trace_spans(body)[-1], "agent.t3.environment_id")
+            verified.setdefault(machine or spans._ident(32, "t3-environment", environment), set()).add(export.binding(turn))
+    keys = {machine: sorted(values) for machine, values in verified.items()}
+    if keys != saved.get("verified", {}):
+        saved.update(verified=keys, policy=policy)
+        flush._private_write(checkpoint, json.dumps(saved))
 
 
 def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict, waiting: int) -> dict:
@@ -282,7 +318,8 @@ def _fragments(home: Path, data: dict) -> dict:
         raise store.Unavailable("The remote exporter uses another Judgment project.")
     sources = {root: store.Origin(**source) for root, source in data["sources"].items()}
     live = data.get("live", False)
-    page = export.LivePage(data["accepted"], frozenset(data["refresh"]), data["summary"]) if live else None
+    page = export.LivePage(data["accepted"], data["summary"], refresh=frozenset(data["refresh"]),
+                           verified=frozenset(data["verified"]), held=frozenset(data["held"])) if live else None
     with contextlib.closing(store.connect(home)) as db:
         project = store.project_id(db, cwd)
         trees = {root: _read(db, project, root, source, live=live) for root, source in sources.items()}
@@ -309,19 +346,19 @@ def _fragments(home: Path, data: dict) -> dict:
 def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, watched: dict | None = None,
             hosts: dict[str, remote.Host] | None = None, live: bool = False) -> int:
     total = 0
-    refresh = set()
     while True:
-        before = len(refresh)
-        count, more = _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, refresh)
-        if len(refresh) > before:
-            continue
-        refresh.clear()
+        plan = export.LivePage({}, preview) if live else None
+        count = None
+        while count is None:
+            count, more = _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan)
         total += count
         if not more or watched is not None:
             return total
 
 
-def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, refresh) -> tuple[int, bool]:
+def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: export.LivePage | None) -> tuple[int | None, bool]:
+    """Return the number of uploaded turns, or None to rebuild this page with the revised plan."""
+    live = plan is not None
     options, creds = _settings(cwd, preview)
     environment = (home / "userdata/environment-id").read_text().strip()
     if not environment:
@@ -345,9 +382,9 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
     sent = _sent_turns(receipts, policy)
     # A cancellation or a new launch can change links without a new completed turn.
     generation = hash((tuple(tree.turns), tuple(tree.links), tuple(tree.outgoing),
-                       tuple(tree.incoming), tuple(tree.stopped), tree.active_tasks))
-    if not preview and not refresh and len(sent) == len(turns):
-        if not distributed and not any(sent.values()):
+                       tuple(tree.incoming), tuple(tree.stopped), tuple(tree.attachment_tasks), tree.active_tasks))
+    if not preview and not (plan and (plan.refresh or plan.held)):
+        if not distributed and len(sent) == len(turns) and not any(sent.values()):
             return 0, False
         # A remote worker or Antigravity can wake without a new turn on the parent machine.
         if watched and root in watched:
@@ -360,10 +397,13 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
     saved = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
     summary = live and preview
 
-    def accepted_turns(machine: str) -> dict:
-        if not live or saved.get("policy") != policy:
-            return {}
-        return saved.get("turns", {}).get(spans._ident(32, "t3-environment", machine), {})
+    def page_for(machine: str) -> export.LivePage | None:
+        if not plan:
+            return None
+        key = spans._ident(32, "t3-environment", machine)
+        index = saved if saved.get("policy") == policy else {}
+        return replace(plan, accepted=index.get("turns", {}).get(key, {}),
+                       verified=frozenset(index.get("verified", {}).get(key, ())))
 
     sessions = store.session_ids(tree.turns)
     _check_sessions(cwd, tree.turns, options, sessions)
@@ -371,9 +411,12 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
     children = {}
     if distributed:
         def read(target: str, sources: dict[str, store.Origin]):
+            page = page_for(target)
             data = dict(environment=target, sources={k: asdict(v) for k, v in sources.items()}, rules=_rules(options),
-                        policy=policy, session=session, live=live, summary=summary, accepted=accepted_turns(target),
-                        refresh=sorted(refresh))
+                        policy=policy, session=session, live=live, summary=summary)
+            if page:
+                data.update(accepted=page.accepted, verified=sorted(page.verified),
+                            refresh=sorted(page.refresh), held=sorted(page.held))
             if target == environment:
                 reply = _fragments(home, dict(data, project=str(cwd)))
             elif target in hosts:
@@ -399,11 +442,13 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
         sent = _sent_turns(receipts, policy)
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
-        page = export.LivePage(accepted_turns(environment), frozenset(refresh), summary) if live else None
         groups, logs = export.build(home, cwd, session, tree.turns, tree.links + tree.outgoing,
                                     options, creds, user, environment if distributed or live else "",
-                                    page=page)
+                                    page=page_for(environment))
         sessions.update(logs)
+        # New text in an open turn cannot change a closed Codex or Claude turn. ACP can append late replies.
+        open_logs = {t.session for t in tree.turns if not t.end and t.driver != "antigravity"}
+        watch_paths = tuple(path for key, path in logs.items() if key not in open_logs)
         if (distributed or live) and _read(db, project, root, live=live) != tree:
             raise store.SnapshotChanged("The T3 swarm changed during export.")
         if distributed:
@@ -415,10 +460,15 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
             for body in children.values():
                 spans._stamp_session(export.trace_spans(body), session, user, None)
             groups.update(children)
-        accepted, more, waiting = _select_page(groups, swarm, summary) if live else ({}, False, 0)
-        export.connect(groups, swarm)
+        if not preview:
+            if saved.get("policy") != policy:
+                saved.pop("verified", None)
+                saved.pop("turns", None)
+            _remember_sessions(checkpoint, saved, groups, policy, environment)
+        accepted, deferred, more, waiting = _select_page(groups, swarm, summary) if live else ({}, {}, False, set())
+        export.connect(groups, swarm, deferred)
         if summary:
-            print(json.dumps(_progress(session, swarm, groups, sent, waiting), sort_keys=True))
+            print(json.dumps(_progress(session, swarm, groups, sent, len(waiting)), sort_keys=True))
             return len(groups), False
         if preview:
             sent.clear()
@@ -427,15 +477,19 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
         # A link update or late reply needs the original fields and redaction audit. Rebuild only those turns.
         missing = {export.binding(t) for t in pending if t in sent and
                    any(s.get("summaryOnly") and s["spanId"] not in unchanged for s in export.trace_spans(groups[t]))}
-        if missing - refresh:
-            refresh.update(missing)
-            return 0, True
+        if plan and missing - plan.refresh:
+            plan.refresh |= missing
+            return None, True
         if not pending:
+            if plan and more and waiting - plan.held:
+                # A held recipient can fill the page before an unrelated worker gets a slot.
+                plan.held |= waiting
+                return None, True
             if live and not preview and not waiting and accepted and accepted != saved.get("turns"):
                 # A crash or a prior version can leave verified receipts without a matching index.
                 flush._private_write(checkpoint, json.dumps(dict(saved, turns=accepted, policy=policy)))
             if not more and watched is not None:
-                watched[root] = started, tuple(logs.values()), generation
+                watched[root] = started, watch_paths, generation
             return 0, more and not waiting
         conversations = {
             export.field(s, "gen_ai.conversation.id")
@@ -458,9 +512,10 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
             for turn, record in pending.items():
                 flush._private_write(receipts[turn], record)
             # The checkpoint keeps verified bindings. Only the per-turn receipts authorize omissions.
-            flush._private_write(checkpoint, json.dumps(dict(revision=revision, turns=accepted, policy=policy)))
+            flush._private_write(checkpoint, json.dumps(dict(revision=revision, turns=accepted, policy=policy,
+                                                            verified=saved.get("verified", {}))))
             if not more and watched is not None:
-                watched[root] = started, tuple(logs.values()), generation
+                watched[root] = started, watch_paths, generation
         verb = "Preview" if preview else "Sent"
         drivers = ", ".join(sorted({turn.driver for turn in pending}))
         print(f"{verb} {drivers} · model calls {calls} · conversations in trace {len(conversations)} · "
@@ -512,7 +567,7 @@ def main() -> int:
         project = None
         locked = False
         deferrals = {}
-        oversized = set()
+        rejected = set()
         watched = {}
         while True:
             if _settings(cwd, False) != settings:
@@ -533,17 +588,20 @@ def main() -> int:
             locked = False
             for thread in threads:
                 previous, retry_at = deferrals.get(thread, (None, 0))
-                if thread in oversized or time.monotonic() < retry_at:
+                if thread in rejected or time.monotonic() < retry_at:
                     continue
                 try:
                     collect(db, home, cwd, project, thread, False, watched, hosts, args.live)
                     deferrals.pop(thread, None)
-                except store.Pending:
+                except store.Pending as error:
+                    if args.live and previous != str(error):
+                        print(f"T3 export deferred. {error}", file=sys.stderr, flush=True)
+                        deferrals[thread] = (str(error), 0)
                     continue
-                except _SpanTooLarge as error:
+                except _RejectedBatch as error:
                     if args.thread:
                         raise
-                    oversized.add(thread)
+                    rejected.add(thread)
                     print(f"{error} The watcher skipped thread {thread!r}. Retry with --thread.", file=sys.stderr, flush=True)
                 except (store.Unavailable, *_LOCAL_ERRORS) as error:
                     if args.thread and isinstance(error, store.InvalidRoot):

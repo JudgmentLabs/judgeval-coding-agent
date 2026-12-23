@@ -125,6 +125,7 @@ class Tree:
     stopped: list[tuple[str, str, str | None]]
     launch_run: str | None = None
     active_tasks: int = 0
+    attachment_tasks: list[Link] = field(default_factory=list)
 
 
 def session_ids(turns: list[Turn]) -> set[str]:
@@ -338,7 +339,7 @@ def _t3_calls(db: sqlite3.Connection, thread: str) -> tuple[list, set]:
     tools = {prefix + name: name for prefix in ("t3-code.", "t3-code-direct.", "mcp__t3-code__", "mcp_t3-code_")
              for name in ("delegate_task", *SEND_TOOLS, "tool_call")}
     rows = db.execute(f"""
-        SELECT provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
+        SELECT rowid, provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
                    THEN json_extract(payload_json, '$.nativeItemRef.nativeId') END,
                json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.completedAt'),
                json_extract(payload_json, '$.toolName'), json_extract(payload_json, '$.input.name'),
@@ -352,13 +353,13 @@ def _t3_calls(db: sqlite3.Connection, thread: str) -> tuple[list, set]:
     """, (thread, *tools))
     calls = []
     rejected = set()
-    for turn, call, start, end, tool, wrapped, output, environment in rows:
+    for item, turn, call, start, end, tool, wrapped, output, environment in rows:
         name = wrapped if tools[tool] == "tool_call" else tools[tool]
         if name not in ("delegate_task", *SEND_TOOLS):
             continue
         result = tool_receipt(output)
         if result.get("isError"):
-            rejected.add((turn, call))
+            rejected.add(item)
         elif result:
             calls.append((turn, call, start, end, name, result, environment))
     return calls, rejected
@@ -466,8 +467,17 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 links.append(confirmed)
     # T3 can record a follow-up task under the original parent without a matching tool.
     launched = {link.child for link in links if not link.message}
+    attachment_tasks = []
     for link in sorted(tasks.values(), key=lambda item: item.start or ""):
-        if link.task in matched_tasks or link.child in launched:
+        if link.task in matched_tasks:
+            continue
+        # An attachment send can omit both the task and run IDs. Only the receiver can confirm its run.
+        if link.environment and link.child_run and any(
+                send.attachments and not send.task and send.provider_turn == link.provider_turn
+                and send.child == link.child and send.child_run in (None, link.child_run) for send in outgoing):
+            attachment_tasks.append(link)
+            continue
+        if link.child in launched:
             continue
         # A stop during delegate_task can leave only the task. The remote reader verifies its first run.
         launch = link if link.environment else _launch_without_run(db, link)
@@ -480,7 +490,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
             continue
         if link.status not in STOPPED and not stopped_before_start(stopped, link):
             raise Unavailable("T3 could not verify the child launch run.")
-    return Tree(turns, links, outgoing, incoming, stopped)
+    return Tree(turns, links, outgoing, incoming, stopped, attachment_tasks=attachment_tasks)
 
 
 def _message_id(kind: str, item: str | None, message: str | None) -> str | None:
@@ -582,15 +592,15 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         ORDER BY r.ordinal, a.attempt_ordinal, v.ordinal
     """, (thread,))
     tools = {}
-    for turn_id, call, start, end, status in db.execute("""
-        SELECT provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
+    for item, turn_id, call, start, end, status in db.execute("""
+        SELECT rowid, provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
                    THEN json_extract(payload_json, '$.nativeItemRef.nativeId') END,
                json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.completedAt'), status
         FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ? AND type IN ('dynamic_tool', 'command_execution', 'file_change')
     """, (thread,)):
         # The MCP transport can succeed when the application rejects the request.
-        if call and (turn_id, call) in rejected:
+        if item in rejected:
             status = "failed"
         tools.setdefault(turn_id, []).append(Tool(call, start, end, status))
     compactions = {row[0] for row in db.execute("""

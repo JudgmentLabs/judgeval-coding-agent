@@ -99,6 +99,8 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   The watcher adds both directions of the link when it can verify both spans.
 - If a native helper can own a launch or send, the recipient waits for the sender's tool record.
   The preview reports the number of affected turns in `awaiting_sender`. Other workers can still export.
+  Antigravity can start a helper before T3 records its task. Its recipients wait until the sender closes the turn.
+  End that turn before you ask the coordinator to check those replies.
 - The watcher sends a large backlog in pages of complete turns. Each machine can start another turn until its page reaches 64 MiB of input.
   A single turn can exceed this target. Divide large tasks at review points.
 - The T3 root describes the completed work. It has `agent.t3.snapshot=partial` if work was open or another page remained at export.
@@ -122,6 +124,16 @@ For exact coverage, fetch `DISTINCT span_id` from `telemetry.spans` for the trac
 Fetch every `span_id` from `conversations.observations` for each conversation in that trace. Investigate duplicate observations before you compare the IDs.
 Read all pages. Sort each list of IDs and concatenate them without separators. Compare each SHA-256 hex digest with the corresponding `span_ids_sha256`.
 Inspect `agent.t3.failed_tools` on the turn span for failed T3 commands. One native tool can contain several commands.
+
+### Plan a long run
+
+Give each new task its own worker when it needs a separate history. Reuse the same worker for corrections.
+Keep large files in the workspace. Ask workers to return a path, test results, and a short summary.
+Judgment limits each span to 8 MiB of attributes. This includes the input, output, and tool definitions.
+Check large spans before the next task. The exporter does not shorten a recorded request to fit this limit.
+
+Keep the checkpoint and receipts together. A checkpoint can prove which Antigravity session owned an earlier turn after a session change.
+Only a receipt confirms that the collector accepted the upload. Use `--live` to resume with an earlier session.
 
 ## Select an existing thread
 
@@ -225,5 +237,6 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - A billed Codex attempt without a reply keeps its usage and has error status with `error.type=IncompleteResponse`. The adapter adds no assistant message. Encrypted task text appears as `[encrypted]`.
 - The watcher retries deferred exports. The default receipt directory is `~/.local/state/judgment/t3/`.
 - The exporter splits a batch if Judgment returns HTTP 413. If one span still exceeds the limit, the watcher stops exports for that thread. Other threads continue. Check the request size before you retry with `--thread`.
+- If the collector reports rejected spans with HTTP 200, the watcher stops that thread without new receipts. Check the stored span IDs before you retry.
 - A receipt prevents a second upload of the same call. An Antigravity receipt also stores span IDs. A late reply updates the agent and T3 root spans. The first sanitized user label stays with the session.
 - A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.

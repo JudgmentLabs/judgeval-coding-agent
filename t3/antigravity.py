@@ -319,6 +319,8 @@ def check_deliveries(session, active_parent: str | None) -> None:
                         pending[args["Recipient"], sender, str(args.get("Message", "")).rstrip()] -= 1
     if any(count > 0 for count in pending.values()):
         raise Unavailable("Antigravity has an unmatched child request.")
+    # A verified send in an open turn can resume a child after an interrupted tool call.
+    session.pending_tools.difference_update(child for child, task in session.children.items() if task.requests)
 
 
 def _messages_before(rows, index, policy):

@@ -62,8 +62,10 @@ class Session:
     compaction_span_id: str | None = None
     claude_stops: dict[str, int | None] = field(default_factory=dict)
     claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
+    claude_prompts: dict[str, tuple[list[dict], str]] = field(default_factory=dict)
+    claude_peers: dict = field(default_factory=dict)
+    claude_path: Path | None = None
     rows: list[dict] | None = None
-    by_uuid: dict[str, dict] = field(default_factory=dict)
     chunks: dict[str, list[dict]] = field(default_factory=dict)
     antigravity: antigravity.Transcript | None = None
     children: dict[str, antigravity.Child] = field(default_factory=dict)
@@ -455,32 +457,45 @@ def _native_events(seed: dict, logs: dict[NativeAgent, Path]) -> list[dict]:
     return events
 
 
-def _claude_events(path: Path, turn: Turn, seed: dict, cwd: Path, session: Session, compact: bool) -> list[dict]:
+def prepare_claude(session: Session, turns: list[Turn]) -> None:
+    base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    session.claude_path = _one_path(base / "projects", f"*/{turns[0].session}.jsonl")
+    session.rows = records(session.claude_path)
+    by_uuid = {row["uuid"]: row for row in session.rows if row.get("uuid")}
+    stops = {}
+    for turn in turns:
+        session.claude_agents.update((agent.ref, agent) for agent in turn.agents)
+        if turn.end:
+            prompts, origin = _claude_prompts(by_uuid, turn, stops)
+            session.claude_prompts[turn.provider_turn] = prompts, origin
+            for prompt in prompts:
+                stops[prompt["promptId"]] = milliseconds(turn.end) if turn.status == "completed" else None
+    # Bind peer notices across prompt boundaries before indexing the compact view. Keep the original rows for uploads.
+    rows = [dict(row) if row.get("queueTranscriptOnly") else row for row in session.rows if not claude._agent_of(row)]
+    session.claude_peers = claude._bind_queued_notices(rows, stops.get)
+    chunk = []
+    for row in rows:
+        if _main_prompt(row):
+            chunk = session.chunks.setdefault(row["promptId"], [])
+        chunk.append(row)
+
+
+def _claude_events(turn: Turn, seed: dict, cwd: Path, session: Session, compact: bool) -> list[dict]:
     # A SendMessage moves the T3 task to the latest run. The native prompt ID still owns each reply.
     stops = session.claude_stops
-    logs, deliveries = _claude_children(path, turn, cwd, session)
+    logs, deliveries = _claude_children(session.claude_path, turn, cwd, session)
     current = {agent.ref for agent in turn.agents}
     prepared = []
-    seed.update(harness="claude-code", transcript_path=str(path))
-    if session.rows is None:
-        session.rows = records(path)
-        session.by_uuid = {row["uuid"]: row for row in session.rows if row.get("uuid")}
-        # A queued notice can refer to a launch in an earlier prompt. Keep the full transcript for that case.
-        if not any(row.get("queueTranscriptOnly") for row in session.rows):
-            chunk = []
-            for row in session.rows:
-                if _main_prompt(row):
-                    chunk = session.chunks.setdefault(row["promptId"], [])
-                chunk.append(row)
-    prompts, origin = _claude_prompts(session.by_uuid, turn, stops)
+    seed.update(harness="claude-code", transcript_path=str(session.claude_path))
+    prompts, origin = session.claude_prompts[turn.provider_turn]
     for prompt in prompts:
         _check_claude_workspace(Path(prompt.get("cwd") or ""), cwd)
         seed["turn_id"] = prompt["promptId"]
         stop = dict(seed, event="turn_end", ts=milliseconds(turn.end), interrupted=turn.status != "completed")
         source = [dict(seed, event="turn_start", prompt=claude._user_text(prompt)), *_native_events(seed, logs), stop]
-        # Only the transcript reader can bind a queued peer notice to the prompt that resumed a child.
-        rows = session.chunks.get(seed["turn_id"], session.rows) if compact else session.rows
-        events = claude.enrich_claude_events(source, attempts=1, prior_stop=stops.get, parent_rows=rows)
+        rows = session.chunks.get(seed["turn_id"]) if compact else None
+        events = claude.enrich_claude_events(source, attempts=1, prior_stop=stops.get, parent_rows=rows or session.rows,
+                                             parent_peers=session.claude_peers if rows else None)
         # Claude records a cancellation acknowledgment in the transcript without a model request.
         events = [event for event in events if event.get("model") != "<synthetic>"]
         if origin:
@@ -548,9 +563,7 @@ def events(home: Path, turn: Turn, cwd: Path, rules, links: list[Link], session:
         seed.update(harness="codex", transcript_path=str(path))
         prepared = _codex_events(seed, path, turn, cwd, session, compact)
     elif turn.driver == "claudeAgent":
-        base = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
-        path = _one_path(base / "projects", f"*/{turn.session}.jsonl")
-        prepared = _claude_events(path, turn, seed, cwd, session, compact)
+        prepared = _claude_events(turn, seed, cwd, session, compact)
     elif turn.driver == "antigravity":
         base = home / "userdata/providers/antigravity"
         path = _one_path(base, f"*/antigravity-acp/brain/{turn.session}/.system_generated/logs/transcript_full.jsonl")
