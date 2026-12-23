@@ -1057,6 +1057,40 @@ class T3Test(unittest.TestCase):
     def test_antigravity_late_reply_after_a_receipt_adds_only_the_new_call(self):
         self.check_late_antigravity_reply(iso(START + 1000), iso(START + 7000), iso(START + 8000))
 
+    def switch_antigravity_session(self):
+        self.turn("planner", "antigravity", "next:turn:2", ordinal=2)
+        self.db.execute(f"""UPDATE {PREFIX}provider_threads SET payload_json=json_set(payload_json,
+                        '$.nativeThreadRef.nativeId','next') WHERE thread_id='planner'""")
+        self.db.execute(f"""UPDATE {PREFIX}run_attempts SET payload_json=json_set(payload_json,
+                        '$.providerThreadId','planner','$.nativeThreadId',
+                        CASE run_id WHEN 'planner1' THEN 'planner' ELSE 'next' END) WHERE thread_id='planner'""")
+        self.add("turn_items", "planner", "planner2", None, "user_message", "second", "completed",
+                 '{"inputIntent":"turn_start","messageId":"second","text":"Choose the budget"}')
+        self.antigravity_log("next", [request("Choose the budget"), response("25")])
+
+    def test_live_antigravity_keeps_a_verified_history_after_a_session_change(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.antigravity_log("planner", [request("Original plan"), response("17")])
+        self.trace("--live", thread="planner")
+        self.switch_antigravity_session()
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+        report = json.loads(self.trace("--live", "--dry-run", thread="planner"))
+        self.assertEqual({cid: c["accepted"] for cid, c in report["conversations"].items()}, {"planner": 1, "next": 1})
+        first, last = [s for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(first["traceId"], last["traceId"])
+        self.assertEqual(attrs(first)["agent.t3.thread_id"], attrs(last)["agent.t3.thread_id"])
+        self.assertNotIn("Original plan", attrs(last)["judgment.input"])
+        self.assertIn("Choose the budget", attrs(last)["judgment.input"])
+
+    def test_antigravity_session_change_cannot_authorize_an_unverified_history(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.antigravity_log("planner", [request("Original plan"), response("17")])
+        self.switch_antigravity_session()
+        self.assertIn("binding", self.trace("--live", thread="planner", success=False))
+        self.assertFalse(self.sink.requests)
+
     def test_late_antigravity_reply_reopens_a_receipt_until_queue_cancellation(self):
         self.thread("planner", "antigravity")
         self.turn("planner", "antigravity", "planner:turn:1")

@@ -71,7 +71,8 @@ class Turn:
     tokens: tuple[int, int] | None = None
     opening_prompt: str | None = None
     compacted: bool = False
-    prior_inline_inputs: int = 0
+    acp_input_offset: int = 0
+    previous_session: bool = False
     inline_inputs: tuple[str, ...] = ()
     native_tasks: int = 0
     # New tool events in an open turn do not change the completed part of the trace.
@@ -549,14 +550,15 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
     # Keep incomplete joins visible. A missing binding must never produce a partial session.
     rows = db.execute("""
         SELECT r.thread_id, r.run_id, a.attempt_ordinal, v.provider_turn_id, p.driver,
-               json_extract(p.payload_json, '$.nativeThreadRef.nativeId'),
+               json_extract(a.payload_json, '$.nativeThreadId'),
                json_extract(v.payload_json, '$.nativeTurnRef.nativeId'),
                v.started_at, v.completed_at, v.status, json_extract(r.payload_json, '$.userMessageId'),
                json_extract(r.payload_json, '$.delegatedTaskId'),
                coalesce(json_extract(opening.payload_json, '$.linkedSender.threadId'),
                         json_extract(opening.payload_json, '$.senderThreadId')),
                r.completed_at, r.status, a.status, json_extract(v.payload_json, '$.turnTokenUsage'),
-               json_extract(opening.payload_json, '$.text')
+               json_extract(opening.payload_json, '$.text'), v.provider_thread_id, v.ordinal,
+               json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
         FROM orchestration_v2_projection_runs r
         LEFT JOIN orchestration_v2_projection_turn_items opening
           ON opening.thread_id = r.thread_id AND opening.run_id = r.run_id
@@ -571,7 +573,10 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
           AND json_extract(p.payload_json, '$.nativeThreadRef.strength') = 'strong'
           AND json_extract(p.payload_json, '$.nativeThreadRef.driver') = p.driver
           AND (p.driver != 'codex' OR json_extract(v.payload_json, '$.nativeTurnRef.strength') = 'strong')
-          AND json_extract(a.payload_json, '$.nativeThreadId') = json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
+          AND (json_extract(a.payload_json, '$.nativeThreadId') = json_extract(p.payload_json, '$.nativeThreadRef.nativeId')
+               OR (p.driver = 'antigravity' AND json_extract(a.payload_json, '$.providerThreadId') = v.provider_thread_id
+                   AND json_extract(v.payload_json, '$.nativeTurnRef.nativeId') =
+                       json_extract(a.payload_json, '$.nativeThreadId') || ':turn:' || v.ordinal))
           AND json_extract(v.payload_json, '$.nativeTurnRef.driver') = p.driver
         WHERE r.thread_id = ?
         ORDER BY r.ordinal, a.attempt_ordinal, v.ordinal
@@ -593,10 +598,11 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
         WHERE thread_id = ? AND type = 'compaction' AND status = 'completed'
     """, (thread,))}
     turns = []
-    prior_inputs = {}
+    input_offsets = {}
+    acp_threads = set()
     restarts = _restart_inputs(db, thread)
     waiting = set()
-    for *fields, completed, run_status, attempt_status, reported, opening in rows:
+    for *fields, completed, run_status, attempt_status, reported, opening, provider, ordinal, current in rows:
         if not completed and not live:
             raise Pending("A T3 run is still active.")
         turn = Turn(*fields)
@@ -621,21 +627,28 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
                        failed_tools=sum(t.status == "failed" for t in commands), last_tool_at=latest)
         if not completed or any(not child.end for child in children) or turn.session in waiting:
             # Keep the verified owner for links and opt-outs. Never read an open turn or skip over it.
-            if turn.provider_turn and not (turn.driver in ("codex", "claudeAgent", "antigravity")
+            if turn.provider_turn and not (turn.session == current and turn.driver in ("codex", "claudeAgent", "antigravity")
                                            and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", turn.session or "")):
                 raise Pending("An active T3 turn has no verified provider session yet.")
             waiting.add(turn.session)
             turns.append(replace(turn, end=None, status=run_status))
             continue
-        if not (turn.driver and turn.session and turn.native_turn and turn.start and turn.end):
+        if not (turn.driver and current and turn.session and turn.native_turn and turn.start and turn.end):
             raise Unavailable("A T3 run has no complete native binding.")
         openings = {row[0] for row in attempts.values()}
         if turn.driver == "antigravity":
             # ACP records every delivery as USER_INPUT. T3 increments the ordinal only for new turns.
             prompt, inline = _turn_inputs(db, turn, openings)
-            prior = prior_inputs.get(turn.session, 0)
-            turn = replace(turn, opening_prompt=prompt, prior_inline_inputs=prior, inline_inputs=inline)
-            prior_inputs[turn.session] = prior + len(inline)
+            # A new ACP session starts a fresh log. The T3 ordinal continues across sessions.
+            if turn.session not in input_offsets and provider in acp_threads:
+                if not prompt:
+                    raise Unavailable("Antigravity has no opening prompt for the new session.")
+                input_offsets[turn.session] = 1 - ordinal
+            acp_threads.add(provider)
+            offset = input_offsets.get(turn.session, 0)
+            turn = replace(turn, opening_prompt=prompt, acp_input_offset=offset, inline_inputs=inline,
+                           previous_session=turn.session != current)
+            input_offsets[turn.session] = offset + len(inline)
         elif turn.driver == "claudeAgent" or turn.provider_turn in compactions:
             inline = _turn_inputs(db, turn, openings)[1] if turn.status in STOPPED else ()
             turn = replace(turn, opening_prompt=opening, inline_inputs=inline, compacted=turn.provider_turn in compactions)

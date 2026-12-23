@@ -201,6 +201,8 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - The adapter reads Codex rollouts, Claude project logs, and T3 Antigravity ACP logs. A provider can omit context, output, or precise times. A call with no end time can show the minimum duration of 1 ms.
 - Some collectors round a timestamp down by 1 ms when they convert nanoseconds to a floating-point number. For those timestamps, the exporter sends the next representable value within the same millisecond. This keeps adjacent calls in order.
 - Antigravity tool results have step numbers. The adapter uses those numbers to restore the order. A missing step or an unmatched result defers the export.
+- Antigravity can replace its native session in the same T3 thread. Keep the live checkpoint on the parent machine.
+  The watcher requires a previously verified binding for the old session. It checks the new session's opening prompt and starts a separate conversation.
 - The command uses Python 3.9 or later and SQLite with JSON support. T3 can change its local schema.
 - Sanitized capture can include prompts, instructions, definitions, and tool results. Environment rules can only see variables available to the exporter.
 - Metadata mode omits the text that Conversation View needs. The exporter can omit a text-only call if the provider supplies no token counts.

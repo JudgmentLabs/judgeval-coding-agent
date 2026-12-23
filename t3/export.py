@@ -18,13 +18,14 @@ from t3.store import STOPPED, Link, Tree, Turn, Unavailable, milliseconds
 class LivePage:
     """Limit new request data per machine. Finish the current turn even if it exceeds the budget."""
 
-    accepted: dict[str, bool] | None  # A preview needs only span identities.
+    accepted: dict[str, bool]
     refresh: frozenset[str] = frozenset()
+    preview: bool = False
     remaining: int = 64 * 1024 * 1024
 
 
-def turn_id(turn: Turn) -> str:
-    return spans._ident(32, turn.driver, turn.session, turn.native_turn)
+def binding(turn: Turn) -> str:
+    return spans._ident(32, "t3-binding", turn.thread, turn.run, turn.provider_turn, turn.driver, turn.session, turn.native_turn)
 
 
 def field(span: dict, name: str) -> str:
@@ -330,7 +331,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     index = {}
     result = {}
     logs = {}
-    preview = page is not None and page.accepted is None
+    preview = page is not None and page.preview
     # A resume moves the native task to the open turn. Earlier calls still belong to the closed turns.
     closed = {(t.driver, t.session) for t in turns if t.end}
     turns = [t for t in turns if (t.driver, t.session) in closed]
@@ -344,11 +345,14 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             continue
         native = replace(turn, agents=tuple(children[turn])) if turn in children else turn
         session_state = sessions[turn.driver, turn.session]
-        key = turn_id(turn)
-        previous = page.accepted.get(key) if page and page.accepted else None
+        key = binding(turn)
+        previous = page.accepted.get(key) if page else None
+        # A session switch overwrites the provider thread. Only a prior verified binding can select the old log.
+        if turn.previous_session and previous is None:
+            raise Unavailable("Use --live with the original checkpoint to verify the previous Antigravity binding.")
         deferred = page is not None and page.remaining <= 0 and previous is None
         summary = preview or deferred or (previous is not None and key not in page.refresh)
-        compact = summary and previous is not False
+        compact = preview or deferred or (summary and previous)
         events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
                                   links, session_state, compact=compact)
         compaction_usage = events[0].pop("compaction_usage", [])

@@ -190,7 +190,7 @@ def _select_page(groups: dict, swarm: store.Tree, preview: bool) -> tuple[dict, 
             continue
         root = export.trace_spans(groups[turn])[-1]
         machine = export.field(root, "agent.t3.environment_id")
-        accepted.setdefault(machine, {})[export.turn_id(turn)] = hint["exact"]
+        accepted.setdefault(machine, {})[export.binding(turn)] = hint["exact"]
     return accepted, more, waiting
 
 
@@ -242,7 +242,7 @@ def _read(db, project: str, root: str, source: store.Origin | None = None, *, li
 
 
 def _receipt(folder: Path, turn: store.Turn) -> Path:
-    return folder / export.turn_id(turn)
+    return folder / spans._ident(32, turn.driver, turn.session, turn.native_turn)
 
 
 def _reserve_revision(checkpoint: Path, saved: dict, group: list[dict], size: int) -> int:
@@ -282,7 +282,7 @@ def _fragments(home: Path, data: dict) -> dict:
         raise store.Unavailable("The remote exporter uses another Judgment project.")
     sources = {root: store.Origin(**source) for root, source in data["sources"].items()}
     live = data.get("live", False)
-    page = export.LivePage(None if data.get("summary") else data["accepted"], frozenset(data["refresh"])) if live else None
+    page = export.LivePage(data["accepted"], frozenset(data["refresh"]), data["summary"]) if live else None
     with contextlib.closing(store.connect(home)) as db:
         project = store.project_id(db, cwd)
         trees = {root: _read(db, project, root, source, live=live) for root, source in sources.items()}
@@ -361,7 +361,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
     summary = live and preview
 
     def accepted_turns(machine: str) -> dict:
-        if not live or preview or saved.get("policy") != policy:
+        if not live or saved.get("policy") != policy:
             return {}
         return saved.get("turns", {}).get(spans._ident(32, "t3-environment", machine), {})
 
@@ -399,7 +399,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
         sent = _sent_turns(receipts, policy)
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
-        page = export.LivePage(None if summary else accepted_turns(environment), frozenset(refresh)) if live else None
+        page = export.LivePage(accepted_turns(environment), frozenset(refresh), summary) if live else None
         groups, logs = export.build(home, cwd, session, tree.turns, tree.links + tree.outgoing,
                                     options, creds, user, environment if distributed or live else "",
                                     page=page)
@@ -425,16 +425,16 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
         active = bool(more or swarm.active_tasks or any(not t.end for t in swarm.turns))
         pending, unchanged = _new_receipts(groups, sent, policy, active, live)
         # A link update or late reply needs the original fields and redaction audit. Rebuild only those turns.
-        missing = {export.turn_id(t) for t in pending if t in sent and
+        missing = {export.binding(t) for t in pending if t in sent and
                    any(s.get("summaryOnly") and s["spanId"] not in unchanged for s in export.trace_spans(groups[t]))}
         if missing - refresh:
             refresh.update(missing)
             return 0, True
         if not pending:
-            if more and not waiting:
-                # A crash can leave receipts on disk before the index reaches the same page.
+            if live and not preview and not waiting and accepted and accepted != saved.get("turns"):
+                # A crash or a prior version can leave verified receipts without a matching index.
                 flush._private_write(checkpoint, json.dumps(dict(saved, turns=accepted, policy=policy)))
-            elif watched is not None:
+            if not more and watched is not None:
                 watched[root] = started, tuple(logs.values()), generation
             return 0, more and not waiting
         conversations = {
@@ -457,7 +457,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, live, r
             _send(folder, payload, creds)
             for turn, record in pending.items():
                 flush._private_write(receipts[turn], record)
-            # This index only saves memory and SSH traffic. The per-turn receipts still authorize every omission.
+            # The checkpoint keeps verified bindings. Only the per-turn receipts authorize omissions.
             flush._private_write(checkpoint, json.dumps(dict(revision=revision, turns=accepted, policy=policy)))
             if not more and watched is not None:
                 watched[root] = started, tuple(logs.values()), generation

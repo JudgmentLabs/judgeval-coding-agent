@@ -362,9 +362,9 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], session
     match = re.fullmatch(re.escape(turn.session) + r":turn:([1-9][0-9]*)", turn.native_turn)
     if not match:
         raise Unavailable("The Antigravity turn has no matching user step.")
-    offset = int(match[1]) - 1 + turn.prior_inline_inputs
+    offset = int(match[1]) - 1 + turn.acp_input_offset
     following = offset + 1 + len(turn.inline_inputs)
-    if following > len(inputs):
+    if offset < 0 or following > len(inputs):
         raise Unavailable("The Antigravity turn has no matching user step.")
     start = inputs[offset]
     end = inputs[following] if following < len(inputs) else len(rows)
