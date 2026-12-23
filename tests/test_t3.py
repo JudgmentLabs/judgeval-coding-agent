@@ -1620,6 +1620,31 @@ class T3Test(unittest.TestCase):
         ])
         return child
 
+    def test_live_antigravity_waits_for_the_turn_that_resumed_the_child(self):
+        child = self.resumed_antigravity_child()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='boss2'")
+        first = [notice("boss", "Count"), response("17")]
+        self.antigravity_log(child, first + [notice("boss", "Resume"), response("21")])
+        self.assertIn("model calls 3", self.trace("--live", thread="boss"))
+        self.assertIn("17", self.sink.text())
+        self.assertNotIn("Resume", self.sink.text())
+        self.assertIn("No new turns", self.trace("--live", thread="boss"))
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?, status='completed' WHERE run_id='boss2'", (END,))
+        self.assertIn("model calls 3", self.trace("--live", thread="boss"))
+        calls = [attrs(s) for s in self.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                 and attrs(s)["judgment.agent_id"] == child]
+        self.assertEqual(len(calls), 2)
+        self.assertIn("17", calls[0]["judgment.output"])
+        self.assertIn("Resume", calls[1]["judgment.input"])
+        self.assertIn("21", calls[1]["judgment.output"])
+
+    def test_live_antigravity_still_rejects_an_unmatched_child_request(self):
+        child = self.resumed_antigravity_child()
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL, status='running' WHERE run_id='boss2'")
+        self.antigravity_log(child, [notice("boss", "Count"), response("17"), notice("other", "Resume"), response("21")])
+        self.assertIn("unmatched child request", self.trace("--live", thread="boss", success=False))
+        self.assertFalse(self.sink.requests)
+
     def test_antigravity_child_can_resume_after_a_tool_request_without_a_result(self):
         child = self.resumed_antigravity_child()
         self.antigravity_log(child, [notice("boss", "Count"), response("", {"name": "run_command", "args": {}}),

@@ -62,7 +62,7 @@ class Session:
     compaction_span_id: str | None = None
     claude_stops: dict[str, int | None] = field(default_factory=dict)
     claude_agents: dict[str, NativeAgent] = field(default_factory=dict)
-    antigravity_steps: tuple[list[dict], list[int]] | None = None
+    antigravity_steps: tuple[list[dict], list[int], int] | None = None
     children: dict[str, antigravity.Child] = field(default_factory=dict)
     parent_delivery_ms: dict[int, int] = field(default_factory=dict)
     task_tools: dict = field(default_factory=dict)

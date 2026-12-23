@@ -11,7 +11,7 @@ from pathlib import Path
 from judgment_core import __version__, flush, redact, spans
 from judgment_core.assemble import turn_key
 from judgment_core.messages import text_message
-from t3 import providers
+from t3 import antigravity, providers
 from t3.store import STOPPED, Link, Tree, Turn, Unavailable, milliseconds
 
 
@@ -409,9 +409,9 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         result[turn] = built.payload
     if any(state.pending_tools for state in sessions.values()):
         raise Unavailable("The native log has no final response after a tool request yet.")
-    if any(child.requests for state in sessions.values() for child in state.children.values()):
-        raise Unavailable("Antigravity has an unmatched child request.")
     # ACP can identify a native child before T3 records its provider thread.
-    for state in sessions.values():
+    active = {t.session for t in turns if t.driver == "antigravity" and not t.end}
+    for (_, parent), state in sessions.items():
+        antigravity.check_deliveries(state, parent if parent in active else None)
         logs.update((child, task.path) for child, task in state.children.items())
     return result, logs

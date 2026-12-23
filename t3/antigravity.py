@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -298,6 +298,27 @@ def awaiting_reply(notices, end: str) -> bool:
     return any(ag._trusted_message(row) and not _at_close(milliseconds(row["created_at"]), milliseconds(end)) for row in notices)
 
 
+def check_deliveries(session, active_parent: str | None) -> None:
+    pending = Counter((child, req.sender, req.text) for child, task in session.children.items() for req in task.requests)
+    if not pending:
+        return
+    # An open turn can resume a child or start a relay between children. Defer only those exact sends.
+    if active_parent:
+        rows, _, end = session.antigravity_steps
+        sources = [(active_parent, rows[end:])]
+        sources.extend((child, req.steps.values()) for child, task in session.children.items() for req in task.requests)
+        for sender, steps in sources:
+            for step in steps:
+                if (step.get("type"), step.get("source")) != ("PLANNER_RESPONSE", "MODEL"):
+                    continue
+                for call in step.get("tool_calls") or []:
+                    args = call.get("args")
+                    if call.get("name") == "send_message" and isinstance(args, dict) and isinstance(args.get("Recipient"), str):
+                        pending[args["Recipient"], sender, str(args.get("Message", "")).rstrip()] -= 1
+    if any(count > 0 for count in pending.values()):
+        raise Unavailable("Antigravity has an unmatched child request.")
+
+
 def _messages_before(rows, index, policy):
     texts = [row["content"] for row in _notices_before(rows, index) if ag._trusted_message(row)]
     return [ag._task_message(text, policy)[0] for text in texts] if policy else texts
@@ -324,8 +345,8 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], session
     if session.antigravity_steps is None:
         rows = list(_steps(path).values())
         inputs = [i for i, row in enumerate(rows) if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT"]
-        session.antigravity_steps = rows, inputs
-    rows, inputs = session.antigravity_steps
+    else:
+        rows, inputs, _ = session.antigravity_steps
     match = re.fullmatch(re.escape(turn.session) + r":turn:([1-9][0-9]*)", turn.native_turn)
     if not match:
         raise Unavailable("The Antigravity turn has no matching user step.")
@@ -335,6 +356,7 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], session
         raise Unavailable("The Antigravity turn has no matching user step.")
     start = inputs[offset]
     end = inputs[following] if following < len(inputs) else len(rows)
+    session.antigravity_steps = rows, inputs, end
     inline = [rows[i] for i in inputs[offset + 1:following]]
     if any(not marker or marker not in row["content"] for marker, row in zip(turn.inline_inputs, inline)):
         raise Unavailable("Antigravity could not verify an in-turn delivery.")
