@@ -307,7 +307,10 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree
             raise store.Unavailable("The T3 send has no message ID.")
         if link.environment and link.environment != machines[link.child]:
             raise store.Unavailable("The T3 send refers to the wrong environment.")
-        sender = by_turn[link.provider_turn].thread
+        source = by_turn.get(link.provider_turn)
+        sender = source.thread if source else link.sender_thread
+        if sender not in machines or (link.sender_thread and link.sender_thread != sender):
+            raise store.Unavailable("T3 could not verify the sender thread.")
         key = (link.child, link.message, sender, machines[sender])
         targets = messages.get(key, [])
         if link.attachments and not link.task and len(targets) == 1:

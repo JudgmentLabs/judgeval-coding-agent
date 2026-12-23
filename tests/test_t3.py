@@ -765,6 +765,15 @@ class T3Test(unittest.TestCase):
         self.trace()
         self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
 
+    def test_a_canceled_send_needs_no_provider_turn(self):
+        self.steer_review("main")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='cancelled' "
+                        "WHERE json_extract(payload_json,'$.messageId')='note'")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET provider_turn_id=NULL "
+                        "WHERE json_extract(payload_json,'$.output.messageId')='note'")
+        self.assertIn("model calls 3", self.trace("--live"))
+        self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
+
     def requeue_correction(self, sender="main"):
         self.steer_peer_task(sender)
         self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)

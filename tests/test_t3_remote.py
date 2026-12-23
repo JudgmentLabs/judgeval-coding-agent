@@ -889,17 +889,32 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "next", "next"])
         self.check_late_delivery()
 
-    def test_a_send_waits_for_its_provider_turn_before_remote_collection(self):
+    def test_an_unbound_send_outside_the_swarm_cannot_delay_a_remote_worker(self):
+        self.set_run(self.mac, "main1", "running")
+        self.mac.add("turn_items", "main", "main1", None, "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send",
+            "output": {"threadId": "outside", "messageId": "note", "runId": "outside1", "delivery": "started"},
+        }))
+        self.assertIn("model calls 2", self.trace("--live"))
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["conversations"]["review"]["accepted"], 2)
+        self.assertEqual(report["awaiting_sender"], 0)
+        self.assertEqual(report["awaiting_link"], 0)
+
+    def test_an_unbound_send_holds_only_the_remote_recipient_turn(self):
         self.resume("main")
         self.send("main", delivery="started")
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id=NULL
                                 WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
-        self.assertIn("provider turn", self.trace("--live", success=False))
-        self.assertFalse(self.request.exists())
+        self.assertIn("provider turn", self.trace(success=False))
         self.assertFalse(self.mac.sink.requests)
-        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id='main1'
-                                WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
-        self.trace("--live")
+        self.assertIn("model calls 3", self.trace("--live"))
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["awaiting_sender"], 1)
+        self.assertEqual(report["conversations"]["review"]["accepted"], 2)
+        # A retry can leave both the unbound record and the verified receipt for the same message.
+        self.send("main", delivery="started")
+        self.assertIn("model calls 2", self.trace("--live"))
         self.check_late_delivery()
 
     def test_live_can_add_a_link_to_a_turn_from_a_standard_export(self):
@@ -1464,6 +1479,8 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
 
     def test_cancelled_peer_queue_has_no_task_or_message(self):
         self.send("main", delivery="queued")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id=NULL
+                                WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
         self.dev.add("runs", "review", "review2", 2, END, "cancelled", json.dumps({"userMessageId": "follow"}))
         self.trace()
         spans = self.mac.sink.spans()

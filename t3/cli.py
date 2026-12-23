@@ -235,7 +235,7 @@ def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unv
     for link, recipients, arrival in export.deliveries(swarm):
         if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
-        if link.awaiting_task or link.provider_turn in unknown or export.delivery_id(link) in unverified:
+        if not link.provider_turn or link.awaiting_task or link.provider_turn in unknown or export.delivery_id(link) in unverified:
             if not link.message:
                 launches.add(link.child)
             elif link.transport != "steered":
@@ -543,6 +543,8 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
 
     if not live and any(link.awaiting_task for link in swarm.links):
         raise store.Unavailable("T3 has not confirmed the run for the attachment task.")
+    if not live and any(link.message and not link.provider_turn for link in swarm.links):
+        raise store.Pending("T3 has not assigned the send to a provider turn yet.")
 
     # SSH can take time. Keep the upload lock free and check ownership again after collection.
     with contextlib.nullcontext() if preview else _lock(folder):

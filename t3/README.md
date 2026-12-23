@@ -109,6 +109,8 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   End that turn before you ask the coordinator to check those replies.
 - If the coordinator is the only possible sender, the watcher can publish the worker before it identifies the source turn.
   `awaiting_link` counts deliveries that still need that turn. Collect the result of each pending Codex script with `wait`.
+  If T3 has not assigned the send to a provider turn, wait for that assignment. Do not repeat the send.
+  A canceled send or a send outside the swarm needs no delivery link.
   Check that `awaiting_link` and `awaiting_sender` both reach zero before you close the swarm.
 - The watcher sends a large backlog in pages of complete turns. Each machine can start another turn until its page reaches 64 MiB of input.
   A single turn can exceed this target. The watcher stores repeated input once and restores the full request for each upload.

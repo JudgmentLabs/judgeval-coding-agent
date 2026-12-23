@@ -87,7 +87,7 @@ class Turn:
 
 @dataclass(frozen=True)
 class Link:
-    provider_turn: str
+    provider_turn: str | None
     task: str
     child: str
     status: str | None
@@ -107,6 +107,7 @@ class Link:
     awaiting_task: bool = False
     native_sender: str | None = None
     native_turn: str | None = None
+    sender_thread: str | None = None
 
     def matches_receipt(self, name: str, result: dict) -> bool:
         if self.message:
@@ -469,9 +470,9 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
         provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
     stopped = [row for row in stopped if row[:2] not in provider_runs]
     for thread in sorted(calls):
+        # Prefer a bound receipt if a duplicate of the same message still lacks its turn.
+        calls[thread].sort(key=lambda row: ((thread, row[0]) not in sources, row[2] or ""))
         for turn, call, start, end, name, result, environment, native_sender, native_turn in calls[thread]:
-            if (thread, turn) not in sources:
-                raise Pending("T3 has not assigned the command to a provider turn yet.")
             task = result.get("taskId")
             # A host span represents the tool call. Its task can last much longer.
             tool_times = {"start": start, "end": end} if start and end else {}
@@ -497,6 +498,8 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 identity = (thread, task, launch.child, launch.child_run)
                 if identity in seen:
                     continue
+                if (thread, turn) not in sources:
+                    raise Pending("T3 has not assigned the launch to a provider turn yet.")
                 if turn != link.provider_turn:
                     raise Unavailable("The T3 launch does not match the provider turn.")
                 seen.add(identity)
@@ -517,7 +520,10 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
             if identity in seen:
                 continue
             seen.add(identity)
-            sent = Link(turn, task or "", child, "completed", None, start, end, child_run=run, call_id=call,
+            # The recipient can identify a canceled send before T3 binds the sender's provider turn.
+            source = turn if (thread, turn) in sources else None
+            sent = Link(source, task or "", child, "completed", None, start, end, child_run=run, call_id=call,
+                        sender_thread=thread,
                         native_sender=native_sender, native_turn=native_turn,
                         message=message, transport=result.get("delivery"), attachments=name == "t3_thread_send_attachments")
             if child not in calls:
@@ -555,7 +561,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                                         start=start or owner.start, end=end or owner.end)
             if confirmed:
                 links.append(confirmed)
-            elif sent.call_id:
+            elif sent.call_id and sent.provider_turn:
                 # Canceling an unread message does not remove the tool call from the sender's history.
                 links.append(replace(sent, child_run=None))
     # T3 can record a follow-up task under the original parent without a matching tool.
@@ -890,7 +896,6 @@ def tree(db: sqlite3.Connection, project: str, root: str, source: Origin | None 
         calls[thread], rejected = _t3_calls(db, thread)
         current = _turns(db, thread, agents, rejected, stopped, live)
         calls[thread].extend(_native_calls(db, current, tasks))
-        calls[thread].sort(key=lambda row: row[2] or "")
         if source and thread == root:
             launch_run, status = _remote_launch(db, root, source, current)
             if not current and status in STOPPED:

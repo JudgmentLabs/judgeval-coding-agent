@@ -463,6 +463,9 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
     tasks = {}
     openings = set()
     for link, children, arrival in deliveries(tree):
+        if link.message and not link.provider_turn:
+            pending_links += 1
+            continue
         parent = by_turn.get(link.provider_turn)
         if not parent or (link.message and not arrival and link.status not in STOPPED and link.received_run):
             raise Unavailable("T3 could not verify both ends of a link.")
