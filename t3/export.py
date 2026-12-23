@@ -35,6 +35,16 @@ def binding(turn: Turn) -> str:
     return spans._ident(32, "t3-binding", turn.thread, turn.run, turn.provider_turn, turn.driver, turn.session, turn.native_turn)
 
 
+def unverified_sessions(turns: list[Turn], verified: frozenset[str], page: LivePage | None) -> list[Turn]:
+    # A session switch overwrites the provider thread. A later turn can finish between two checks.
+    # Verify the first turn of each old log. The ACP reader still checks each turn number and prompt.
+    first = {}
+    for turn in turns:
+        if turn.previous_session:
+            first.setdefault((turn.thread, turn.session), turn)
+    return [t for t in first.values() if binding(t) not in verified and (not page or binding(t) not in page.accepted)]
+
+
 def primary_delivery(turn: Turn, key: str) -> str:
     return spans._ident(32, "t3-primary", turn.thread, turn.session, turn.provider_turn, key)
 
@@ -334,7 +344,7 @@ def delivery_id(link: Link) -> str:
 
 
 def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None, owner: str,
-          deferred: list[dict], previous: dict) -> None:
+          deferred: list[dict], previous: dict | None) -> None:
     task = spans._ident(32, "t3-task", link.task) if link.task else None
     message = spans._ident(32, "t3-message", link.message) if link.message else None
     source_turn = parent or deferred
@@ -354,7 +364,9 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
         # One wrapper can run multiple commands. Keep a separate host span for each delivery.
         if field(source_turn[-1], "agent.harness") == "codex" and field(invocation, "gen_ai.tool.name") in ("exec", "wait"):
             invocation = None
-    if previous and spans._ident(16, source_turn[-1]["traceId"], name, message or task) in previous:
+    # A policy-only receipt cannot tell us if the original tool ID was strong.
+    # Use the same host ID for either case. The migration clears any old link on the tool.
+    if previous is not None and (not previous or spans._ident(16, source_turn[-1]["traceId"], name, message or task) in previous):
         invocation = None
     if not invocation and parent and link.end:
         outcome = link.transport if arrival and link.transport else link.status
@@ -482,7 +494,7 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
             parent = issuer
             link = replace(link, call_id=call, native_sender=agent)
         _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival),
-              parent.session, deferred.get(parent, []), sent.get(parent, {}))
+              parent.session, deferred.get(parent, []), sent.get(parent))
     for turn, group in groups.items():
         # Previews and uploads must both account for the spans in the last accepted graph.
         if previous := sent.get(turn):
@@ -670,6 +682,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
           page: LivePage | None = None, verified: frozenset[str] = frozenset(),
           published: frozenset[str] = frozenset()) -> tuple[dict[Turn, dict], dict[str, Path]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
+    if unverified_sessions(turns, verified, page):
+        raise Unavailable("Use the original receipt or checkpoint to verify the previous Antigravity binding.")
     trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
     rules = redact.ruleset(config)
@@ -707,9 +721,6 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         session_state = sessions[turn.driver, turn.session]
         key = binding(turn)
         previous = page.accepted.get(key) if page else None
-        # A session switch overwrites the provider thread. Only a prior verified binding can select the old log.
-        if turn.previous_session and previous is None and (not page or key not in verified):
-            raise Unavailable("Use --live with the original receipt or checkpoint to verify the previous Antigravity binding.")
         deferred = page is not None and previous is None and (page.remaining <= 0 or key in page.held)
         summary = preview or deferred or (previous is not None and key not in page.refresh)
         compact = preview or deferred or (summary and previous)

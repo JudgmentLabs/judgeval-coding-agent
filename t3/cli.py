@@ -175,6 +175,9 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
         ids = {s["spanId"] for s in group}
         # Earlier releases kept only the policy and, for Antigravity, the span IDs.
         legacy = previous is not None and not any(previous.values())
+        # A policy-only receipt does not identify the original source tool. Clear its link on the first host update.
+        migrate_tools = previous == {} and any(export.field(s, "judgment.link.target_span_id")
+                                               or export.field(s, "agent.t3.task_status") for s in group)
         versions = {}
         for span in group:
             key = span["spanId"]
@@ -186,15 +189,17 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
                 continue
             version = export.link_version(span) if kind in ("tool", "span", "agent") else ""
             versions[key] = version
+            if previous and kind == "agent" and ids != previous.keys():
+                continue
             if legacy and (not previous or key in previous):
-                # Refresh both ends of a delivery once. Never upload the old model calls again.
-                if not export.field(span, "judgment.link.source_span_id") and not export.field(span, "judgment.link.target_span_id"):
-                    unchanged.add(key)
+                # Save the sender even when only the incoming message identifies it.
+                if (export.field(span, "judgment.link.source_span_id") or export.field(span, "judgment.link.target_span_id")
+                        or export.field(span, "agent.t3.sender_agent_id") or (migrate_tools and kind in ("tool", "span"))):
+                    continue
+                unchanged.add(key)
                 continue
             if previous and key in previous:
                 if previous[key] and previous[key].removesuffix(":partial") != version:
-                    continue
-                if kind == "agent" and ids != previous.keys():
                     continue
                 unchanged.add(key)
         if legacy and ids <= unchanged:
@@ -220,6 +225,8 @@ def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unv
     # A native helper can own the launch or send. The stored model call cannot change its parent later.
     senders = _possible_helper_senders(swarm)
     unknown = {t.provider_turn for t in swarm.turns if not t.end and t.thread in senders and t.provider_turn}
+    # T3 can deliver a message before it binds the new sender session to a provider turn.
+    senders.update(t.thread for t in swarm.turns if not t.provider_turn)
     # An incoming message identifies a thread. After a session change, only the send identifies its conversation.
     senders.update(thread for thread, sessions in export.sender_sessions(swarm).items() if len(sessions) > 1)
     openings = set()
@@ -398,16 +405,10 @@ def _fragments(home: Path, data: dict) -> dict:
         sessions = store.session_ids(turns)
         _check_sessions(cwd, turns, options, sessions)
         verified = frozenset(data.get("verified", ()))
-        if page:
-            # The coordinator holds the original receipts. Request proof before opening an old ACP transcript.
-            missing = []
-            for turn in turns:
-                if turn.previous_session:
-                    key = export.binding(turn)
-                    if key not in verified and key not in page.accepted:
-                        missing.append((key, _receipt(folder, turn).name))
-            if missing:
-                return {"previousReceipts": missing}
+        # The coordinator holds the original receipts. Request proof before opening an old ACP transcript.
+        missing = export.unverified_sessions(turns, verified, page)
+        if missing:
+            return {"previousReceipts": [(export.binding(t), _receipt(folder, t).name) for t in missing]}
         result = {}
         for root, tree in trees.items():
             groups, logs = export.build(home, cwd, data["session"], tree.turns, tree.links + tree.outgoing,
@@ -521,7 +522,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
                 raise store.Unavailable("A T3 child belongs to an environment without a --remote entry.")
 
             reply = request()
-            if page and isinstance(reply.get("previousReceipts"), list):
+            if isinstance(reply.get("previousReceipts"), list):
                 bindings, published = _previous_receipts(folder, policy, reply["previousReceipts"])
                 restored.setdefault(target, set()).update(published)
                 data.update(verified=sorted(bindings.union(data["verified"])), published=sorted(restored[target]))
@@ -607,7 +608,9 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
                 return None, True
         unverified = {key for body in groups.values()
                       for key, match in export.trace_spans(body)[-1].get("nativeReceipts", {}).items() if match is None}
-        if unverified and not live:
+        # A canceled or out-of-tree send has no delivery to attribute.
+        if not live and any(export.delivery_id(link) in unverified for link in swarm.links
+                            if not link.message or link.received_run):
             raise store.Unavailable("T3 cannot confirm which native helper issued this request.")
         accepted, deferred, more, waiting = _select_page(groups, swarm, sent, summary, unverified) if live else ({}, {}, False, set())
         pending_links = export.connect(groups, swarm, deferred, sent)

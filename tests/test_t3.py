@@ -752,6 +752,19 @@ class T3Test(unittest.TestCase):
         self.trace()
         self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
 
+    def test_a_canceled_send_does_not_need_a_codex_helper_receipt(self):
+        self.steer_review("main")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='cancelled' "
+                        "WHERE json_extract(payload_json,'$.messageId')='note'")
+        log, rows = self.codex_child("helper", "main", "main", "main1", ["t1"])
+        rows[3:4] = [
+            dict(rows[3], payload={"type": "custom_tool_call", "name": "exec", "call_id": "script", "input": "run()"}),
+            dict(rows[3], payload={"type": "custom_tool_call_output", "call_id": "script", "output": "Done"}),
+        ]
+        write_log(log, rows)
+        self.trace()
+        self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
+
     def requeue_correction(self, sender="main"):
         self.steer_peer_task(sender)
         self.turn("counter", "antigravity", "counter:turn:3", ordinal=3)
@@ -1234,6 +1247,19 @@ class T3Test(unittest.TestCase):
     def test_antigravity_late_reply_after_a_receipt_adds_only_the_new_call(self):
         self.check_late_antigravity_reply(iso(START + 1000), iso(START + 7000), iso(START + 8000))
 
+    def test_a_late_reply_before_an_upgrade_updates_the_antigravity_turn(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        log = self.antigravity_log("planner", [request("Count"), response("17")])
+        self.trace(thread="planner")
+        self.use_legacy_planner_receipt()
+        append_steps(log, iso(START + 7000), notice("system", "Add four"), response("21"))
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+        first, updated = agents(self.sink.spans())
+        self.assertEqual(updated["spanId"], first["spanId"])
+        self.assertGreater(int(updated["endTimeUnixNano"]), int(first["endTimeUnixNano"]))
+        self.assertIn("21", attrs(updated)["judgment.output"])
+
     def test_the_watcher_rechecks_a_late_antigravity_reply_with_an_unchanged_file_time(self):
         self.thread("planner", "antigravity")
         self.turn("planner", "antigravity", "planner:turn:1")
@@ -1285,6 +1311,22 @@ class T3Test(unittest.TestCase):
         self.switch_antigravity_session()
         self.assertIn("binding", self.trace("--live", thread="planner", success=False))
         self.assertFalse(self.sink.requests)
+
+    def test_a_session_change_can_follow_a_missed_antigravity_turn(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        steps = [request("Original plan"), response("17")]
+        self.antigravity_log("planner", steps)
+        self.trace(thread="planner")
+        self.turn("planner", "antigravity", "planner:turn:2", ordinal=2)
+        self.antigravity_log("planner", steps + [request("Refine"), response("19")])
+        self.switch_antigravity_session(ordinal=3)
+        self.assertIn("model calls 2", self.trace(thread="planner"))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c["gen_ai.conversation.id"] for c in calls], ["planner", "planner", "next"])
+        self.assertIn("Original plan", calls[1]["judgment.input"])
+        self.assertNotIn("Original plan", calls[2]["judgment.input"])
 
     def test_an_upgrade_after_an_antigravity_session_change_uses_the_original_receipt(self):
         self.thread("planner", "antigravity")

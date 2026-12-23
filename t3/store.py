@@ -463,12 +463,15 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
     seen = set()
     matched_tasks = set()
     delegated = {task.child for task in tasks.values()}
+    sources = {(t.thread, t.provider_turn) for t in turns if t.provider_turn}
     provider_runs = {}
     for turn in turns:
         provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
     stopped = [row for row in stopped if row[:2] not in provider_runs]
     for thread in sorted(calls):
         for turn, call, start, end, name, result, environment, native_sender, native_turn in calls[thread]:
+            if (thread, turn) not in sources:
+                raise Pending("T3 has not assigned the command to a provider turn yet.")
             task = result.get("taskId")
             # A host span represents the tool call. Its task can last much longer.
             tool_times = {"start": start, "end": end} if start and end else {}

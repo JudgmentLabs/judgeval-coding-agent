@@ -797,7 +797,11 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.dev.antigravity_log("planner", [local.request("Initial plan"), local.response("17")])
         self.trace()
         self.mac.use_legacy_planner_receipt()
-        self.dev.switch_antigravity_session()
+        # The second turn finished between the last export and the session change.
+        self.dev.turn("planner", "antigravity", "planner:turn:2", ordinal=2)
+        self.dev.antigravity_log("planner", [local.request("Initial plan"), local.response("17"),
+                                            local.request("Refine"), local.response("19")])
+        self.dev.switch_antigravity_session(ordinal=3)
         receipt = self.mac.box.state / "t3" / cli.spans._ident(32, "antigravity", "planner", "planner:turn:1")
         data = receipt.read_text()
         receipt.unlink()
@@ -806,10 +810,11 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         receipt.write_text("other\n" + data.partition("\n")[2])
         self.assertIn("another T3 session", self.trace("--live", success=False))
         receipt.write_text(data)
-        self.assertIn("model calls 1", self.trace("--live"))
+        self.assertIn("model calls 2", self.trace("--live"))
         self.assertIn("No new turns", self.trace("--live"))
         calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "gemini-4-carbon-high"]
-        self.assertEqual([c["gen_ai.conversation.id"] for c in calls], ["planner", "next"])
+        self.assertEqual([c["gen_ai.conversation.id"] for c in calls], ["planner", "planner", "next"])
+        self.assertIn("Refine", calls[1]["judgment.input"])
         self.assertNotIn("Initial plan", calls[-1]["judgment.input"])
 
     def test_a_remote_binding_request_cannot_read_an_arbitrary_local_path(self):
@@ -825,7 +830,7 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         with self.assertRaisesRegex(store.Unavailable, "symbolic link"):
             cli._previous_receipts(folder, "policy", [(key, link.name)])
 
-    def test_a_late_antigravity_reply_keeps_its_sender_after_a_coordinator_session_change(self):
+    def worker_with_incoming_message(self):
         self.mac.thread("worker", "antigravity", "main")
         self.mac.launch("main", "worker", "worker-launch")
         self.mac.turn("worker", "antigravity", "worker:turn:1")
@@ -833,10 +838,11 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.mac.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','note') WHERE run_id='worker2'")
         self.mac.add("turn_items", "worker", "worker2", None, "user_message", None, "completed",
                      '{"messageId":"note","senderThreadId":"main","inputIntent":"turn_start","text":"Add four"}')
-        log = self.mac.antigravity_log("worker", [
+        return self.mac.antigravity_log("worker", [
             local.request("Count"), local.response("17"), local.request("Add four"), local.response("21"),
         ])
-        self.trace("--live")
+
+    def check_late_reply_sender(self, log):
         self.new_coordinator_session()
         local.append_steps(log, iso(START + 7000), local.notice("system", "Check again"), local.response("Confirmed"))
         self.assertIn("model calls 2", self.trace("--live"))
@@ -845,14 +851,35 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual([s.get("agent.t3.sender_agent_id") for s in calls], [None, "main", "main"])
         self.assertEqual(worker[-1]["agent.t3.sender_agent_id"], "main")
 
+    def test_a_late_antigravity_reply_keeps_its_sender_after_a_coordinator_session_change(self):
+        log = self.worker_with_incoming_message()
+        self.trace("--live")
+        self.check_late_reply_sender(log)
+
+    def test_an_upgrade_saves_the_sender_before_a_late_antigravity_reply(self):
+        log = self.worker_with_incoming_message()
+        self.trace()
+        receipt = self.mac.box.state / "t3" / cli.spans._ident(32, "antigravity", "worker", "worker:turn:2")
+        receipt.write_text("\n".join(line.partition(":")[0] for line in receipt.read_text().splitlines()))
+        self.trace("--live")
+        self.check_late_reply_sender(log)
+
     def test_a_late_send_after_a_session_change_identifies_the_sender_on_each_call(self):
+        def check_wait():
+            self.trace("--live")
+            report = json.loads(self.trace("--live", "--dry-run"))
+            self.assertEqual(report["awaiting_sender"], 1)
+            self.assertEqual(report["conversations"]["review"]["accepted"], 2)
+
         self.new_coordinator_session()
         self.set_run(self.mac, "main2", "running")
         self.resume("main")
-        self.trace("--live")
-        report = json.loads(self.trace("--live", "--dry-run"))
-        self.assertEqual(report["awaiting_sender"], 1)
-        self.assertEqual(report["conversations"]["review"]["accepted"], 2)
+        # The worker can finish before the new session has a provider turn.
+        turn = self.mac.db.execute(f"SELECT * FROM {PREFIX}provider_turns WHERE provider_turn_id='main2'").fetchone()
+        self.mac.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE provider_turn_id='main2'")
+        check_wait()
+        self.mac.add("provider_turns", *turn)
+        check_wait()
         self.send("main", delivery="started")
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id='main2',run_id='main2'
                                 WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
@@ -862,6 +889,19 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "next", "next"])
         self.check_late_delivery()
 
+    def test_a_send_waits_for_its_provider_turn_before_remote_collection(self):
+        self.resume("main")
+        self.send("main", delivery="started")
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id=NULL
+                                WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
+        self.assertIn("provider turn", self.trace("--live", success=False))
+        self.assertFalse(self.request.exists())
+        self.assertFalse(self.mac.sink.requests)
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id='main1'
+                                WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
+        self.trace("--live")
+        self.check_late_delivery()
+
     def test_live_can_add_a_link_to_a_turn_from_a_standard_export(self):
         self.assertIn("model calls 3", self.trace())
         self.follow_up()
@@ -869,13 +909,36 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("model calls 2", self.trace("--live"))
         self.check_late_delivery()
 
-    def test_a_new_delivery_can_link_to_an_older_receipt_without_span_ids(self):
-        self.trace()
+    def use_policy_receipts(self):
         for path in (self.mac.box.state / "t3").iterdir():
             if path.is_file() and len(path.name) == 32:
                 path.write_text(path.read_text().splitlines()[0])
+
+    def check_upgraded_launch(self):
+        report = json.loads(self.trace("--live", "--dry-run"))
         self.assertIn("model calls 0", self.trace("--live"))
         self.assertIn("No new turns", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.mac.sink.spans()}
+        self.assertEqual(report["spans"], len(latest))
+        source, = [s for s in latest.values() if attrs(s).get("judgment.link.target_span_id")]
+        target = latest[attrs(source)["judgment.link.target_span_id"]]
+        self.assertEqual(attrs(target)["judgment.link.source_span_id"], source["spanId"])
+        return source
+
+    def test_a_stronger_tool_id_cannot_duplicate_a_launch_after_an_upgrade(self):
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak') "
+                            "WHERE type='dynamic_tool'")
+        self.trace()
+        original, = [s for s in self.mac.sink.spans() if s["name"] == "T3 delegation"]
+        self.use_policy_receipts()
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong') "
+                            "WHERE type='dynamic_tool'")
+        self.assertEqual(self.check_upgraded_launch()["spanId"], original["spanId"])
+
+    def test_a_new_delivery_can_link_to_an_older_receipt_without_span_ids(self):
+        self.trace()
+        self.use_policy_receipts()
+        self.check_upgraded_launch()
         self.follow_up()
         self.resume("main")
         self.assertIn("model calls 2", self.trace("--live"))
@@ -1242,6 +1305,11 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         launch, = [attrs(s) for s in spans if s["name"] == "delegate_task"]
         self.assertEqual(launch["agent.t3.task_status"], "cancelled")
         self.assertNotIn("judgment.link.target_span_id", launch)
+        self.use_policy_receipts()
+        self.trace("--live")
+        latest = {s["spanId"]: s for s in self.mac.sink.spans()}
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["spans"], len(latest))
+        self.assertEqual(sum(attrs(s).get("agent.t3.task_status") == "cancelled" for s in latest.values()), 1)
 
     def send(self, sender, **receipt):
         self.mac.add("turn_items", sender, sender + "1", sender + "1", "dynamic_tool", None, "completed", json.dumps({

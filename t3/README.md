@@ -103,6 +103,7 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   Later turns in that conversation also wait. The preview reports the number of affected turns in `awaiting_sender`.
   Check `held_turns` for the affected machine, thread and run.
   This count includes attachment deliveries that still need a task ID or a run ID.
+  A recipient can also wait for T3 to identify the sender's new session.
   Other workers can still export. A message inside a turn can appear before the watcher can verify the sender.
   Antigravity can start a helper before T3 records its task. Its recipients wait until the sender closes the turn.
   End that turn before you ask the coordinator to check those replies.
@@ -152,12 +153,12 @@ Check large spans before the next task. The exporter does not shorten a recorded
 Keep the checkpoint, revisions and receipts together. The exporter saves Antigravity session bindings and the last update number.
 If T3 supplies a tool ID after export, later requests keep the original Antigravity step ID.
 The watcher rechecks idle Antigravity logs once a minute to detect late replies with unchanged file timestamps.
-Only a receipt confirms that the collector accepted the upload. Use `--live` to resume with an earlier session.
-After an upgrade, run one live export before the next Antigravity session change when possible.
-If the session already changed, keep the original receipt directory on the coordinator and use `--live`.
-The coordinator checks each previous turn against the same root, destination and capture policy before the worker opens its old log.
-If the receipt and checkpoint are both missing, restore the original state from a backup.
-The exporter cannot verify an earlier session from the current session ID alone.
+Only a receipt confirms that the collector accepted the upload.
+After an upgrade, run one live export before a sender changes sessions. This preserves the sender of a message without a send record.
+The watcher can recover missed Antigravity turns after a session change.
+It first checks the old session's initial turn against a receipt or checkpoint for the same root, destination and capture policy.
+It then checks the turn numbers and available prompts in that log.
+If you lost the state, restore it from a backup. If the watcher never saw the old session, it cannot verify that log.
 
 ## Select an existing thread
 
@@ -286,6 +287,7 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - The exporter splits a batch if Judgment returns HTTP 413. If one span still exceeds the limit, the watcher stops exports for that thread. Other threads continue. Check the request size before you retry with `--thread`.
 - If the collector reports rejected spans with HTTP 200, the watcher stops that thread without new receipts. Check the stored span IDs before you retry.
 - A receipt prevents a second upload of the same call. A late reply updates the agent and T3 root spans. The first sanitized user label stays with the session.
-- Earlier receipts can lack link versions. The first export after an upgrade can refresh linked spans and the root once.
+- Older Codex and Claude receipts can lack span IDs. The first export after an upgrade puts each delivery link on a T3 span.
+  It updates tool spans in the affected turns to clear old links. It also updates the recipients and the root.
   It does not upload previous model calls again. Compare the stored IDs with the preview.
 - A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.
