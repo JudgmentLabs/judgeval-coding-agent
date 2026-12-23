@@ -206,9 +206,11 @@ def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]
         pending = None
         if name == "wait" and isinstance(args, dict):
             pending = cells.pop((turn.session, agent, str(args.get("cell_id"))), None)
+        # The T3 command can run between the native request and result. Prefer exact T3 times.
+        start, end = event.get("native_interval", (event["ts"], event["ts"]))
         command = pending or _Command(turn.provider_turn, name, event.get("tool_call_id"), agent,
-                                      event.get("start_ts", event["ts"]), None, [])
-        command.end = event.get("end_ts", event["ts"])
+                                      event.get("start_ts", start), None, [])
+        command.end = event.get("end_ts", end)
         if wrapped:
             cell = running_cell(output) if isinstance(output, str) else None
             if cell:
@@ -352,7 +354,8 @@ def _steered_message(link: Link, arrival: list[dict]) -> dict:
 
 
 def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None, owner: str,
-          deferred: list[dict], previous: dict | None) -> None:
+          deferred: list[dict], previous: dict | None) -> list[dict]:
+    """Connect a delivery. Return the source spans that can change the link to a peer turn."""
     task = spans._ident(32, "t3-task", link.task) if link.task else None
     message = spans._ident(32, "t3-message", link.message) if link.message else None
     source_turn = parent or deferred
@@ -395,7 +398,7 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
     if not arrival:
         if invocation:
             invocation["attributes"].extend(spans._attrs([("agent.t3.task_id", task), ("agent.t3.task_status", link.status)]))
-        return
+        return []
     target = arrival[-1]
     if link.transport == "steered":
         target = _steered_message(link, arrival)
@@ -421,6 +424,9 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
             recipient["attributes"].extend(spans._attrs([
                 ("agent.t3.message_id", message), ("agent.t3.sender_agent_id", sender),
             ]))
+        if invocation and link.transport != "steered":
+            return [invocation, *matches]
+    return []
 
 
 def deliveries(tree: Tree) -> Iterator[tuple[Link, list[Turn], Turn | None]]:
@@ -429,6 +435,9 @@ def deliveries(tree: Tree) -> Iterator[tuple[Link, list[Turn], Turn | None]]:
     for turn in tree.turns:
         by_thread[turn.thread].append(turn)
     for link in tree.links:
+        if link.awaiting_recipient:
+            yield link, [], None
+            continue
         children = by_thread[link.child]
         run = link.received_run or link.child_run
         if link.message:
@@ -474,8 +483,9 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
     sessions = sender_sessions(tree)
     tasks = {}
     openings = set()
+    peer_sources = {}
     for link, children, arrival in deliveries(tree):
-        if link.message and not link.provider_turn:
+        if link.message and (not link.provider_turn or link.awaiting_recipient):
             pending_links += 1
             continue
         parent = by_turn.get(link.provider_turn)
@@ -509,8 +519,9 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
                 elif any(child in sent for child in children):
                     # Older exporters could accept a child before they identified its parent or sender.
                     pending_links += 1
-                    if arrival in groups:
-                        groups[arrival][-1]["pendingSource"] = True
+                    for child in children:
+                        if child in sent and child in groups:
+                            groups[child][-1]["pendingSource"] = True
                 continue
             provider_turn, call, agent = verified[key]
             if provider_turn is None:
@@ -525,8 +536,10 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
                 previous = sent.get(issuer)
             parent = issuer
             link = replace(link, call_id=call, native_sender=agent)
-        _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival),
-              parent.session, deferred.get(parent, []), previous)
+        sources = _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival),
+                        parent.session, deferred.get(parent, []), previous)
+        if sources:
+            peer_sources[arrival] = sources
     for turn, group in groups.items():
         # Previews and uploads must both account for the spans in the last accepted graph.
         if previous := sent.get(turn):
@@ -535,6 +548,10 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
                 raise Unavailable(f"An exported turn lost a recorded span. Check span {min(missing)}.")
         root = group[-1]
         root.pop("nativeReceipts", None)
+        if root.get("pendingSource"):
+            # Keep both ends of a peer link while the original launch still needs proof.
+            for span in peer_sources.get(turn, ()):
+                span["pendingSource"] = True
         # The parent belongs to the thread. The task belongs to one run, including its retries.
         task = tasks.get((turn.thread, turn.run), turn.delegated_task)
         if turn.delegated_task and task != turn.delegated_task:

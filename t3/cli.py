@@ -194,8 +194,9 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
                 version = "legacy-" + version
             recorded = previous is not None and (not previous or key in previous)
             if span.pop("pendingSource", False) and recorded:
-                # A policy-only recipient can already have a source link. Keep it until the sender is known.
-                versions[key] = previous.get(key, "").removesuffix(":partial") or version
+                # A policy-only receipt cannot prove which span held the link. Refresh it after confirmation.
+                marker = "legacy-pending" if version.startswith("legacy-") else "pending"
+                versions[key] = previous.get(key, "").removesuffix(":partial") or marker
                 unchanged.add(key)
                 continue
             versions[key] = version
@@ -525,7 +526,9 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
     children = {}
     if distributed:
         # An SSH outage can outlast a local ACP session. Save only the current binding after consent checks.
-        if live and not preview and saved.get("policy", policy) == policy:
+        # The first revision can have no policy or bindings if the checkpoint is missing.
+        unbound = source == reservation and saved.get("policy") is None and not saved.get("verified")
+        if live and not preview and (unbound or saved.get("policy") == policy):
             known = set(verified(environment))
             if any(key not in known and not t.previous_session for t, key in _antigravity_bindings(tree.turns)):
                 with _lock(folder, checkpoint, saved):
@@ -571,6 +574,8 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         raise store.Unavailable("T3 has not confirmed the run for the attachment task.")
     if not live and any(link.message and not link.provider_turn for link in swarm.links):
         raise store.Pending("T3 has not assigned the send to a provider turn yet.")
+    if not live and any(link.awaiting_recipient for link in swarm.links):
+        raise store.Pending("T3 has not confirmed the recipient of the send yet.")
 
     # SSH can take time. Keep the upload lock free and check ownership again after collection.
     with contextlib.nullcontext() if preview else _lock(folder, checkpoint, saved):

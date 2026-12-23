@@ -105,6 +105,7 @@ class Link:
     attachments: bool = False
     inferred_launch: bool = False
     awaiting_task: bool = False
+    awaiting_recipient: bool = False
     native_sender: str | None = None
     native_turn: str | None = None
     sender_thread: str | None = None
@@ -132,7 +133,7 @@ class Link:
 class Message:
     thread: str
     message: str
-    sender: str
+    sender: str | None
     sender_environment: str | None
     run: str
     turn: str | None
@@ -253,7 +254,8 @@ def _messages(db: sqlite3.Connection, thread: str):
         JOIN orchestration_v2_projection_runs r ON r.thread_id = i.thread_id AND r.run_id = i.run_id
         WHERE i.thread_id = ? AND i.type = 'user_message'
           AND (json_extract(i.payload_json, '$.senderThreadId') IS NOT NULL
-               OR json_extract(i.payload_json, '$.linkedSender') IS NOT NULL)
+               OR json_extract(i.payload_json, '$.linkedSender') IS NOT NULL
+               OR json_extract(i.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer'))
     """, (thread,))
     for row in rows:
         yield Message(*row)
@@ -279,6 +281,9 @@ def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: l
     # T3 can leave the item pending when it cancels a queued run.
     if status in STOPPED or (status == "pending" and intent == "queued_turn" and run_status in STOPPED):
         return None
+    if target.sender is None:
+        # A promoted message can reach the active turn before T3 records its sender.
+        return replace(link, awaiting_recipient=True)
     turns = provider_runs.get((link.child, run), [])
     # A restart can stop before the provider starts. Earlier attempts have their own inputs.
     if (not turn and run_status in STOPPED and status in ("pending", "completed")
@@ -473,7 +478,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
     for turn in turns:
         provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
     stopped = [row for row in stopped if row[:2] not in provider_runs]
-    canceled = {(thread, run) for thread, run, _ in stopped}
+    canceled = {(thread, run): message for thread, run, message in stopped}
     received = {(turn.thread, turn.opening_message) for turn in turns if turn.opening_message} if stopped else set()
     for thread in calls:
         messages = _messages(db, thread)
@@ -482,11 +487,13 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
             messages = list(messages)
             received.update((thread, item.message) for item in messages if (thread, item.run) in provider_runs)
         for item in messages:
-            if (thread, item.run) in canceled and (thread, item.message) in received:
+            if (thread, item.run) in canceled and (
+                canceled[thread, item.run] == item.message or (thread, item.message) in received
+            ):
                 continue
             if item.sender_environment or item.sender not in calls:
                 incoming.append(item)
-            else:
+            if not item.sender_environment and (item.sender is None or item.sender in calls):
                 local_messages.setdefault((item.thread, item.message, item.sender), []).append(item)
     seen = set()
     matched_tasks = set()
@@ -563,7 +570,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                                    start=start or owner.start, end=end or owner.end)
                 outgoing.append(replace(sent, environment=environment))
                 continue
-            targets = local_messages.get((child, message, thread), [])
+            targets = local_messages.get((child, message, thread)) or local_messages.get((child, message, None), [])
             confirmed = delivery(sent, targets, provider_runs, stopped, delegated)
             if (confirmed and confirmed.attachments and not task and confirmed.child_run
                     and (confirmed.transport not in ("steered", "restarted") or confirmed.child_run != confirmed.received_run)):

@@ -151,7 +151,8 @@ def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent 
             yield dict(tool, event="tool_start")
             if not failed and call["name"] == "invoke_subagent":
                 tool["bind_agent"] = _children(body, Path(seed["cwd"]))
-            yield dict(tool, event="tool", ts=step_start, tool_output=output, is_error=failed or rejected)
+            yield dict(tool, event="tool", ts=step_start, native_interval=(stamp, step_start),
+                       tool_output=output, is_error=failed or rejected)
         yield dict(seed, event="model", ts=max(when, end), message_id=str(first), post_turn_wake=wake)
         ready = max(ready, when + 1, end)
     if child:

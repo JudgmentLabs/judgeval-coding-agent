@@ -832,6 +832,20 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("No new turns", self.trace("--live"))
 
     def test_an_ssh_outage_cannot_erase_a_verified_local_antigravity_session(self):
+        self.restart_local_planner_during_outage()
+        self.assertIn("model calls 5", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_an_ssh_outage_after_checkpoint_loss_keeps_a_new_local_session(self):
+        self.assertIn("model calls 3", self.trace("--live"))
+        checkpoint, = (self.mac.box.state / "t3/checkpoints").iterdir()
+        checkpoint.unlink()
+        self.restart_local_planner_during_outage()
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def restart_local_planner_during_outage(self):
+        before = len(self.mac.sink.requests)
         self.mac.thread("planner", "antigravity", "main")
         self.mac.turn("planner", "antigravity", "planner:turn:1")
         self.mac.launch("main", "planner", "plan")
@@ -840,13 +854,11 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         working = ssh.read_text()
         ssh.write_text("#!/bin/sh\nexit 255\n")
         self.assertIn("Cannot reach", self.trace("--live", success=False))
-        self.assertFalse(self.mac.sink.requests)
+        self.assertEqual(len(self.mac.sink.requests), before)
         self.mac.antigravity_log("planner", [local.request("Initial plan"), local.response("17")])
         self.set_run(self.mac, "planner1", "completed")
         self.mac.switch_antigravity_session()
         ssh.write_text(working)
-        self.assertIn("model calls 5", self.trace("--live"))
-        self.assertIn("No new turns", self.trace("--live"))
 
     def test_a_remote_binding_request_cannot_read_an_arbitrary_local_path(self):
         folder = self.mac.box.dir / "receipts"
@@ -1518,6 +1530,16 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(len(agents(spans)), 2)
         self.assertFalse(any("agent.t3.message_id" in attrs(s) for s in spans))
 
+    def test_multiple_canceled_queue_entries_do_not_claim_a_delivery(self):
+        self.send("main", delivery="queued")
+        for ordinal in (2, 3):
+            run = f"review{ordinal}"
+            self.dev.add("runs", "review", run, ordinal, END, "cancelled", '{"userMessageId":"follow"}')
+            self.dev.add("turn_items", "review", run, None, "user_message", None, "pending",
+                         json.dumps({"messageId": "follow", "linkedSender": self.parent, "inputIntent": "queued_turn"}))
+        self.trace()
+        self.assertFalse(any("agent.t3.message_id" in attrs(s) for s in self.mac.sink.spans()))
+
     def test_a_canceled_message_can_move_to_another_run_before_the_sender_binds(self):
         self.send("main", delivery="steered", runId="review1")
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id=NULL
@@ -1563,6 +1585,22 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
             "startedAt": iso(START + 3000),
         }))
         self.assertIn("model calls 3", self.trace("--live"))
+        message, = [s for s in self.mac.sink.spans() if s["name"] == "T3 message"]
+        self.assertEqual(attrs(message)["agent.t3.sender_agent_id"], "main")
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_promoted_steer_waits_for_its_sender_after_the_queue_is_canceled(self):
+        self.send("main", delivery="queued", runId="retired")
+        self.dev.add("runs", "review", "retired", 2, END, "cancelled", '{"userMessageId":"follow"}')
+        self.dev.add("turn_items", "review", "review1", "review1", "user_message", None, "completed", json.dumps({
+            "messageId": "follow", "inputIntent": "promoted_queued_to_steer", "startedAt": iso(START + 3000),
+        }))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_link"], 1)
+        self.assertIn("model calls 3", self.trace("--live"))
+        self.assertFalse(any(s["name"] == "T3 message" for s in self.mac.sink.spans()))
+        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.linkedSender',json(?))
+                             WHERE json_extract(payload_json,'$.messageId')='follow'""", (json.dumps(self.parent),))
+        self.trace("--live")
         message, = [s for s in self.mac.sink.spans() if s["name"] == "T3 message"]
         self.assertEqual(attrs(message)["agent.t3.sender_agent_id"], "main")
         self.assertIn("No new turns", self.trace("--live"))

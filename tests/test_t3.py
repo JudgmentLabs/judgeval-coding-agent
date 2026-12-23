@@ -947,9 +947,30 @@ class T3Test(unittest.TestCase):
         self.run_helper_script()
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak')
             WHERE json_extract(payload_json,'$.output.taskId')='other-launch'""")
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.startedAt',?,'$.completedAt',?)
+            WHERE thread_id='review' AND type='dynamic_tool'""", (iso(START + 1000), iso(START + 1500)))
         self.export_without_native_receipts("codex", "main", "t1")
+        self.use_policy_receipt("claudeAgent", "review", "final")
         report = json.loads(self.trace("--live", "--dry-run"))
         self.assertEqual((report["awaiting_link"], report["awaiting_sender"]), (1, 0))
+        self.trace("--live")
+        self.check_peer_parent("main")
+        self.assertIn("No new turns", self.trace("--live"))
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.nativeItemRef.nativeId','script','$.nativeItemRef.strength','strong')
+            WHERE json_extract(payload_json,'$.output.taskId')='other-launch'""")
+        self.assertIn("model calls 0", self.trace("--live"))
+        self.check_peer_parent("helper")
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def check_peer_parent(self, parent):
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        child, = [s for s in agents(latest.values()) if attrs(s)["judgment.agent_id"] == "counter"]
+        self.assertEqual(attrs(child)["judgment.parent_agent_id"], parent)
+        self.assertTrue(attrs(child)["agent.t3.parent_conversation_id"])
+        self.assertEqual(attrs(child)["agent.t3.sender_agent_id"], "review")
+        sender, = [s for s in latest.values() if attrs(s).get("judgment.link.target_span_id") == child["spanId"]]
+        self.assertEqual(attrs(child)["judgment.link.source_span_id"], sender["spanId"])
 
     def test_canceled_launch_and_later_peer_run_do_not_share_a_delivery(self):
         self.cancel_peer_launch()
@@ -2163,8 +2184,20 @@ class T3Test(unittest.TestCase):
         rows[1]["message"]["content"][1]["name"] = "mcp__t3-code__t3_thread_send"
         write_log(child, rows + resumed)
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET run_id='review2',provider_turn_id='review2',
-            payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','helper-send','$.nativeItemRef.strength','weak')
-            WHERE thread_id='review' AND type='dynamic_tool'""")
+            payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','helper-send','$.nativeItemRef.strength','weak',
+                                  '$.startedAt',?,'$.completedAt',?)
+            WHERE thread_id='review' AND type='dynamic_tool'""", (iso(START + 1100), iso(START + 1800)))
+
+    def test_antigravity_helper_send_spans_the_request_and_result(self):
+        seed = dict(ts=START, agent_id="helper")
+        steps = {
+            0: dict(response("", {"name": "mcp_t3-code_t3_thread_send"}), created_at=iso(START + 1000)),
+            1: dict(type="GENERIC", source="MODEL", content="Sent", created_at=iso(START + 2000)),
+        }
+        events = list(cli.export.antigravity._calls(seed, steps, [], None))
+        turn = mock.Mock(driver="antigravity", provider_turn="earlier")
+        command, = cli.export._commands(events, turn, {})
+        self.assertEqual((command.start, command.end), (START + 1000, START + 2000))
 
     def test_a_background_claude_helper_can_send_during_its_parents_next_turn(self):
         self.background_claude_send()

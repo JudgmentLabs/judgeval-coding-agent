@@ -71,6 +71,7 @@ class Session:
     claude_logs: dict[NativeAgent, Path] = field(default_factory=dict)
     claude_rows: dict[str, list[dict]] = field(default_factory=dict)
     claude_deliveries: dict[tuple[str, str], int | None] = field(default_factory=dict)
+    claude_result_times: dict[tuple[str, str], int] = field(default_factory=dict)
     claude_prompts: dict[str, tuple[list[dict], str]] = field(default_factory=dict)
     claude_peers: dict = field(default_factory=dict)
     claude_path: Path | None = None
@@ -440,7 +441,7 @@ def _claude_prompts(rows: dict, turn: Turn, stops: dict) -> tuple[list[dict], st
     return list(reversed(prompts.values())), ""
 
 
-def _claude_tools(events: list[dict]) -> list[dict]:
+def _claude_tools(events: list[dict], session: Session) -> list[dict]:
     tools = []
     for event in events:
         if event["event"] != "model":
@@ -448,9 +449,12 @@ def _claude_tools(events: list[dict]) -> list[dict]:
         results = {result["id"]: result["response"] for result in event.get("tool_results", [])}
         for call in event.get("tool_calls", []):
             if call["id"] in results:
+                agent = event.get("agent_id", "")
+                request = event.get("end_ts") or event.get("ts")
+                result = session.claude_result_times.get((agent, call["id"]), request)
                 tools.append({
-                    "event": "tool", "harness": "claude-code", "agent_id": event.get("agent_id", ""),
-                    "ts": event.get("end_ts") or event.get("ts"), "tool_name": call["name"],
+                    "event": "tool", "harness": "claude-code", "agent_id": agent,
+                    "ts": request, "native_interval": (request, max(request, result)), "tool_name": call["name"],
                     "tool_call_id": call["id"], "tool_input": call["arguments"], "tool_output": results[call["id"]],
                 })
     return tools
@@ -492,6 +496,14 @@ def _claude_children(session: Session, turns: list[Turn], cwd: Path) -> None:
         # A second delivery can share the first prompt ID. The next call cannot precede that delivery.
         pending = None
         for row in rows:
+            content = claude._message(row).get("content")
+            if isinstance(content, list) and claude._role(row) == "user":
+                stamp = claude._timestamp_ms(row)
+                for block in content:
+                    if not isinstance(block, dict) or block.get("type") != "tool_result":
+                        continue
+                    if stamp is not None and block.get("tool_use_id"):
+                        session.claude_result_times[child, str(block["tool_use_id"])] = stamp
             if claude._is_prompt(row) and not row.get("queueTranscriptOnly"):
                 pending = row
             elif pending and claude._role(row) == "assistant":
@@ -585,7 +597,7 @@ def _claude_events(turn: Turn, seed: dict, cwd: Path, session: Session, compact:
                     event.update(ts=last.get("end_ts", last["ts"]), is_error=False)
             prepared.append(event)
         stops[prompt["promptId"]] = None if stop["interrupted"] else stop["ts"]
-    prepared.extend(_claude_tools(prepared))
+    prepared.extend(_claude_tools(prepared, session))
     return prepared or [dict(seed, event="turn_start")]
 
 

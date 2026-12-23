@@ -315,6 +315,8 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree
         targets = messages.get(key, [])
         if link.attachments and not link.task and len(targets) == 1:
             link = _attachment(link, targets[0], attachment_tasks[link.provider_turn, link.child], machines[link.child])
+        if not targets:
+            targets = messages.get((link.child, link.message, None, machines[link.child]), [])
         confirmed = store.delivery(link, targets, provider_runs, stopped, delegated)
         if confirmed:
             links.append(confirmed)

@@ -108,7 +108,8 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   Antigravity can start a helper before T3 records its task. Its recipients wait until the sender closes the turn.
   End that turn before you ask the coordinator to check those replies.
 - If the coordinator is the only possible sender, the watcher can publish the worker before it identifies the source turn.
-  `awaiting_link` counts deliveries that still need that turn. Collect the result of each pending Codex script with `wait`.
+  `awaiting_link` counts links that still need proof of the sender or recipient.
+  Collect the result of each pending Codex script with `wait`.
   If T3 has not assigned the send to a provider turn, wait for that assignment. Do not repeat the send.
   If a completed delegation lacks a provider turn, the watcher must wait before it can export the swarm.
   A canceled send or a send outside the swarm needs no delivery link.
@@ -147,6 +148,8 @@ To verify the parent and delivery target of every span, create one line per span
 Use `span_id:parent_span_id:target_span_id:source_span_id` with a final line feed on each line.
 Use `judgment.link.target_span_id` and `judgment.link.source_span_id` for the last two fields. Leave absent fields empty. Include the T3 root.
 Sort the lines by span ID. Compare the SHA-256 hex digest of the concatenated lines with `graph_sha256`.
+Treat the digest as provisional while `awaiting_link` is positive.
+An upgrade can keep an earlier link until the sender is known.
 Check that each target has the matching `judgment.link.source_span_id`.
 
 Inspect `agent.t3.failed_tools` on the turn span for failed T3 commands. One native tool can contain several commands.
