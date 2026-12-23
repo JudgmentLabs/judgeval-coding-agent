@@ -106,6 +106,7 @@ class Link:
     inferred_launch: bool = False
     awaiting_task: bool = False
     native_sender: str | None = None
+    native_turn: str | None = None
 
     def matches_receipt(self, name: str, result: dict) -> bool:
         if self.message:
@@ -392,7 +393,16 @@ def _t3_calls(db: sqlite3.Connection, thread: str, native_sender: str | None = N
         if result.get("isError"):
             rejected.add(item)
         elif result:
-            calls.append((turn, call, start, end, name, result, environment, native_sender))
+            native_turn = None
+            if native_sender and turn:
+                # Some projections use the provider's ID directly. Others store a reference to it.
+                row = db.execute("""
+                    SELECT CASE WHEN json_extract(payload_json, '$.nativeTurnRef.strength') = 'strong'
+                                THEN json_extract(payload_json, '$.nativeTurnRef.nativeId') END
+                    FROM orchestration_v2_projection_provider_turns WHERE thread_id=? AND provider_turn_id=?
+                """, (thread, turn)).fetchone()
+                native_turn = row[0] if row else turn
+            calls.append((turn, call, start, end, name, result, environment, native_sender, native_turn))
     return calls, rejected
 
 
@@ -405,17 +415,17 @@ def _native_calls(db: sqlite3.Connection, turns: list[Turn], tasks: dict[str, Li
                 continue
             sender = agent.session or agent.ref.rsplit(":", 1)[-1]
             commands, _ = _t3_calls(db, agent.thread, sender)
-            for _, call, start, end, name, result, environment, sender in commands:
-                task = tasks.get(result.get("taskId"))
+            for _, call, start, end, name, result, environment, sender, native_turn in commands:
+                # A send can carry the original launch task even after the sender has changed sessions.
+                task = tasks.get(result.get("taskId")) if name == "delegate_task" else None
                 owner = by_turn.get(task.provider_turn) if task else None
                 if owner and owner.session != parent.session:
                     raise Unavailable("A native command belongs to another provider session.")
                 if not owner:
-                    # A taskless peer send can precede a resume. The native receipt must confirm the helper.
-                    candidates = [t for t in turns if t.session == parent.session and start and t.start
-                                  and t.start <= start and (not t.end or start <= t.end)]
-                    owner = candidates[0] if len(candidates) == 1 else parent
-                yield owner.provider_turn, call, start, end, name, result, environment, sender
+                    # A background send can follow the parent reply. A later resume cannot claim it.
+                    candidates = (t for t in turns if t.session == parent.session and start and t.start and t.start <= start)
+                    owner = max(candidates, key=lambda t: t.start, default=parent)
+                yield owner.provider_turn, call, start, end, name, result, environment, sender, native_turn
 
 
 def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: list[Turn], stopped: list[tuple]) -> Tree:
@@ -438,7 +448,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
         provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
     stopped = [row for row in stopped if row[:2] not in provider_runs]
     for thread in sorted(calls):
-        for turn, call, start, end, name, result, environment, native_sender in calls[thread]:
+        for turn, call, start, end, name, result, environment, native_sender, native_turn in calls[thread]:
             task = result.get("taskId")
             # A host span represents the tool call. Its task can last much longer.
             tool_times = {"start": start, "end": end} if start and end else {}
@@ -468,7 +478,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                     raise Unavailable("The T3 launch does not match the provider turn.")
                 seen.add(identity)
                 matched_tasks.add(task)
-                links.append(replace(launch, call_id=call, native_sender=native_sender, **tool_times))
+                links.append(replace(launch, call_id=call, native_sender=native_sender, native_turn=native_turn, **tool_times))
                 continue
             child, run, message = result.get("threadId"), result.get("runId"), result.get("messageId")
             if not child:
@@ -485,7 +495,7 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                 continue
             seen.add(identity)
             sent = Link(turn, task or "", child, "completed", None, start, end, child_run=run, call_id=call,
-                        native_sender=native_sender,
+                        native_sender=native_sender, native_turn=native_turn,
                         message=message, transport=result.get("delivery"), attachments=name == "t3_thread_send_attachments")
             if child not in calls:
                 # The matching delivery can be in another part of this swarm. A send cannot select a new thread.

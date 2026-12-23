@@ -168,17 +168,21 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
     def test_open_coordinator_log_writes_do_not_trigger_an_ssh_request(self):
         self.mac.codex_follow_up()
         self.set_run(self.mac, "main2", "running")
+        child, _ = self.mac.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET status='running',completed_at=NULL WHERE subagent_id='helper'")
         self.mac.db.commit()
         self.dev.db.commit()
         args = self.mac.db, self.mac.box.home / ".t3", self.mac.box.project, "p", "main", False, {}, remote.hosts([self.remote])
         with mock.patch.dict(os.environ, self.mac.box.env, clear=True), \
                 mock.patch.object(remote, "request", wraps=remote.request) as request:
             cli.collect(*args, live=True)
-            with self.mac.codex.open("a") as log:
-                log.write('{"type":"world_state","payload":{}}\n')
-            self.assertEqual(cli.collect(*args, live=True), 0)
-            self.assertEqual(request.call_count, 1)
+            for path in (self.mac.codex, child):
+                with path.open("a") as log:
+                    log.write('{"type":"world_state","payload":{}}\n')
+                self.assertEqual(cli.collect(*args, live=True), 0)
+                self.assertEqual(request.call_count, 1)
             self.set_run(self.mac, "main2", "completed")
+            self.mac.db.execute(f"UPDATE {PREFIX}subagents SET status='completed',completed_at=? WHERE subagent_id='helper'", (END,))
             self.mac.db.commit()
             self.assertGreater(cli.collect(*args, live=True), 0)
             self.assertEqual(request.call_count, 2)
@@ -228,8 +232,8 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
                             "WHERE type='dynamic_tool'")
         self.assertIn("No new turns", self.trace("--live"))
 
-    def wrapped_helper(self, *results):
-        log, helper = self.mac.codex_child("helper", "main", "main", "main1", ["t1"])
+    def wrapped_helper(self, *results, turn=1, parent="main"):
+        log, helper = self.mac.codex_child("helper", parent, "main", f"main{turn}", [f"t{turn}"])
         helper[3:4] = [
             dict(helper[3], payload={"type": "custom_tool_call", "name": "exec", "call_id": "wrapper", "input": "run()"}),
             dict(helper[3], payload={"type": "custom_tool_call_output", "call_id": "wrapper", "output": [
@@ -282,11 +286,56 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
     def test_a_native_child_can_hold_the_receipt_for_a_remote_launch(self):
         self.remove_native_launch()
         self.wrapped_helper("Task started")
+        self.record_task_on_next_turn("launch")
+        self.mac.add("provider_turns", "helper-thread", "helper-thread", None, "projected", 1, "completed", iso(START),
+                     END, '{"nativeTurnRef":{"nativeId":"helpert1","driver":"codex","strength":"strong"}}')
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET thread_id='helper-thread', run_id=NULL,
-            provider_turn_id='helpert1' WHERE type='dynamic_tool'""")
+            provider_turn_id='projected' WHERE type='dynamic_tool'""")
         self.trace("--live")
         calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
         self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["helper", "helper"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_taskless_send_keeps_its_helper_turn_during_a_resume(self):
+        self.resume("main")
+        self.wrapped_helper("Sent")
+        self.send("main", delivery="started")
+        self.mac.db.execute(f"UPDATE {PREFIX}provider_turns SET completed_at=? WHERE provider_turn_id='main1'", (iso(START + 500),))
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET thread_id='helper-thread', run_id=NULL,
+            provider_turn_id='helpert1' WHERE json_extract(payload_json,'$.output.messageId')='follow'""")
+        self.trace("--live")
+        before = json.loads(self.trace("--live", "--dry-run"))
+        self.mac.codex_follow_up()
+        self.set_run(self.mac, "main2", "running")
+        self.mac.db.execute(f"UPDATE {PREFIX}provider_turns SET started_at=? WHERE provider_turn_id='main2'", (iso(START + 3000),))
+        self.mac.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2',completed_at=NULL,status='running' WHERE subagent_id='helper'")
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2',provider_turn_id='main2' WHERE node_id='helper'")
+        self.trace("--live")
+        after = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(after["graph_sha256"], before["graph_sha256"])
+        self.assertEqual(after["links"], 2)
+
+    def test_a_native_steer_can_reference_a_task_from_an_earlier_provider_session(self):
+        self.mac.codex_follow_up()
+        self.mac.add("provider_threads", "main", "fresh", "codex", None,
+                     '{"nativeThreadRef":{"driver":"codex","nativeId":"fresh","strength":"strong"}}')
+        self.mac.db.execute(f"UPDATE {PREFIX}provider_turns SET provider_thread_id='fresh' WHERE provider_turn_id='main2'")
+        self.mac.db.execute(f"UPDATE {PREFIX}run_attempts SET payload_json=json_object('nativeThreadId','fresh') WHERE run_id='main2'")
+        rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        split = next(i for i, row in enumerate(rows) if row["payload"].get("turn_id") == "t2")
+        local.write_log(self.mac.codex, rows[:split])
+        meta = dict(rows[0], payload=dict(rows[0]["payload"], id="fresh"))
+        local.write_log(self.mac.codex.with_name("rollout-date-fresh.jsonl"), [meta, *rows[split:]])
+        receipt = dict(threadId="review", runId="review1", messageId="adjust", taskId="launch", delivery="steered")
+        self.wrapped_helper(receipt, turn=2, parent="fresh")
+        self.mac.add("turn_items", "helper-thread", None, "helpert1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "input": {"environmentId": "box"}, "output": receipt,
+            "startedAt": iso(START + 1000), "completedAt": iso(START + 2000)}))
+        self.dev.add("turn_items", "review", "review1", "review1", "user_message", None, "completed", json.dumps({
+            "messageId": "adjust", "linkedSender": self.parent, "inputIntent": "steer", "startedAt": iso(START + 1500)}))
+        self.trace("--live")
+        delivery, = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "T3 message"]
+        self.assertEqual(delivery["agent.t3.sender_agent_id"], "helper")
         self.assertIn("No new turns", self.trace("--live"))
 
     def record_task_on_next_turn(self, task):
@@ -306,6 +355,26 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         launch, = [s for s in spans if s["name"] == "T3 delegation"]
         issuer = next(s for s in spans if s["spanId"] == launch["parentSpanId"])
         self.assertEqual(attrs(issuer)["judgment.agent_id"], "helper")
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_later_wait_identifies_a_coordinator_script_before_its_first_t3_task(self):
+        self.record_task_on_next_turn("launch")
+        self.wrapped_helper("File list", turn=2)
+        self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,
+            '$.startedAt',?,'$.completedAt',?) WHERE type='dynamic_tool'""", (iso(START + 30), iso(START + 50)))
+        rows = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
+        rows[3]["payload"] = dict(type="custom_tool_call", name="exec", call_id="script", input="launch()")
+        rows[4]["payload"] = dict(type="custom_tool_call_output", call_id="script", output="Script running with cell ID g3:7\n")
+        receipt = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        rows[-3:-3] = [
+            dict(rows[3], timestamp=iso(START + 75), payload=dict(type="function_call", name="wait",
+                 call_id="wait", arguments='{"cell_id":"g3:7"}')),
+            dict(rows[4], timestamp=iso(START + 76), payload=dict(type="function_call_output", call_id="wait", output=receipt)),
+        ]
+        local.write_log(self.mac.codex, rows)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["main", "main"])
         self.assertIn("No new turns", self.trace("--live"))
 
     def test_one_helper_wrapper_can_print_adjacent_launch_and_send_receipts(self):
@@ -487,7 +556,7 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("model calls 0", self.trace("--live"))
         self.check_late_delivery()
 
-    def test_late_antigravity_send_names_the_helper_on_the_first_upload(self):
+    def antigravity_sender(self):
         self.mac.thread("counter", "antigravity", "main")
         self.mac.launch("main", "counter", "count")
         self.mac.turn("counter", "antigravity", "counter:turn:1")
@@ -498,19 +567,51 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
             {"type": "GENERIC", "source": "MODEL", "content": json.dumps(launch)}, local.response("Ready"),
         ])
         helper = self.mac.antigravity_log(child, [local.notice("counter", "Count"), local.response("17")])
-        self.trace("--live")
-        self.resume("counter")
-        self.assertIn("No new turns", self.trace("--live"))
-        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        return log, helper, child
+
+    def append_helper_send(self, log, helper, child, receipt):
         stamp = iso(START + 7000)
         local.append_steps(log, stamp, local.notice("system", "Continue"),
                            local.response("", {"name": "send_message", "args": {"Recipient": child, "Message": "Send"}}),
                            {"type": "GENERIC", "source": "MODEL", "content": "Sent"}, local.response("Done"))
-        receipt = {"threadId": "review", "messageId": "follow", "runId": "review2", "delivery": "started"}
         local.append_steps(helper, stamp, local.notice("counter", "Send"),
                            local.response("", {"name": "mcp_t3-code_t3_thread_send", "args": {"threadId": "review"}}),
                            {"type": "GENERIC", "source": "MODEL", "content": "Duration: 1s\n" + json.dumps(receipt)},
                            local.response("Sent"))
+
+    def test_a_restarted_attempt_waits_for_its_own_sender(self):
+        log, helper, child = self.antigravity_sender()
+        self.resume("counter")
+        self.dev.db.executescript(f"""
+            UPDATE {PREFIX}runs SET payload_json='{{"userMessageId":"follow"}}' WHERE run_id='review1';
+            UPDATE {PREFIX}run_attempts SET payload_json=json_set(payload_json,'$.rootNodeId','start'),
+                status='superseded' WHERE run_id='review1';
+            UPDATE {PREFIX}turn_items SET node_id='start' WHERE run_id='review1';
+            UPDATE {PREFIX}run_attempts SET run_id='review1',attempt_ordinal=2,
+                payload_json=json_set(payload_json,'$.rootNodeId','retry','$.reason','steering_restart') WHERE run_id='review2';
+            UPDATE {PREFIX}turn_items SET node_id='retry',run_id='review1' WHERE run_id='review2';
+            DELETE FROM {PREFIX}runs WHERE run_id='review2';
+        """)
+        self.trace("--live")
+        self.assertIn("Review this", self.mac.sink.text())
+        self.assertNotIn("Add 4", self.mac.sink.text())
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        receipt = {"threadId": "review", "messageId": "follow", "runId": "review1", "delivery": "steered"}
+        self.append_helper_send(log, helper, child, receipt)
+        self.send("counter", **receipt)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, child, child])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_late_antigravity_send_names_the_helper_on_the_first_upload(self):
+        log, helper, child = self.antigravity_sender()
+        self.trace("--live")
+        self.resume("counter")
+        self.assertIn("No new turns", self.trace("--live"))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        receipt = {"threadId": "review", "messageId": "follow", "runId": "review2", "delivery": "started"}
+        self.append_helper_send(log, helper, child, receipt)
         self.assertIn("model calls 4", self.trace("--live"))
         self.send("counter", delivery="started")
         self.mac.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,

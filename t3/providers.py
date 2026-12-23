@@ -77,6 +77,7 @@ class Session:
     rows: list[dict] | None = None
     chunks: dict[str, list[dict]] = field(default_factory=dict)
     codex_children: dict[str, CodexChild] = field(default_factory=dict)
+    codex_owners: dict[tuple[str, str], str | None] = field(default_factory=dict)
     antigravity: antigravity.Transcript | None = None
     children: dict[str, antigravity.Child] = field(default_factory=dict)
     parent_delivery_ms: dict[int, int] = field(default_factory=dict)
@@ -179,12 +180,13 @@ def codex_children(turns: list[Turn], cwd: Path, sessions: dict) -> dict[Turn, l
             try:
                 log = _codex_child(agent, turn, turn.worktree or cwd)
             except _MissingTranscript:
-                if turn.end or agent.end or agent.expected_turn_ids:
+                if agent.expected_turn_ids or ((turn.end or agent.end) and agent.status not in STOPPED):
                     raise
                 continue
             # Keep the fork prefix for full requests. Only the child's own turns count toward its usage.
             child = CodexChild(log, records(log), {})
-            sessions[turn.driver, turn.session].codex_children[agent.ref] = child
+            state = sessions[turn.driver, turn.session]
+            state.codex_children[agent.ref] = child
             rows = child.rows
             first = codex.rollout_metadata(log).get("subagent_history_start_ordinal")
             if type(first) is int and first > 0:
@@ -198,6 +200,9 @@ def codex_children(turns: list[Turn], cwd: Path, sessions: dict) -> dict[Turn, l
                 claimed.add(key)
                 if root and root != child_turn:
                     roots.add(root)
+                    owner = owners.get((turn.thread, turn.session, root))
+                    state.codex_owners[agent.ref.rsplit(":", 1)[-1], child_turn] = (
+                        owner.provider_turn if owner and owner.end else None)
             if not roots:
                 child.by_root[turn.native_turn] = codex._turn_rows(rows, "", "", turn.native_turn)
                 children[turn].append(agent)
@@ -464,14 +469,17 @@ def _claude_children(session: Session, turns: list[Turn], cwd: Path) -> None:
         try:
             log = _one_path(session.claude_path.parent / parent, f"subagents/agent-{child}.jsonl")
         except _MissingTranscript:
-            if agent.end:
+            if agent.end and agent.status not in STOPPED:
                 raise
             continue
         rows = records(log)
         prompts = [row for row in rows if claude._is_prompt(row)]
-        if not prompts and not agent.end and all(row.get("agentId") in (None, child)
-                                                 and row.get("sessionId") in (None, parent) for row in rows):
-            # A fork reference can appear before the first prompt.
+        # A fork can stop before its first prompt. An assistant record still needs a verified prompt.
+        if not prompts and (not agent.end or agent.status in STOPPED) and all(
+            row.get("agentId") in (None, child) and row.get("sessionId") in (None, parent)
+            and row.get("parentSessionId") in (None, parent)
+            and (not agent.end or row.get("type") == "fork-context-ref") for row in rows
+        ):
             continue
         if not prompts or any(row.get("agentId") != child or row.get("sessionId") != parent for row in prompts):
             raise Unavailable("Claude could not verify a native task.")

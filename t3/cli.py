@@ -199,25 +199,25 @@ def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unv
     openings = set()
     launches = set()
     messages = set()
-    for link in swarm.links:
-        if link.transport != "steered":
-            openings.add((link.child, link.received_run or link.child_run))
+    for link, recipients, arrival in export.deliveries(swarm):
+        if arrival and link.transport != "steered":
+            openings.add((arrival.thread, arrival.run, arrival.opening_message))
         if link.awaiting_task or link.provider_turn in unknown or export.delivery_id(link) in unverified:
             if not link.message:
                 launches.add(link.child)
             elif link.transport != "steered":
-                messages.add((link.child, link.received_run))
+                messages.update(recipients)
     accepted = {}
     deferred = {}
     more = False
     waiting = set()
     blocked_sessions = set()
     for turn, hint in hints.items():
-        run = (turn.thread, turn.run)
+        opening = (turn.thread, turn.run, turn.opening_message)
         # A later request can replay the held message. Keep that conversation in order.
         # A helper that starts later cannot withdraw a delivery we have already exported.
-        if turn not in sent and (turn.session in blocked_sessions or turn.thread in launches or run in messages
-                                 or (turn.sender_thread in senders and run not in openings)):
+        if turn not in sent and (turn.session in blocked_sessions or turn.thread in launches or turn in messages
+                                 or (turn.sender_thread in senders and opening not in openings)):
             blocked_sessions.add(turn.session)
             waiting.add(export.binding(turn))
             if not preview:
@@ -492,7 +492,11 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
                                     page=page_for(environment), verified=frozenset(verified(environment)))
         sessions.update(logs)
         # New text in an open turn cannot change a closed Codex or Claude turn. ACP can append late replies.
-        open_logs = {t.session for t in tree.turns if not t.end and t.driver != "antigravity"}
+        open_logs = set()
+        for turn in tree.turns:
+            if not turn.end and turn.driver != "antigravity":
+                open_logs.add(turn.session)
+                open_logs.update(agent.ref.rsplit(":", 1)[-1] for agent in turn.agents if not agent.end)
         watch_paths = tuple(path for key, path in logs.items() if key not in open_logs)
         if (distributed or live) and _read(db, project, root, live=live) != tree:
             raise store.SnapshotChanged("The T3 swarm changed during export.")

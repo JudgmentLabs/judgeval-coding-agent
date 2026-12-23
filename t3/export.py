@@ -8,6 +8,7 @@ import subprocess
 from collections import defaultdict, deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
+from itertools import chain
 from pathlib import Path
 
 from judgment_core import __version__, flush, redact, spans
@@ -123,6 +124,9 @@ def _host_span(group: list[dict], name: str, identity: str, start: str, end: str
 
 def _native_results(output, wrapped: bool) -> Iterator[dict]:
     if isinstance(output, str):
+        # Most scripts print no T3 IDs. Avoid a JSON parse at every brace in unrelated output.
+        if wrapped and "messageId" not in output and "taskId" not in output and "\\u" not in output:
+            return
         output = re.sub(r"^(?:Script completed\n)?Wall time:? [0-9.]+ seconds\nOutput:\n", "", output)
     if not wrapped or not isinstance(output, str):
         yield tool_receipt(output)
@@ -200,7 +204,8 @@ def _commands(events: list[dict], turn: Turn, cells: dict) -> Iterator[_Command]
         yield command
 
 
-def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], helpers: list[_Command]) -> dict:
+def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], helpers: list[_Command],
+                     codex_owners: dict) -> dict:
     calls = {}
     if turn.driver == "antigravity":
         # ACP can publish a step before T3 records the corresponding command.
@@ -215,6 +220,12 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], he
     for link in links:
         key = delivery_id(link)
         calls.pop(key, None)
+        # A projected tool and the Codex rollout can identify the exact turn without any printed output.
+        native = link.native_sender, link.native_turn
+        if native in codex_owners:
+            owner = codex_owners[native]
+            calls[key] = [owner, link.call_id, link.native_sender] if owner else None
+            continue
         if link.call_id and any(c.call == link.call_id and (not link.native_sender or c.agent == link.native_sender)
                                 for c in commands):
             continue
@@ -223,19 +234,27 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], he
         # T3 can assign a command to a newer parent turn before the helper returns its receipt.
         start = milliseconds(link.start) if link.start else None
         end = milliseconds(link.end) if link.end else None
-        other = [c for c in helpers if c.turn != turn.provider_turn and (end is None or c.start <= end)
-                 and (c.end is None or start is None or c.end >= start)]
-        for command in [*commands, *other]:
+        other = (c for c in helpers if c.turn != turn.provider_turn)
+        for command in chain(commands, other):
             if link.native_sender and command.agent != link.native_sender:
                 continue
+            overlap = ((end is None or command.start <= end)
+                       and (start is None or command.end is None or command.end >= start))
             if command.wrapped:
                 # A later status query can echo a task ID. Only the original command owns the link.
                 if end is not None and command.start > end:
                     continue
-                overlap = command.end is None or start is None or command.end >= start
+                if command.turn != turn.provider_turn and not overlap:
+                    continue
                 if command.agent and overlap and not (link.inferred_launch and link.task in stopped):
                     unverified = True
-            elif command.agent and not command.results and bool(link.message) == (command.name in SEND_TOOLS):
+            elif bool(link.message) != (command.name in SEND_TOOLS):
+                continue
+            elif link.call_id and command.call == link.call_id:
+                # A strong direct tool ID also identifies a Claude helper after its parent resumes.
+                matches.append(command)
+                continue
+            elif command.agent and not command.results and (overlap or command.turn == turn.provider_turn):
                 unverified = True
             for result in command.results:
                 name = command.name
@@ -342,6 +361,23 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
             ]))
 
 
+def deliveries(tree: Tree) -> Iterator[tuple[Link, list[Turn], Turn | None]]:
+    """A restart can change the opening message without a change to the run ID."""
+    by_thread = defaultdict(list)
+    for turn in tree.turns:
+        by_thread[turn.thread].append(turn)
+    for link in tree.links:
+        children = by_thread[link.child]
+        run = link.received_run or link.child_run
+        if link.message:
+            children = [t for t in children if t.run == run]
+            if link.transport != "steered":
+                children = [t for t in children if not t.opening_message or t.opening_message == link.message]
+        arrival = next((t for t in children if t.run == run
+                        and (not link.target_turn or t.provider_turn == link.target_turn)), None)
+        yield link, children, arrival
+
+
 def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]], sent: dict) -> None:
     bound = [turn for turn in tree.turns if turn.provider_turn]
     by_turn = {turn.provider_turn: turn for turn in bound}
@@ -350,16 +386,8 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
     groups = {turn: trace_spans(payload) for turn, payload in turns.items()}
     tasks = {}
     openings = set()
-    for link in tree.links:
+    for link, children, arrival in deliveries(tree):
         parent = by_turn.get(link.provider_turn)
-        children = [t for t in tree.turns if t.thread == link.child]
-        run = link.received_run or link.child_run
-        if link.message:
-            children = [t for t in children if t.run == run]
-            if link.transport != "steered":
-                children = [t for t in children if not t.opening_message or t.opening_message == link.message]
-        arrival = next((t for t in children if t.run == run
-                        and (not link.target_turn or t.provider_turn == link.target_turn)), None)
         if not parent or (link.message and not arrival and link.status not in STOPPED and link.received_run):
             raise Unavailable("T3 could not verify both ends of a link.")
         if link.message and (not link.received_run or (arrival and arrival not in groups)):
@@ -610,10 +638,9 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         compact = preview or deferred or (summary and previous)
         events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
                                   links, session_state, compact=compact)
-        if turn.driver == "antigravity" or turn.provider_turn in by_turn or cells or native.agents:
-            commands[turn] = list(_commands(events, turn, cells))
-            if turn.driver == "codex":
-                helpers[turn.thread, turn.session].extend(c for c in commands[turn] if c.agent and c.turn == turn.provider_turn)
+        # A later turn can collect a cell even if this turn has no T3 task yet.
+        commands[turn] = list(_commands(events, turn, cells))
+        helpers[turn.thread, turn.session].extend(c for c in commands[turn] if c.agent and c.turn == turn.provider_turn)
         compaction_usage = events[0].pop("compaction_usage", [])
         compacted = events[0].get("turn_origin") == "compaction"
         if page or turn.driver == "antigravity":
@@ -705,7 +732,8 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                 page.remaining -= packer.packed_input_bytes + sum(len(field(s, "judgment.input").encode()) for s in group)
         result[turn] = built.payload
     for turn, tools in commands.items():
-        receipts = _native_receipts(tools, turn, by_turn[turn.provider_turn], helpers[turn.thread, turn.session])
+        receipts = _native_receipts(tools, turn, by_turn[turn.provider_turn], helpers[turn.thread, turn.session],
+                                    sessions[turn.driver, turn.session].codex_owners)
         if receipts:
             trace_spans(result[turn])[-1]["nativeReceipts"] = receipts
     # T3 moves an interrupted helper to the open turn that resumed it.

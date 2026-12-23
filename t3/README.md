@@ -182,10 +182,14 @@ The adapter checks the sender, message, recipient, and run before it links a del
 T3 can record the task on the coordinator and the tool on a native helper thread.
 The adapter checks both records. The delivery starts under the helper that issued the command.
 The recipient keeps its original parent. Its new model calls identify the helper in `agent.t3.sender_agent_id`.
+Use the sender's `judgment.agent_id` to find its `gen_ai.conversation.id`. A native helper can have different values for these IDs.
+A new attempt can start with a different message in the same T3 run. Check its sender separately.
+If T3 cancels a helper before its first model request, there is no conversation for that helper.
 
 For a command inside Codex `exec`, return the full T3 result to the caller. The adapter can then verify the native helper.
 One wrapper can issue several commands. Each command has its own delivery span.
 If the script yields, collect its complete result with `wait`. Keep the original cell ID.
+The script can start before the first T3 task. A later turn can collect the result.
 If the adapter cannot verify which helper issued the command, live mode holds the affected recipient.
 Other workers can still export. The default mode waits for a complete tree.
 

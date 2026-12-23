@@ -1662,6 +1662,17 @@ class T3Test(unittest.TestCase):
         self.assertIn("conversations in trace 2", self.trace())
         self.assertNotIn("Child only", self.sink.text())
 
+    def test_claude_can_cancel_a_fork_before_its_first_prompt(self):
+        self.claude_child(self.box.project)
+        log = self.claude.parent / "review/subagents/agent-inspector.jsonl"
+        log.unlink()
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='interrupted' WHERE subagent_id='inspect'")
+        self.assertIn("model calls 3", self.trace("--live"))
+        write_log(log, [{"type": "fork-context-ref", "parentSessionId": "review"}])
+        self.assertIn("No new turns", self.trace())
+        write_log(log, [{"type": "fork-context-ref", "parentSessionId": "other"}])
+        self.assertIn("native task", self.trace("--live", success=False))
+
     def test_claude_child_tool_result_waits_for_the_last_reply(self):
         self.claude_child(self.box.project)
         child = self.claude.parent / "review/subagents/agent-inspector.jsonl"
@@ -1982,6 +1993,28 @@ class T3Test(unittest.TestCase):
                  and attrs(s)["judgment.agent_id"] == "helper"]
         self.assertIn("17", call["judgment.output"])
         self.assertNotIn("Add 4", call["judgment.input"])
+
+    def test_a_background_claude_helper_can_send_during_its_parents_next_turn(self):
+        self.peer()
+        child = self.claude_resume()
+        resumed = [json.loads(line) for line in child.read_text().splitlines()[2:]]
+        child.unlink()
+        claude_transcript(child, "review", "prompt", "Send", START, "helper-send", "send", "Sent", "Done")
+        rows = [dict(json.loads(line), agentId="helper", isSidechain=True) for line in child.read_text().splitlines()]
+        rows[0]["cwd"] = str(self.box.project)
+        rows[1]["message"]["content"][1]["name"] = "mcp__t3-code__t3_thread_send"
+        write_log(child, rows + resumed)
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET run_id='review2',provider_turn_id='review2',
+            payload_json=json_set(payload_json,'$.nativeItemRef.nativeId','helper-send','$.nativeItemRef.strength','weak')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.trace("--live")
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.trace("--live")
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, "helper"])
+        self.assertIn("No new turns", self.trace("--live"))
 
     def test_claude_send_message_moves_the_task_but_keeps_both_child_requests(self):
         self.claude_resume()
@@ -2538,6 +2571,13 @@ class T3Test(unittest.TestCase):
         write_log(path, rows)
         self.assertIn("model calls 2", self.trace("--live"))
         self.assertIn("No new turns", self.trace("--live"))
+
+    def test_codex_can_cancel_a_helper_before_its_first_turn(self):
+        path, _ = self.codex_child("helper", "main", "main", "main1", ["t1"])
+        path.unlink()
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled' WHERE subagent_id='helper'")
+        self.assertIn("model calls 3", self.trace("--live"))
+        self.assertIn("No new turns", self.trace())
 
     def test_live_resumed_codex_child_keeps_earlier_calls_while_a_sibling_finishes(self):
         log, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t2"])
