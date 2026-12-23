@@ -133,11 +133,15 @@ def _native_results(output, wrapped: bool) -> Iterator[dict]:
     while match := start.search(output, position):
         try:
             value, position = decoder.raw_decode(output, match.start())
+        except json.JSONDecodeError as exc:
+            # Labels such as "[send]" are not receipts. Do not rescan a rejected JSON prefix.
+            position = max(match.end(), exc.pos)
+            continue
         except (ValueError, RecursionError):
             break
         for item in value if isinstance(value, list) else [value]:
             if isinstance(item, dict):
-                yield item.get("structuredContent") if isinstance(item.get("structuredContent"), dict) else item
+                yield tool_receipt(item)
 
 
 def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
@@ -150,7 +154,9 @@ def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
     missing = [link for link in own if link.call_id not in bound]
     if not missing:
         return {}
-    helpers = any(e.get("agent_id") for e in tools)
+    codex_helpers = turn.driver == "codex" and any(e.get("agent_id") for e in tools)
+    scripts = {(e.get("agent_id"), e["tool_call_id"]): e for e in tools
+               if e.get("tool_name") == "exec" and e.get("tool_call_id")}
     candidates = defaultdict(list)
     unverified = set()
     for event in tools:
@@ -158,9 +164,22 @@ def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
         name = T3_TOOLS.get(tool, tool)
         if name == "tool_call" and tool in T3_TOOLS and isinstance(event.get("tool_input"), dict):
             name = event["tool_input"].get("name")
-        wrapped = helpers and turn.driver == "codex" and name in ("exec", "wait")
+        wrapped = codex_helpers and name in ("exec", "wait")
         if not wrapped and name not in ("delegate_task", *SEND_TOOLS):
             continue
+        if wrapped:
+            # A wait can collect a receipt after the T3 command ends. Use its original script's start.
+            script = scripts.get((event.get("agent_id"), event.get("exec_call_id")))
+            if script:
+                event = dict(event, start_ts=script.get("start_ts", script["ts"]))
+            if event.get("agent_id"):
+                start = event.get("start_ts", event["ts"])
+                end = event.get("end_ts", event["ts"])
+                # An interrupted launch can leave a task without a completed T3 command.
+                # In that case, only a matching receipt implicates the helper.
+                unverified.update(link for link in missing
+                                  if not link.inferred_launch and (not link.end or start <= milliseconds(link.end))
+                                  and (not link.start or end >= milliseconds(link.start)))
         output = event.get("tool_output")
         if turn.driver == "antigravity" and isinstance(output, str):
             output = antigravity.result_body(output)
@@ -198,7 +217,7 @@ def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
                 calls[key] = None
             else:
                 calls[key] = [first.get("tool_call_id"), first.get("agent_id") or turn.session, wrapped]
-        elif link in unverified and not link.inferred_launch:
+        elif link in unverified:
             calls[key] = None
     return calls
 
@@ -612,9 +631,10 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
                 group[-1]["attributes"].append(spans._attr("agent.t3.compaction." + key, total))
         if page:
             # A later request may need reconstructed history or the rules that hid an earlier call.
-            exact = (turn.driver != "antigravity" and not built.messages and not replay["hidden_calls"]
-                     and replay["replay"] == "transcript" and not native.agents
-                     and not any(event.get("agent_id") for event in events))
+            # A Codex child has its own indexed rollout. Claude can move a helper between turns.
+            independent = turn.driver == "codex" or (turn.driver == "claudeAgent" and not native.agents
+                                                      and not any(e.get("agent_id") for e in events))
+            exact = independent and not built.messages and not replay["hidden_calls"] and replay["replay"] == "transcript"
             group[-1]["livePage"] = {"deferred": deferred, "exact": exact}
             if summary:
                 for span in group:

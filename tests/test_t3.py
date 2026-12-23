@@ -282,7 +282,12 @@ class T3Test(unittest.TestCase):
                  and attrs(s)["judgment.span_kind"] == "llm"]
         self.assertEqual([c["gen_ai.response.id"] for c in calls], ["helpert1", "helpert2", "helpert3"])
         self.assertIn("helpert1", calls[-1]["judgment.input"])
-        self.assertIn("No new turns", self.trace("--live"))
+        with mock.patch.dict(os.environ, self.box.env, clear=True), \
+                mock.patch.object(providers.codex, "read_thread", wraps=providers.codex.read_thread) as render:
+            self.assertEqual(cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False, live=True), 0)
+        # Each accepted request needs only its own rows and the session metadata.
+        lengths = [len(c.kwargs["rows"]) for c in render.call_args_list if c.args[0] == log.resolve()]
+        self.assertEqual(lengths, [6, 6, 6])
 
     def test_live_watcher_finds_a_rollout_after_codex_archives_it(self):
         active = self.codex.parents[1] / "sessions/2026/01/01" / self.codex.name

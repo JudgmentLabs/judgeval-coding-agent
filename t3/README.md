@@ -182,6 +182,7 @@ The adapter checks the sender, message, recipient, and run before it links a del
 
 For a command inside Codex `exec`, return the full T3 result to the caller. The adapter can then verify the native helper.
 One wrapper can issue several commands. Each command has its own delivery span.
+If the script yields, collect its complete result with `wait`. Keep the original cell ID.
 If the adapter cannot verify which helper issued the command, live mode holds the affected recipient.
 Other workers can still export. The default mode waits for a complete tree.
 
@@ -190,6 +191,8 @@ T3 can shorten a tool result to a set of IDs. The adapter checks those IDs again
 If T3 records only the incoming message, a single verified session can identify the sender.
 Live mode waits for a receipt when a helper could have issued the command.
 When the receipt arrives, the adapter adds both links without a second model observation.
+If the record never arrives, the recipient can stay in `held_turns` after all runs close.
+Check the native result and the T3 task before you resume. Do not delete receipts to release a held turn.
 
 The conversation selector lists histories by ID. The first history can belong to a child. A tree link selects a span. Use the selector again to change the visible conversation. In **Conversation attributes**, `agent.t3.parent_conversation_id` identifies the parent history when the adapter can verify it.
 

@@ -433,7 +433,7 @@ def _exec_windows(rows: list[dict], mine: set[int]) -> tuple[dict, dict]:
             if not script:
                 continue
             result = _content_text(payload.get("output"))
-            running = re.match(r"Script running with cell ID ([0-9]+)(?:\s|$)", result)
+            running = re.match(r"Script running with cell ID (\S+)", result)
             if running:
                 cells[running[1]] = script
             elif script in windows:

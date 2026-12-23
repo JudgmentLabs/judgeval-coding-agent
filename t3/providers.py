@@ -207,6 +207,10 @@ def codex_children(turns: list[Turn], cwd: Path, sessions: dict) -> dict[Turn, l
                     child.by_root.setdefault(root, []).extend(chunk)
             for root in roots:
                 owner = owners.get((turn.thread, turn.session, root))
+                # A resumed helper can log its new root before T3 confirms the open turn ID.
+                # Export only the work that belongs to a verified closed turn.
+                if not owner and not turn.end and not turn.native_turn:
+                    continue
                 if not owner:
                     raise Unavailable("A native Codex task has no matching parent turn.")
                 if not owner.end:
