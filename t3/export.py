@@ -12,7 +12,7 @@ from judgment_core import __version__, flush, redact, spans
 from judgment_core.assemble import turn_key
 from judgment_core.messages import text_message
 from t3 import antigravity, providers
-from t3.store import STOPPED, Link, Tree, Turn, Unavailable, milliseconds
+from t3.store import SEND_TOOLS, STOPPED, T3_TOOLS, Link, Tree, Turn, Unavailable, milliseconds, tool_receipt
 
 
 @dataclass
@@ -118,17 +118,65 @@ def _host_span(group: list[dict], name: str, identity: str, start: str, end: str
     return span
 
 
+def _native_receipts(events: list[dict], turn: Turn, links: list[Link]) -> dict:
+    # A weak T3 item ID cannot identify a helper. The native tool result can confirm the same task or message.
+    own = [link for link in links if link.provider_turn == turn.provider_turn]
+    missing = [link for link in own if not link.call_id]
+    bound = {link.call_id for link in own if link.call_id}
+    unverified = set()
+    calls = {}
+    for event in events:
+        if not missing:
+            break
+        if event["event"] != "tool" or event.get("is_error") or event.get("tool_call_id") in bound:
+            continue
+        tool = event.get("tool_name")
+        name = T3_TOOLS.get(tool, tool)
+        if name == "tool_call" and tool in T3_TOOLS and isinstance(event.get("tool_input"), dict):
+            name = event["tool_input"].get("name")
+        if name not in ("delegate_task", *SEND_TOOLS):
+            continue
+        result = tool_receipt(event.get("tool_output"))
+        for link in missing:
+            if link.matches_receipt(name, result):
+                calls[_delivery_id(link)] = event.get("tool_call_id")
+                missing.remove(link)
+                break
+        else:
+            if event.get("agent_id"):
+                unverified.add(name)
+    for link in missing:
+        if unverified.intersection(SEND_TOOLS if link.message else ("delegate_task",)):
+            calls[_delivery_id(link)] = None
+    return calls
+
+
+def _delivery_id(link: Link) -> str:
+    if link.message:
+        return spans._ident(32, "t3-message", link.message)
+    return spans._ident(32, "t3-task", link.task)
+
+
 def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None, owner: str,
-          deferred: list[dict]) -> None:
+          deferred: list[dict], previous: dict) -> None:
     task = spans._ident(32, "t3-task", link.task) if link.task else None
     message = spans._ident(32, "t3-message", link.message) if link.message else None
     source_turn = parent or deferred
-    matches = [s for s in source_turn if link.call_id and field(s, "gen_ai.tool.call.id") == link.call_id]
+    call_id = link.call_id
+    if not call_id and source_turn:
+        verified = source_turn[-1].get("nativeReceipts", {})
+        call_id = verified.get(message or task)
+        if not call_id and (message or task) in verified:
+            raise Unavailable("T3 cannot confirm which native helper issued this request.")
+    name = "T3 send" if message else "T3 delegation"
+    # A stronger ID can arrive after the collector accepted a host span. Keep its published link.
+    if previous and spans._ident(16, source_turn[-1]["traceId"], name, message or task) in previous:
+        call_id = None
+    matches = [s for s in source_turn if call_id and field(s, "gen_ai.tool.call.id") == call_id]
     if len(matches) > 1:
         raise Unavailable("Two tools refer to the same T3 launch.")
     invocation = matches[0] if matches else None
     if not invocation and parent and link.end:
-        name = "T3 send" if message else "T3 delegation"
         outcome = link.transport if arrival and link.transport else link.status
         invocation = _host_span(parent, name, message or task, link.start, link.end, outcome)
     # An open provider turn has a verified session but no exported tool yet.
@@ -180,7 +228,7 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
             ]))
 
 
-def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]] | None = None) -> None:
+def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]], sent: dict) -> None:
     bound = [turn for turn in tree.turns if turn.provider_turn]
     by_turn = {turn.provider_turn: turn for turn in bound}
     if len(by_turn) != len(bound):
@@ -212,9 +260,10 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
         if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
         _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival),
-              parent.session, (deferred or {}).get(parent, []))
+              parent.session, deferred.get(parent, []), sent.get(parent, {}))
     for turn, group in groups.items():
         root = group[-1]
+        root.pop("nativeReceipts", None)
         # The parent belongs to the thread. The task belongs to one run, including its retries.
         task = tasks.get((turn.thread, turn.run), turn.delegated_task)
         if turn.delegated_task and task != turn.delegated_task:
@@ -427,6 +476,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         compact = preview or deferred or (summary and previous)
         events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
                                   links, session_state, compact=compact)
+        receipts = _native_receipts(events, turn, links)
         compaction_usage = events[0].pop("compaction_usage", [])
         compacted = events[0].get("turn_origin") == "compaction"
         if page or turn.driver == "antigravity":
@@ -463,14 +513,16 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         past = {} if summary else {agent: history.messages() for agent, history in session_state.history.items()}
         if notices:
             past.setdefault("", []).extend(notices)
-        packer = _InputPacker() if page and not summary else None
+        packer = _InputPacker() if page and not compact else None
         built = spans.build_request(events, history=past.get(""), agent_history=past,
                                     on_model=packer.pack if packer else None)
         if not built:
             raise Unavailable("The native turn has no usable spans.")
         replay["hidden_calls"] = redact.hidden_calls(events)
         group = trace_spans(built.payload)
-        if audit is not None:
+        if receipts:
+            group[-1]["nativeReceipts"] = receipts
+        if audit is not None and not summary:
             spans._apply_redaction(edit_inputs(group) if packer else group, group[-1], audit)
         _annotate_agents(group, events, session_state)
         if compacted:

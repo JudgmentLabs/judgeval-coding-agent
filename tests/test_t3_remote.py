@@ -169,7 +169,7 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
             self.assertGreater(cli.collect(*args, live=True), 0)
             self.assertEqual(request.call_count, 2)
 
-    def test_live_remote_launch_waits_for_the_native_sender_identity(self):
+    def native_helper_launch(self):
         log, helper = self.mac.codex_child("helper", "main", "main", "main1", ["t1"])
         main = [json.loads(line) for line in self.mac.codex.read_text().splitlines()]
         helper[3:4] = main[3:5]
@@ -177,6 +177,10 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
                                           "content": [{"type": "output_text", "text": "Done"}]})]
         local.write_log(self.mac.codex, main)
         local.write_log(log, helper)
+        return log, helper
+
+    def test_live_remote_launch_waits_for_the_native_sender_identity(self):
+        self.native_helper_launch()
         self.set_run(self.mac, "main1", "running")
         self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET status='running' WHERE type='dynamic_tool'")
         self.assertIn("No new turns", self.trace("--live"))
@@ -193,6 +197,40 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(len(calls), 2)
         self.assertEqual({c["judgment.parent_agent_id"] for c in calls}, {"helper"})
         self.assertEqual({c["agent.t3.parent_conversation_id"] for c in calls}, {parent["gen_ai.conversation.id"]})
+
+    def test_native_receipt_identifies_the_helper_before_t3_confirms_the_tool_id(self):
+        log, helper = self.native_helper_launch()
+        helper[4]["payload"]["output"] = json.dumps({"taskId": "launch", "remoteChild": self.child})
+        local.write_log(log, helper)
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak') "
+                            "WHERE type='dynamic_tool'")
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                 and attrs(s)["gen_ai.conversation.id"] == "review"]
+        self.assertEqual([c["judgment.parent_agent_id"] for c in calls], ["helper", "helper"])
+        self.assertNotIn("nativeReceipts", self.mac.sink.text())
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong') "
+                            "WHERE type='dynamic_tool'")
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_an_unverified_native_launch_cannot_name_the_parent_in_place_of_a_helper(self):
+        self.native_helper_launch()
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak') "
+                            "WHERE type='dynamic_tool'")
+        self.assertIn("native helper", self.trace("--live", success=False))
+        self.assertFalse(self.mac.sink.requests)
+
+    def test_a_stronger_tool_id_preserves_an_accepted_host_link(self):
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak') "
+                            "WHERE type='dynamic_tool'")
+        self.trace("--live")
+        self.assertTrue(any(s["name"] == "T3 delegation" for s in self.mac.sink.spans()))
+        self.mac.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong') "
+                            "WHERE type='dynamic_tool'")
+        self.assertIn("No new turns", self.trace("--live"))
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["links"], 1)
+        self.assertEqual(report["spans"], len(self.mac.sink.spans()))
 
     def test_live_still_checks_an_active_session_opt_out(self):
         self.set_run(self.dev, "review1", "running")
@@ -629,11 +667,19 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
 
     def test_remote_peer_attachment_without_a_run_id_matches_the_recipient_task(self):
         self.remote_peer_attachment({"environmentId": "env", "threadId": "counter"})
+        self.assertIn("attachment task", self.trace(success=False))
+        self.assertFalse(self.mac.sink.requests)
+        self.assertIn("model calls 4", self.trace("--live"))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.assertNotIn("Here", self.mac.sink.text())
         self.mac.db.execute(f"""UPDATE {PREFIX}runs SET payload_json=json_set(payload_json,'$.delegatedTaskId','peer')
                                 WHERE run_id='counter2'""")
-        self.trace("--live")
+        self.assertIn("model calls 1", self.trace("--live"))
         send, = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "T3 send"]
         self.assertEqual(send["agent.t3.completion_delivery"], "acknowledged")
+        call, = [attrs(s) for s in self.mac.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"
+                 and "Here" in attrs(s)["judgment.input"]]
+        self.assertEqual(send["agent.t3.task_id"], call["agent.t3.task_id"])
 
     def test_remote_peer_attachment_is_a_follow_up_on_the_verified_queued_run(self):
         self.remote_peer_attachment({"environmentId": "env", "threadId": "counter", "runId": "counter2"})

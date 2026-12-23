@@ -264,6 +264,20 @@ class T3Test(unittest.TestCase):
         self.assertEqual(json.loads(out.getvalue())["conversations"]["long"]["calls"], 2800)
         self.assertFalse(self.sink.requests)
 
+    def test_live_watcher_finds_a_rollout_after_codex_archives_it(self):
+        active = self.codex.parents[1] / "sessions/2026/01/01" / self.codex.name
+        active.parent.mkdir(parents=True)
+        self.codex.rename(active)
+        self.db.commit()
+        watched = {}
+        args = self.db, self.box.home / ".t3", self.box.project, "p", "main", False, watched
+        with mock.patch.dict(os.environ, self.box.env, clear=True):
+            self.assertEqual(cli.collect(*args, live=True), 2)
+            self.assertIn(active, watched["main"][1])
+            active.rename(self.codex)
+            self.assertEqual(cli.collect(*args, live=True), 0)
+            self.assertIn(self.codex, watched["main"][1])
+
     def test_rejects_an_incomplete_attempt_binding(self):
         self.db.execute(f"UPDATE {PREFIX}run_attempts SET payload_json='{{}}' WHERE thread_id='review'")
         self.assertIn("binding", self.trace(success=False))
@@ -397,6 +411,33 @@ class T3Test(unittest.TestCase):
         self.antigravity_log("counter", [
             request("Remember 17"), response("17"), request("Add four"), response("21"), request("Add two"), response("23"),
         ])
+
+    def test_a_late_helper_cannot_remove_an_accepted_peer_delivery(self):
+        self.peer()
+        self.codex_follow_up()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,'$.nativeItemRef') "
+                        "WHERE thread_id='review' AND type='dynamic_tool'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET run_id='main2' WHERE subagent_id IN ('other-launch','resume')")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET run_id='main2',provider_turn_id='main2' WHERE thread_id='main' "
+                        "AND (node_id IN ('other-launch','resume') OR json_extract(payload_json,'$.output.taskId')='other-launch')")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='main2'")
+        self.trace("--live")
+        self.assertTrue(any(s["name"] == "T3 send" for s in self.sink.spans()))
+        self.codex_child("late", "main", "main", "main2", ["t2"])
+        self.assertIn("No new turns", self.trace("--live"))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 0)
+
+    def test_a_missing_page_index_does_not_remove_an_accepted_peer_delivery(self):
+        self.peer()
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET payload_json=json_remove(payload_json,'$.nativeItemRef') "
+                        "WHERE thread_id='review' AND type='dynamic_tool'")
+        self.trace("--live")
+        self.assertTrue(any(s["name"] == "T3 send" for s in self.sink.spans()))
+        checkpoint, = (self.box.state / "t3/checkpoints").iterdir()
+        checkpoint.unlink()
+        before = len(self.sink.requests)
+        self.export_one_turn_per_page()
+        self.assertEqual(len(self.sink.requests), before)
 
     def test_peer_resumes_the_same_conversation_without_changing_its_parent(self):
         self.peer()

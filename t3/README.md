@@ -99,6 +99,7 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   The watcher adds both directions of the link when it can verify both spans.
 - If a native helper can own a launch or send, the recipient waits for the sender's tool record.
   Later turns in that conversation also wait. The preview reports the number of affected turns in `awaiting_sender`.
+  This count includes attachment deliveries that still need a task ID or a run ID.
   Other workers can still export. A message inside a turn can appear before the watcher can verify the sender.
   Antigravity can start a helper before T3 records its task. Its recipients wait until the sender closes the turn.
   End that turn before you ask the coordinator to check those replies.
@@ -238,6 +239,7 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - `agent.t3.earlier_turns_omitted` counts the whole turns outside that window. `agent.t3.earlier_messages_omitted` counts the messages removed from a partially retained turn. If the last reply alone exceeds the limit, the next input can start without earlier context.
 - A billed Codex attempt without a reply keeps its usage and has error status with `error.type=IncompleteResponse`. The adapter adds no assistant message. Encrypted task text appears as `[encrypted]`.
 - The watcher retries deferred exports. The default receipt directory is `~/.local/state/judgment/t3/`.
+  If Codex archives a rollout, the watcher checks the archive and verifies the session and workspace again.
 - The exporter splits a batch if Judgment returns HTTP 413. If one span still exceeds the limit, the watcher stops exports for that thread. Other threads continue. Check the request size before you retry with `--thread`.
 - If the collector reports rejected spans with HTTP 200, the watcher stops that thread without new receipts. Check the stored span IDs before you retry.
 - A receipt prevents a second upload of the same call. An Antigravity receipt also stores span IDs. A late reply updates the agent and T3 root spans. The first sanitized user label stays with the session.

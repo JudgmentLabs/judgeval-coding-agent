@@ -157,7 +157,7 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool, live: boo
         group = export.trace_spans(body)
         ids = {s["spanId"] for s in group}
         if previous and not previous.keys() <= ids:
-            raise store.Unavailable("An exported turn lost a recorded span.")
+            raise store.Unavailable(f"An exported turn lost a recorded span. Check span {min(previous.keys() - ids)}.")
         # An idle Antigravity turn can wake with a new send while the recipient still runs.
         provisional = active and (previous is None or any(previous.values()) or ids != previous.keys())
         versions = {}
@@ -180,7 +180,7 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool, live: boo
     return pending, unchanged
 
 
-def _select_page(groups: dict, swarm: store.Tree, preview: bool) -> tuple[dict, dict, bool, set[str]]:
+def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool) -> tuple[dict, dict, bool, set[str]]:
     hints = {t: export.trace_spans(body)[-1].pop("livePage", None) for t, body in groups.items()}
     if None in hints.values():
         raise store.Unavailable("Use the same live exporter on all machines.")
@@ -195,7 +195,7 @@ def _select_page(groups: dict, swarm: store.Tree, preview: bool) -> tuple[dict, 
     for link in swarm.links:
         if link.transport != "steered":
             openings.add((link.child, link.received_run or link.child_run))
-        if link.provider_turn in unknown:
+        if link.awaiting_task or link.provider_turn in unknown:
             if not link.message:
                 launches.add(link.child)
             elif link.transport != "steered":
@@ -208,8 +208,9 @@ def _select_page(groups: dict, swarm: store.Tree, preview: bool) -> tuple[dict, 
     for turn, hint in hints.items():
         run = (turn.thread, turn.run)
         # A later request can replay the held message. Keep that conversation in order.
-        if (turn.session in blocked_sessions or turn.thread in launches or run in messages
-                or (turn.sender_thread in senders and run not in openings)):
+        # A helper that starts later cannot withdraw a delivery we have already exported.
+        if turn not in sent and (turn.session in blocked_sessions or turn.thread in launches or run in messages
+                                 or (turn.sender_thread in senders and run not in openings)):
             blocked_sessions.add(turn.session)
             waiting.add(export.binding(turn))
             if not preview:
@@ -391,15 +392,20 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
     # A cancellation or a new launch can change links without a new completed turn.
     generation = hash((tuple(tree.turns), tuple(tree.links), tuple(tree.outgoing),
                        tuple(tree.incoming), tuple(tree.stopped), tuple(tree.attachment_tasks), tree.active_tasks))
-    if not preview and not (plan and (plan.refresh or plan.held)):
+    if not preview and not (plan and (plan.accepted or plan.refresh or plan.held)):
         if not distributed and len(sent) == len(turns) and not any(sent.values()):
             return 0, False
         # A remote worker or Antigravity can wake without a new turn on the parent machine.
         if watched and root in watched:
             checked, paths, prior = watched[root]
             due = distributed and time.time_ns() - checked >= remote.RECHECK_SECONDS * 10**9
-            if prior == generation and not due and all(path.stat().st_mtime_ns < checked for path in paths):
-                return 0, False
+            if prior == generation and not due:
+                try:
+                    if all(path.stat().st_mtime_ns < checked for path in paths):
+                        return 0, False
+                except FileNotFoundError:
+                    # Codex can move a rollout to archived_sessions between checks.
+                    watched.pop(root)
     started = time.time_ns()
     checkpoint = folder / "checkpoints" / session
     saved = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
@@ -410,7 +416,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
             return None
         key = spans._ident(32, "t3-environment", machine)
         index = saved if saved.get("policy") == policy else {}
-        return replace(plan, accepted=index.get("turns", {}).get(key, {}),
+        return replace(plan, accepted={**plan.accepted, **index.get("turns", {}).get(key, {})},
                        verified=frozenset(index.get("verified", {}).get(key, ())))
 
     sessions = store.session_ids(tree.turns)
@@ -435,6 +441,8 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
 
         try:
             children, swarm = remote.assemble(environment, tree, read)
+            if not live and any(link.awaiting_task for link in swarm.links):
+                raise store.Pending("T3 has not confirmed the run for the remote attachment task.")
         except store.Pending as error:
             if live and isinstance(error, store.SnapshotChanged):
                 raise
@@ -473,14 +481,24 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
                 saved.pop("verified", None)
                 saved.pop("turns", None)
             _remember_sessions(checkpoint, saved, groups, policy, environment)
-        accepted, deferred, more, waiting = _select_page(groups, swarm, summary) if live else ({}, {}, False, set())
-        export.connect(groups, swarm, deferred)
+        if plan and not preview:
+            # A prior export can leave receipts beyond this page without an index. Recover their links
+            # and replay rules before any new upload. A receipt alone cannot prove exact history.
+            recover = {export.binding(t) for t in sent
+                       if export.trace_spans(groups[t])[-1].get("livePage", {}).get("deferred")}
+            if recover.intersection(plan.accepted):
+                raise store.Unavailable("The T3 exporter did not restore an accepted turn.")
+            if recover:
+                plan.accepted.update(dict.fromkeys(recover, False))
+                return None, True
+        accepted, deferred, more, waiting = _select_page(groups, swarm, sent, summary) if live else ({}, {}, False, set())
+        export.connect(groups, swarm, deferred, sent)
         if summary:
             print(json.dumps(_progress(session, swarm, groups, sent, len(waiting)), sort_keys=True))
             return len(groups), False
         if preview:
             sent.clear()
-        active = bool(more or swarm.active_tasks or any(not t.end for t in swarm.turns))
+        active = bool(more or waiting or swarm.active_tasks or any(not t.end for t in swarm.turns))
         pending, unchanged = _new_receipts(groups, sent, policy, active, live)
         # A link update or late reply needs the original fields and redaction audit. Rebuild only those turns.
         missing = {export.binding(t) for t in pending if t in sent and

@@ -203,6 +203,25 @@ def decode(reply: dict, root: str, session: str, *, live: bool = False) -> tuple
     return tree, groups
 
 
+def _attachment(link: store.Link, target: store.Message, tasks: list[store.Link], machine: str) -> store.Link:
+    run = link.child_run or target.run
+    # The active task owns its launch. A steer to that run does not create a second task.
+    if run == target.run and target.intent in ("steer", "promoted_queued_to_steer"):
+        return link
+    matches = [task for task in tasks if task.child_run == run
+               or (not task.child_run and target.run == run and task.task == target.task)]
+    if len(matches) > 1:
+        raise store.Unavailable("Two T3 attachment tasks claim the same run.")
+    if not matches:
+        if not target.task and any(not task.child_run for task in tasks):
+            return replace(link, awaiting_task=True)
+        return link
+    task = matches[0]
+    if task.environment != machine or (target.run == run and target.task and target.task != task.task):
+        raise store.Unavailable("The T3 attachment task does not match its recipient.")
+    return replace(link, task=task.task, child_run=run, status=task.status, delivery=task.delivery)
+
+
 def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree]:
     """Walk verified launches first. Only then can a peer message refer to a known recipient."""
     machines = {}
@@ -291,19 +310,7 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree
         key = (link.child, link.message, sender, machines[sender])
         targets = messages.get(key, [])
         if link.attachments and not link.task and len(targets) == 1:
-            target = targets[0]
-            run = link.child_run or target.run
-            # The active task owns its launch. A steer to that run does not create a second task.
-            tasks = attachment_tasks[link.provider_turn, link.child]
-            matches = [task for task in tasks if task.child_run == run
-                       or (not task.child_run and target.run == run and task.task == target.task)]
-            if len(matches) > 1:
-                raise store.Unavailable("Two T3 attachment tasks claim the same run.")
-            if matches and (run != target.run or target.intent not in ("steer", "promoted_queued_to_steer")):
-                task = matches[0]
-                if task.environment != machines[link.child] or (target.run == run and target.task and target.task != task.task):
-                    raise store.Unavailable("The T3 attachment task does not match its recipient.")
-                link = replace(link, task=task.task, child_run=run, status=task.status, delivery=task.delivery)
+            link = _attachment(link, targets[0], attachment_tasks[link.provider_turn, link.child], machines[link.child])
         confirmed = store.delivery(link, targets, provider_runs, stopped)
         if confirmed:
             links.append(confirmed)

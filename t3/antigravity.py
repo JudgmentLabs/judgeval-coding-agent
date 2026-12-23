@@ -59,16 +59,7 @@ def _tool_result(call: dict, output: str, step: int, links: list[Link]) -> tuple
         for link in links:
             if not link.call_id:
                 continue
-            if link.message:
-                # T3 can requeue the same message under a different run ID.
-                matches = (name in SEND_TOOLS and result.get("messageId") == link.message
-                           and result.get("threadId") == link.child)
-            else:
-                child = result.get("childThreadId") or (result.get("remoteChild") or {}).get("threadId")
-                matches = (name == "delegate_task" and result.get("taskId") == link.task
-                           and (child == link.child or (child is None and result.get("remoteChild") is None
-                                                       and result.get("childRunId") is None)))
-            if matches:
+            if link.matches_receipt(name, result):
                 # A retry can return the same delivery. Only the first tool owns the link.
                 links.remove(link)
                 return link.call_id, False

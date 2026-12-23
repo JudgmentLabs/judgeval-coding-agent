@@ -29,6 +29,8 @@ class InvalidRoot(Unavailable):
 
 STOPPED = {"cancelled", "interrupted", "failed"}
 SEND_TOOLS = ("t3_thread_send", "t3_thread_send_attachments")
+T3_TOOLS = {prefix + name: name for prefix in ("t3-code.", "t3-code-direct.", "mcp__t3-code__", "mcp_t3-code_")
+            for name in ("delegate_task", *SEND_TOOLS, "tool_call")}
 
 
 @dataclass(frozen=True)
@@ -100,6 +102,25 @@ class Link:
     environment: str | None = None
     attachments: bool = False
     inferred_launch: bool = False
+    awaiting_task: bool = False
+
+    def matches_receipt(self, name: str, result: dict) -> bool:
+        if self.message:
+            # T3 can requeue the same message under a different run ID.
+            return (name in SEND_TOOLS and result.get("messageId") == self.message
+                    and result.get("threadId") == self.child)
+        if name != "delegate_task" or not self.task or result.get("taskId") != self.task:
+            return False
+        remote = result.get("remoteChild")
+        if remote is not None:
+            return (isinstance(remote, dict) and remote.get("threadId") == self.child
+                    and remote.get("environmentId") == self.environment
+                    and (not remote.get("runId") or not self.child_run or remote["runId"] == self.child_run))
+        # A compact receipt can retain just the task ID.
+        child, run = result.get("childThreadId"), result.get("childRunId")
+        if child is None:
+            return run is None
+        return child == self.child and (not run or not self.child_run or run == self.child_run)
 
 
 @dataclass(frozen=True)
@@ -337,8 +358,6 @@ def tool_receipt(value, depth: int = 0) -> dict:
 
 
 def _t3_calls(db: sqlite3.Connection, thread: str) -> tuple[list, set]:
-    tools = {prefix + name: name for prefix in ("t3-code.", "t3-code-direct.", "mcp__t3-code__", "mcp_t3-code_")
-             for name in ("delegate_task", *SEND_TOOLS, "tool_call")}
     rows = db.execute(f"""
         SELECT rowid, provider_turn_id, CASE WHEN json_extract(payload_json, '$.nativeItemRef.strength') = 'strong'
                    THEN json_extract(payload_json, '$.nativeItemRef.nativeId') END,
@@ -349,13 +368,13 @@ def _t3_calls(db: sqlite3.Connection, thread: str) -> tuple[list, set]:
                         json_extract(payload_json, '$.input.arguments.environmentId'))
         FROM orchestration_v2_projection_turn_items
         WHERE thread_id = ? AND type = 'dynamic_tool' AND status = 'completed'
-          AND json_extract(payload_json, '$.toolName') IN ({','.join('?' for _ in tools)})
+          AND json_extract(payload_json, '$.toolName') IN ({','.join('?' for _ in T3_TOOLS)})
         ORDER BY json_extract(payload_json, '$.startedAt'), json_extract(payload_json, '$.ordinal')
-    """, (thread, *tools))
+    """, (thread, *T3_TOOLS))
     calls = []
     rejected = set()
     for item, turn, call, start, end, tool, wrapped, output, environment in rows:
-        name = wrapped if tools[tool] == "tool_call" else tools[tool]
+        name = wrapped if T3_TOOLS[tool] == "tool_call" else T3_TOOLS[tool]
         if name not in ("delegate_task", *SEND_TOOLS):
             continue
         result = tool_receipt(output)
