@@ -38,6 +38,9 @@ If an upload takes longer than expected, run the preview in a second terminal. T
 
 After a restart, `--follow` alone watches only new threads. To resume a swarm, preview its top-level thread. Then run `judgment-trace t3 --thread "$id" --follow`. Keep the receipts to avoid duplicate uploads.
 
+If an older version exported a subagent first, its receipt still blocks the parent export. The command cannot merge the two histories after upload.
+Keep the original trace and receipts. Deleting receipts can duplicate calls. Start a new top-level thread for future work.
+
 ## Read the links
 
 Suppose Codex delegates to Claude and Antigravity. Claude then sends Antigravity a follow-up.

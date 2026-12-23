@@ -1083,14 +1083,20 @@ class T3Test(unittest.TestCase):
         self.assertEqual(len(roots(self.sink.spans())), 2)
 
     def test_watcher_keeps_the_start_time_when_the_database_is_locked(self):
-        locked = sqlite3.OperationalError("database is locked")
         self.db.commit()
         with ExitStack() as stack:
+            reader = sqlite3.connect(self.data / "statev2.sqlite", timeout=0)
+            stack.callback(reader.close)
+            self.db.execute("BEGIN EXCLUSIVE")
+            with self.assertRaises(sqlite3.OperationalError) as locked:
+                cli.store.project_id(reader, self.box.project)
+            self.db.rollback()
+
             stack.enter_context(mock.patch.dict(os.environ, self.box.env, clear=True))
             stack.enter_context(mock.patch.object(Path, "cwd", return_value=self.box.project))
             stack.enter_context(mock.patch("sys.argv", ["judgment-trace t3", "--follow"]))
-            stack.enter_context(mock.patch.object(cli.store, "project_id", side_effect=[locked, "p"]))
-            discover = stack.enter_context(mock.patch.object(cli.store, "roots", side_effect=[locked, ["main"]]))
+            stack.enter_context(mock.patch.object(cli.store, "project_id", side_effect=[locked.exception, "p"]))
+            discover = stack.enter_context(mock.patch.object(cli.store, "roots", side_effect=[locked.exception, ["main"]]))
             stack.enter_context(mock.patch.object(cli.time, "sleep", side_effect=[None, None, KeyboardInterrupt]))
             with self.assertRaises(KeyboardInterrupt):
                 cli.main()
