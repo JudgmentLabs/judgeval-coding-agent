@@ -423,8 +423,10 @@ def _native_calls(db: sqlite3.Connection, turns: list[Turn], tasks: dict[str, Li
                     raise Unavailable("A native command belongs to another provider session.")
                 if not owner:
                     # A background send can follow the parent reply. A later resume cannot claim it.
-                    candidates = (t for t in turns if t.session == parent.session and start and t.start and t.start <= start)
-                    owner = max(candidates, key=lambda t: t.start, default=parent)
+                    at = milliseconds(start) if start else None
+                    candidates = (t for t in turns if t.session == parent.session and t.start
+                                  and at is not None and milliseconds(t.start) <= at)
+                    owner = max(candidates, key=lambda t: milliseconds(t.start), default=parent)
                 yield owner.provider_turn, call, start, end, name, result, environment, sender, native_turn
 
 

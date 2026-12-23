@@ -104,6 +104,9 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   Other workers can still export. A message inside a turn can appear before the watcher can verify the sender.
   Antigravity can start a helper before T3 records its task. Its recipients wait until the sender closes the turn.
   End that turn before you ask the coordinator to check those replies.
+- If the coordinator is the only possible sender, the watcher can publish the worker before it identifies the source turn.
+  `awaiting_link` counts deliveries that still need that turn. Collect the result of each pending Codex script with `wait`.
+  Check that `awaiting_link` and `awaiting_sender` both reach zero before you close the swarm.
 - The watcher sends a large backlog in pages of complete turns. Each machine can start another turn until its page reaches 64 MiB of input.
   A single turn can exceed this target. The watcher stores repeated input once and restores the full request for each upload.
   Divide large tasks at review points.
@@ -270,4 +273,6 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - The exporter splits a batch if Judgment returns HTTP 413. If one span still exceeds the limit, the watcher stops exports for that thread. Other threads continue. Check the request size before you retry with `--thread`.
 - If the collector reports rejected spans with HTTP 200, the watcher stops that thread without new receipts. Check the stored span IDs before you retry.
 - A receipt prevents a second upload of the same call. A late reply updates the agent and T3 root spans. The first sanitized user label stays with the session.
+- Earlier receipts can lack link versions. The first export after an upgrade can refresh linked spans and the root once.
+  It does not upload previous model calls again. Compare the stored IDs with the preview.
 - A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.

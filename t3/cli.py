@@ -155,15 +155,12 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
     unchanged = set()
     for turn, body in groups.items():
         previous = sent.get(turn)
-        if previous == {}:
-            continue
         group = export.trace_spans(body)
         ids = {s["spanId"] for s in group}
         if previous and not previous.keys() <= ids:
             raise store.Unavailable(f"An exported turn lost a recorded span. Check span {min(previous.keys() - ids)}.")
-        # Legacy final receipts contain only span IDs. Do not resend a settled turn on upgrade.
-        if previous and not any(previous.values()) and previous.keys() == ids:
-            continue
+        # Earlier releases kept only the policy and, for Antigravity, the span IDs.
+        legacy = previous is not None and not any(previous.values())
         versions = {}
         for span in group:
             key = span["spanId"]
@@ -175,12 +172,19 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
                 continue
             version = _link_version(span) if kind in ("tool", "span", "agent") else ""
             versions[key] = version
+            if legacy and (not previous or key in previous):
+                # Refresh both ends of a delivery once. Never upload the old model calls again.
+                if not export.field(span, "judgment.link.source_span_id") and not export.field(span, "judgment.link.target_span_id"):
+                    unchanged.add(key)
+                continue
             if previous and key in previous:
                 if previous[key] and previous[key].removesuffix(":partial") != version:
                     continue
                 if kind == "agent" and ids != previous.keys():
                     continue
                 unchanged.add(key)
+        if legacy and ids <= unchanged:
+            continue
         if active and versions != previous:
             # Finalize the host once the swarm settles. Keep link versions for late receipts.
             versions[group[-1]["spanId"]] += ":partial"
@@ -384,7 +388,7 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
             hosts: dict[str, remote.Host] | None = None, live: bool = False) -> int:
     total = 0
     while True:
-        plan = export.LivePage({}, preview) if live else None
+        plan = export.LivePage({}, preview, coordinator=root) if live else None
         count = None
         while count is None:
             count, more = _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan)
@@ -532,13 +536,15 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         if unverified and not live:
             raise store.Unavailable("T3 cannot confirm which native helper issued this request.")
         accepted, deferred, more, waiting = _select_page(groups, swarm, sent, summary, unverified) if live else ({}, {}, False, set())
-        export.connect(groups, swarm, deferred, sent)
+        pending_links = export.connect(groups, swarm, deferred, sent)
         if summary:
-            print(json.dumps(_progress(session, swarm, groups, sent, waiting, environment), sort_keys=True))
+            report = _progress(session, swarm, groups, sent, waiting, environment)
+            report["awaiting_link"] = pending_links
+            print(json.dumps(report, sort_keys=True))
             return len(groups), False
         if preview:
             sent.clear()
-        active = bool(more or waiting or swarm.active_tasks or any(not t.end for t in swarm.turns))
+        active = bool(more or waiting or pending_links or swarm.active_tasks or any(not t.end for t in swarm.turns))
         pending, unchanged = _new_receipts(groups, sent, policy, active)
         # A link update or late reply needs the original fields and redaction audit. Rebuild only those turns.
         missing = {export.binding(t) for t in pending if t in sent and

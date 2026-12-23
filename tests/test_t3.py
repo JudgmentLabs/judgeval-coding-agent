@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 import unittest
 from contextlib import ExitStack
+from functools import partial
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
@@ -171,9 +172,9 @@ class T3Test(unittest.TestCase):
 
     def export_one_turn_per_page(self):
         self.db.commit()
-        page = cli.export.LivePage
+        page = partial(cli.export.LivePage, remaining=1)
         with mock.patch.dict(os.environ, self.box.env, clear=True), \
-                mock.patch.object(cli.export, "LivePage", lambda *args: page(*args, remaining=1)):
+                mock.patch.object(cli.export, "LivePage", page):
             args = self.db, self.box.home / ".t3", self.box.project, "p", "main", False
             cli.collect(*args, live=True)
             self.assertEqual(cli.collect(*args, live=True), 0)

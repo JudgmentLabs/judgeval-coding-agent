@@ -28,6 +28,7 @@ class LivePage:
     refresh: frozenset[str] = frozenset()
     held: frozenset[str] = frozenset()
     remaining: int = 64 * 1024 * 1024
+    coordinator: str | None = None
 
 
 def binding(turn: Turn) -> str:
@@ -224,6 +225,8 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
     for link in links:
         key = delivery_id(link)
         calls.pop(key, None)
+        if link.inferred_launch and link.task in stopped:
+            continue
         # A projected tool and the Codex rollout can identify the exact turn without any printed output.
         native = link.native_sender, link.native_turn
         if native in codex_owners:
@@ -234,7 +237,9 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
                                 for c in commands):
             continue
         matches = []
+        sender_turns = set()
         unverified = False
+        pending_script = False
         # T3 can assign a command to a newer parent turn before the helper returns its receipt.
         start = milliseconds(link.start) if link.start else None
         end = milliseconds(link.end) if link.end else None
@@ -249,10 +254,10 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
                     continue
                 if command.turn != turn.provider_turn and not overlap:
                     continue
-                if overlap and (command.agent or command.turn != turn.provider_turn) and not (
-                    link.inferred_launch and link.task in stopped
-                ):
+                if overlap and command.agent:
                     unverified = True
+                elif command.turn != turn.provider_turn and command.end is None:
+                    pending_script = True
             elif bool(link.message) != (command.name in SEND_TOOLS):
                 continue
             elif link.call_id and command.call == link.call_id:
@@ -261,6 +266,8 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
                 continue
             elif command.agent and not command.results and (overlap or command.turn == turn.provider_turn):
                 unverified = True
+            if link.native_sender and overlap:
+                sender_turns.add(command.turn)
             for result in command.results:
                 name = command.name
                 if command.wrapped:
@@ -277,13 +284,17 @@ def _native_receipts(commands: list[_Command], turn: Turn, links: list[Link], ba
             if any(c.agent != first.agent and (first.end is None or c.start <= first.end) for c in matches):
                 calls[key] = None
             else:
-                calls[key] = [first.turn, None if first.wrapped else first.call, first.agent or turn.session]
+                # A background script can echo a receipt that the same agent already returned in the T3 turn.
+                owner = next((c for c in matches if c.turn == turn.provider_turn and c.agent == first.agent), first)
+                calls[key] = [owner.turn, None if owner.wrapped else owner.call, owner.agent or turn.session]
         elif link.native_sender:
-            # T3 records the command on its native child thread even when exec prints no result.
-            calls[key] = ([turn.provider_turn, link.call_id, link.native_sender]
-                          if any(c.agent == link.native_sender for c in commands) else None)
+            # T3 identified the helper but omitted the turn. A later resume can have its own commands.
+            calls[key] = [sender_turns.pop(), link.call_id, link.native_sender] if len(sender_turns) == 1 else None
         elif unverified:
             calls[key] = None
+        elif pending_script:
+            # The coordinator is known. Only the source turn must wait for the script's result.
+            calls[key] = [None, None, turn.session]
     return calls
 
 
@@ -383,7 +394,8 @@ def deliveries(tree: Tree) -> Iterator[tuple[Link, list[Turn], Turn | None]]:
         yield link, children, arrival
 
 
-def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]], sent: dict) -> None:
+def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]], sent: dict) -> int:
+    pending_links = 0
     bound = [turn for turn in tree.turns if turn.provider_turn]
     by_turn = {turn.provider_turn: turn for turn in bound}
     if len(by_turn) != len(bound):
@@ -413,6 +425,10 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
             if verified[key] is None:
                 continue
             provider_turn, call, agent = verified[key]
+            if provider_turn is None:
+                pending_links += 1
+                provider_turn = parent.provider_turn
+                link = replace(link, end=None)
             issuer = by_turn.get(provider_turn)
             if not issuer or issuer.thread != parent.thread or issuer.session != parent.session:
                 raise Unavailable("A T3 command belongs to another provider session.")
@@ -438,6 +454,7 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
                 ("agent.t3.message_id", spans._ident(32, "t3-message", turn.opening_message)),
                 ("agent.t3.sender_agent_id", senders.pop()),
             ]))
+    return pending_links
 
 
 def _annotate_agents(group: list[dict], events: list[dict], session: providers.Session) -> None:
@@ -727,7 +744,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             if summary:
                 for span in group:
                     # The host span uses the coordinator's first prompt and latest reply.
-                    if preview or deferred or span is not group[-1]:
+                    if preview or deferred or turn.thread != page.coordinator or span is not group[-1]:
                         span["attributes"] = [a for a in span["attributes"] if a["key"] not in
                                               (*spans._TEXT_KEYS, "judgment.llm.tool_calls")]
                     span["summaryOnly"] = True
