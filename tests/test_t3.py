@@ -936,11 +936,23 @@ class T3Test(unittest.TestCase):
         self.assertEqual(last["agent.t3.task_id"], send["agent.t3.task_id"])
         self.assertEqual(first["agent.t3.task_id"], send["agent.t3.task_id"])
 
-    def test_canceled_launch_and_later_peer_run_do_not_share_a_delivery(self):
+    def cancel_peer_launch(self):
         self.peer()
         self.db.execute(f"UPDATE {PREFIX}runs SET status='cancelled' WHERE run_id='counter1'")
         self.db.execute(f"DELETE FROM {PREFIX}run_attempts WHERE run_id='counter1'")
         self.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled' WHERE subagent_id='other-launch'")
+
+    def test_a_legacy_peer_run_can_still_need_proof_of_its_original_parent(self):
+        self.cancel_peer_launch()
+        self.run_helper_script()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','weak')
+            WHERE json_extract(payload_json,'$.output.taskId')='other-launch'""")
+        self.export_without_native_receipts("codex", "main", "t1")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual((report["awaiting_link"], report["awaiting_sender"]), (1, 0))
+
+    def test_canceled_launch_and_later_peer_run_do_not_share_a_delivery(self):
+        self.cancel_peer_launch()
         self.trace()
         spans = self.sink.spans()
         sender, = [attrs(s) for s in spans if attrs(s).get("gen_ai.tool.call.id") == "send"]
@@ -2152,27 +2164,85 @@ class T3Test(unittest.TestCase):
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, "helper"])
         self.assertIn("No new turns", self.trace("--live"))
 
-    def test_a_legacy_send_keeps_one_link_when_a_claude_helper_claims_it_in_an_earlier_turn(self):
-        self.background_claude_send()
+    def export_without_native_receipts(self, driver, session, turn):
         self.db.commit()
         # The previous exporter used the projected turn and had no native helper receipts.
         with mock.patch.dict(os.environ, self.box.env, clear=True), \
                 mock.patch.object(cli.export, "_native_receipts", return_value={}):
             cli.collect(self.db, self.box.home / ".t3", self.box.project, "p", "main", False)
-        original, = [s for s in self.sink.spans() if s["name"] == "T3 send"]
-        receipt = self.box.state / "t3" / cli.spans._ident(32, "claudeAgent", "review", "next")
+
+        receipt = self.box.state / "t3" / cli.spans._ident(32, driver, session, turn)
         receipt.write_text(receipt.read_text().splitlines()[0])
+
+    def export_legacy_claude_send(self):
+        self.export_without_native_receipts("claudeAgent", "review", "next")
+        original, = [s for s in self.sink.spans() if s["name"] == "T3 send"]
+        return original
+
+    def test_a_sibling_delivery_cannot_erase_the_legacy_link_of_a_claude_helper(self):
+        self.background_claude_send()
+        rows = [json.loads(row) for row in self.claude.read_text().splitlines()]
+        rows[5]["message"]["content"][1]["name"] = "mcp__t3-code__t3_thread_send"
+        write_log(self.claude, rows)
+        self.add("turn_items", "review", "review2", "review2", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "nativeItemRef": {"nativeId": "sum", "strength": "strong"},
+            "startedAt": iso(START + 4400), "completedAt": END,
+            "output": {"threadId": "main", "messageId": "second", "runId": "main1", "delivery": "steered"},
+        }))
+        self.add("turn_items", "main", "main1", "main1", "user_message", None, "completed", json.dumps({
+            "messageId": "second", "senderThreadId": "review", "startedAt": iso(START + 4800),
+        }))
+        original = self.export_legacy_claude_send()
+        target = attrs(original)["judgment.link.target_span_id"]
         self.trace("--live")
         self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_link"], 1)
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        self.assertEqual(attrs(latest[target]).get("judgment.link.source_span_id"), original["spanId"])
         self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
             WHERE thread_id='review' AND type='dynamic_tool'""")
         self.assertIn("model calls 0", self.trace("--live"))
         latest = {s["spanId"]: s for s in self.sink.spans()}
-        target = attrs(original)["judgment.link.target_span_id"]
         send, = [s for s in latest.values() if attrs(s).get("judgment.link.target_span_id") == target]
         self.assertEqual(send["spanId"], original["spanId"])
         self.assertEqual(attrs(latest[send["parentSpanId"]])["judgment.agent_id"], "helper")
         self.assertEqual(attrs(latest[target])["judgment.link.source_span_id"], send["spanId"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def steer_from_background_claude(self):
+        self.background_claude_send()
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET provider_turn_id='counter2',
+            payload_json=json_set(payload_json,'$.startedAt',?,'$.inputIntent','steer','$.text','Add two')
+            WHERE run_id='counter2' AND type='user_message'""", (iso(START + 2500),))
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET
+            payload_json=json_set(payload_json,'$.output.structuredContent.delivery','steered')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+
+    def test_an_unverified_steer_reports_a_pending_link_before_the_first_upload(self):
+        self.steer_from_background_claude()
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual((report["awaiting_link"], report["awaiting_sender"]), (1, 0))
+        self.trace("--live")
+        root, = roots(self.sink.spans())
+        self.assertEqual(attrs(root)["agent.t3.snapshot"], "partial")
+        message, = [s for s in self.sink.spans() if s["name"] == "T3 message"]
+        self.assertNotIn("agent.t3.sender_agent_id", attrs(message))
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_an_unverified_legacy_steer_keeps_its_message_until_the_helper_is_known(self):
+        self.steer_from_background_claude()
+        original = self.export_legacy_claude_send()
+        message = attrs(original)["judgment.link.target_span_id"]
+        self.codex_follow_up()
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_link"], 1)
+        self.assertIn("model calls 1", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        self.assertEqual(attrs(latest[message]).get("judgment.link.source_span_id"), original["spanId"])
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.nativeItemRef.strength','strong')
+            WHERE thread_id='review' AND type='dynamic_tool'""")
+        self.assertIn("model calls 0", self.trace("--live"))
+        latest = {s["spanId"]: s for s in self.sink.spans()}
+        self.assertEqual(attrs(latest[message])["agent.t3.sender_agent_id"], "helper")
+        self.assertEqual(attrs(latest[message])["judgment.link.source_span_id"], original["spanId"])
         self.assertIn("No new turns", self.trace("--live"))
 
     def test_claude_send_message_moves_the_task_but_keeps_both_child_requests(self):

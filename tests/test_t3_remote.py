@@ -831,6 +831,23 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("model calls 1", self.trace("--live"))
         self.assertIn("No new turns", self.trace("--live"))
 
+    def test_an_ssh_outage_cannot_erase_a_verified_local_antigravity_session(self):
+        self.mac.thread("planner", "antigravity", "main")
+        self.mac.turn("planner", "antigravity", "planner:turn:1")
+        self.mac.launch("main", "planner", "plan")
+        self.set_run(self.mac, "planner1", "running")
+        ssh = self.mac.box.dir / "ssh"
+        working = ssh.read_text()
+        ssh.write_text("#!/bin/sh\nexit 255\n")
+        self.assertIn("Cannot reach", self.trace("--live", success=False))
+        self.assertFalse(self.mac.sink.requests)
+        self.mac.antigravity_log("planner", [local.request("Initial plan"), local.response("17")])
+        self.set_run(self.mac, "planner1", "completed")
+        self.mac.switch_antigravity_session()
+        ssh.write_text(working)
+        self.assertIn("model calls 5", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+
     def test_a_remote_binding_request_cannot_read_an_arbitrary_local_path(self):
         folder = self.mac.box.dir / "receipts"
         folder.mkdir()
@@ -1517,6 +1534,22 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.dev.add("runs", "review", "review2", 2, END, "cancelled", '{"userMessageId":"another"}')
         self.assertIn("recipient", self.trace("--live", success=False))
         self.assertFalse(self.mac.sink.requests)
+
+    def test_a_canceled_queue_entry_cannot_hide_the_run_that_received_the_message(self):
+        self.send("main", delivery="queued")
+        self.resume("main")
+        self.dev.add("runs", "review", "retired", 3, END, "cancelled", '{"userMessageId":"follow"}')
+        self.dev.db.execute(f"DELETE FROM {PREFIX}turn_items WHERE run_id='review2' AND type='user_message'")
+        self.assertIn("recipient", self.trace("--live", success=False))
+        self.dev.add("turn_items", "review", "retired", None, "user_message", None, "pending",
+                     json.dumps({"messageId": "follow", "linkedSender": self.parent, "inputIntent": "queued_turn"}))
+        self.assertIn("recipient", self.trace("--live", success=False))
+        self.assertFalse(self.mac.sink.requests)
+        self.incoming("review", "review2", "follow", self.parent)
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([call.get("agent.t3.sender_agent_id") for call in calls], [None, None, "main", "main"])
+        self.assertIn("No new turns", self.trace("--live"))
 
     def test_remote_follow_up_identifies_its_own_task(self):
         self.follow_up()

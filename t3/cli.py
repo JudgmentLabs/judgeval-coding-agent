@@ -94,11 +94,13 @@ def _settings(cwd: Path, preview: bool) -> tuple[dict, dict]:
 
 
 @contextlib.contextmanager
-def _lock(folder: Path):
+def _lock(folder: Path, checkpoint: Path, saved: dict):
     flush._private_state(folder)
     with (folder / "export.lock").open("a") as handle:
         if not flush._try_lock(handle.fileno()):
             raise store.Pending("Another T3 export is active.")
+        if checkpoint.exists() and json.loads(checkpoint.read_text()) != saved:
+            raise store.Pending("Another watcher updated the T3 trace.")
         yield
 
 
@@ -182,12 +184,19 @@ def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[
         for span in group:
             key = span["spanId"]
             kind = export.field(span, "judgment.span_kind")
+            if span.pop("pendingSource", False) and previous and previous.get(key):
+                # Wait for the sender before replacing either end of a stored delivery.
+                versions[key] = previous[key].removesuffix(":partial")
+                unchanged.add(key)
+                continue
             if previous and key in previous and kind == "agent" and span is not group[-1] and turn.driver == "claudeAgent":
                 # Claude moves the task to the resumed turn. Its log cannot restore the earlier stop time or status.
                 versions[key] = previous[key]
                 unchanged.add(key)
                 continue
             version = export.link_version(span) if kind in ("tool", "span", "agent") else ""
+            if span is group[-1] and export.uses_legacy_links(previous, span):
+                version = "legacy-" + version
             versions[key] = version
             if previous and kind == "agent" and ids != previous.keys():
                 continue
@@ -266,6 +275,12 @@ def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unv
     return accepted, deferred, more, waiting
 
 
+def _antigravity_bindings(turns: list[store.Turn]):
+    for turn in turns:
+        if turn.driver == "antigravity" and turn.provider_turn and turn.session and turn.native_turn:
+            yield turn, export.binding(turn)
+
+
 def _remember_sessions(checkpoint: Path, saved: dict, groups: dict, policy: str, environment: str, swarm: store.Tree) -> None:
     # A session can change while its sender is open or before Judgment acknowledges the first upload.
     verified = {machine: set(keys) for machine, keys in saved.get("verified", {}).items()}
@@ -278,13 +293,13 @@ def _remember_sessions(checkpoint: Path, saved: dict, groups: dict, policy: str,
             if sender and arrival in groups and not link.native_sender and not link.awaiting_task:
                 machine = spans._ident(32, "t3-environment", swarm.machines.get(sender.thread, environment))
                 verified.setdefault(machine, set()).add(export.primary_delivery(sender, export.delivery_id(link)))
-    for turn in swarm.turns:
-        if turn.driver != "antigravity" or not (turn.provider_turn and turn.session and turn.native_turn):
+    for turn, binding in _antigravity_bindings(swarm.turns):
+        if turn.previous_session and turn not in groups:
             continue
         # A restart can replace the session before the first turn closes. Save its verified identity without reading the log.
         machine = spans._ident(32, "t3-environment", swarm.machines.get(turn.thread, environment))
         bindings = verified.setdefault(machine, set())
-        bindings.add(export.binding(turn))
+        bindings.add(binding)
         if turn in groups:
             root = export.trace_spans(groups[turn])[-1]
             # Keep the ACP step ID if T3 confirms its own tool ID after the first upload.
@@ -508,6 +523,13 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
     swarm = tree
     children = {}
     if distributed:
+        # An SSH outage can outlast a local ACP session. Save only the current binding after consent checks.
+        if live and not preview and saved.get("policy", policy) == policy:
+            known = set(verified(environment))
+            if any(key not in known and not t.previous_session for t, key in _antigravity_bindings(tree.turns)):
+                with _lock(folder, checkpoint, saved):
+                    _remember_sessions(checkpoint, saved, {}, policy, environment, tree)
+
         def read(target: str, sources: dict[str, store.Origin]):
             page = page_for(target)
             data = dict(environment=target, sources={k: asdict(v) for k, v in sources.items()}, rules=_rules(options),
@@ -550,9 +572,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         raise store.Pending("T3 has not assigned the send to a provider turn yet.")
 
     # SSH can take time. Keep the upload lock free and check ownership again after collection.
-    with contextlib.nullcontext() if preview else _lock(folder):
-        if not preview and checkpoint.exists() and json.loads(checkpoint.read_text()) != saved:
-            raise store.Pending("Another watcher updated the T3 trace.")
+    with contextlib.nullcontext() if preview else _lock(folder, checkpoint, saved):
         sent = _sent_turns(receipts, policy)
         # The previous exporter stored Antigravity span IDs without link versions.
         # Only the original machine can match those IDs to its ACP steps.

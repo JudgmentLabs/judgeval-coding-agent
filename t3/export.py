@@ -343,6 +343,14 @@ def delivery_id(link: Link) -> str:
     return _delivery_id(link.message, link.task)
 
 
+def _steered_message(link: Link, arrival: list[dict]) -> dict:
+    # A steer arrives inside an existing turn. Its root still belongs to the original launch.
+    target = _host_span(arrival, "T3 message", delivery_id(link), link.received_at, link.received_at, link.transport)
+    if link.task and link.received_run == link.child_run:
+        target["attributes"].append(spans._attr("agent.t3.task_id", spans._ident(32, "t3-task", link.task)))
+    return target
+
+
 def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: list[dict] | None, owner: str,
           deferred: list[dict], previous: dict | None) -> None:
     task = spans._ident(32, "t3-task", link.task) if link.task else None
@@ -390,13 +398,10 @@ def _link(link: Link, parent: list[dict], children: list[list[dict]], arrival: l
         return
     target = arrival[-1]
     if link.transport == "steered":
-        # A steer arrives inside an existing turn. Its root still belongs to the original launch.
-        target = _host_span(arrival, "T3 message", message, link.received_at, link.received_at, link.transport)
+        target = _steered_message(link, arrival)
         if not source_turn:
             # A native helper can send the message. Identify it when the source turn closes.
             sender = None
-        if task and link.received_run == link.child_run:
-            target["attributes"].append(spans._attr("agent.t3.task_id", task))
     if invocation:
         if field(invocation, "judgment.link.target_span_id") or field(target, "judgment.link.source_span_id"):
             raise Unavailable("A T3 span has conflicting links.")
@@ -433,6 +438,11 @@ def deliveries(tree: Tree) -> Iterator[tuple[Link, list[Turn], Turn | None]]:
         arrival = next((t for t in children if t.run == run
                         and (not link.target_turn or t.provider_turn == link.target_turn)), None)
         yield link, children, arrival
+
+
+def uses_legacy_links(receipt: dict | None, root: dict) -> bool:
+    # A sibling delivery can upgrade a policy-only receipt before the helper confirms its own tool.
+    return receipt is not None and (not receipt or receipt.get(root["spanId"], "").startswith("legacy-"))
 
 
 def link_version(span: dict) -> str:
@@ -482,15 +492,25 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
                 raise Unavailable("Two T3 tasks claim the same run.")
         if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
-        previous = sent.get(parent)
         source = groups.get(parent) or deferred.get(parent)
+        previous = sent.get(parent)
+        if source and uses_legacy_links(previous, source[-1]):
+            previous = {}
         verified = source[-1].get("nativeReceipts", {}) if source else {}
         key = delivery_id(link)
         if key in verified:
             if verified[key] is None:
-                # Older exporters could accept the recipient before they identified the actual sender.
-                if arrival in sent:
+                if link.transport == "steered" and arrival in groups:
+                    # A message inside a turn can arrive before the helper's receipt.
+                    target = _steered_message(link, groups[arrival])
+                    target["attributes"].append(spans._attr("agent.t3.message_id", key))
+                    target["pendingSource"] = True
                     pending_links += 1
+                elif any(child in sent for child in children):
+                    # Older exporters could accept a child before they identified its parent or sender.
+                    pending_links += 1
+                    if arrival in groups:
+                        groups[arrival][-1]["pendingSource"] = True
                 continue
             provider_turn, call, agent = verified[key]
             if provider_turn is None:

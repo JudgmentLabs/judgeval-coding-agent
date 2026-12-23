@@ -263,7 +263,10 @@ def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: l
              delegated: set[str]) -> Link | None:
     # T3 can move a message between runs. Its ID, sender, and recipient stay the same.
     if not targets and stopped_before_start(stopped, link):
-        return None
+        # Another run can already contain the message before T3 records its sender.
+        if not any(turn.opening_message == link.message for (thread, _), runs in provider_runs.items()
+                   if thread == link.child for turn in runs):
+            return None
     if len(targets) != 1:
         raise Unavailable("T3 could not confirm the message recipient.")
     target = targets[0]
@@ -462,8 +465,17 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
     outgoing = []
     incoming = []
     local_messages = {}
+    provider_runs = {}
+    for turn in turns:
+        provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
+    stopped = [row for row in stopped if row[:2] not in provider_runs]
+    canceled = {(thread, run) for thread, run, _ in stopped}
+    opened = {(turn.thread, turn.opening_message) for turn in turns if turn.opening_message} if stopped else set()
     for thread in calls:
         for item in _messages(db, thread):
+            # The canceled queue item can remain visible after another run receives the same message.
+            if (thread, item.run) in canceled and (thread, item.message) in opened:
+                continue
             if item.sender_environment or item.sender not in calls:
                 incoming.append(item)
             else:
@@ -472,10 +484,6 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
     matched_tasks = set()
     delegated = {task.child for task in tasks.values()}
     sources = {(t.thread, t.provider_turn) for t in turns if t.provider_turn}
-    provider_runs = {}
-    for turn in turns:
-        provider_runs.setdefault((turn.thread, turn.run), []).append(turn)
-    stopped = [row for row in stopped if row[:2] not in provider_runs]
     for thread in sorted(calls):
         # Prefer a bound receipt if a duplicate of the same message still lacks its turn.
         calls[thread].sort(key=lambda row: ((thread, row[0]) not in sources, row[2] or ""))

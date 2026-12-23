@@ -112,6 +112,9 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
   If T3 has not assigned the send to a provider turn, wait for that assignment. Do not repeat the send.
   If a completed delegation lacks a provider turn, the watcher must wait before it can export the swarm.
   A canceled send or a send outside the swarm needs no delivery link.
+  A canceled queue entry can share its message ID with a later run.
+  If that run received the message, the watcher waits for its sender record before the first upload.
+  A message inside an existing turn can appear first. Its link stays pending until the sender is known.
   Check that `awaiting_link` and `awaiting_sender` both reach zero before you close the swarm.
 - The watcher sends a large backlog in pages of complete turns. Each machine can start another turn until its page reaches 64 MiB of input.
   A single turn can exceed this target. The watcher stores repeated input once and restores the full request for each upload.
@@ -160,6 +163,8 @@ Only a receipt confirms that the collector accepted the upload.
 After an upgrade, run one live export before a sender changes sessions. This preserves the sender of a message without a send record.
 One successful live check can save a hash of the Antigravity session binding while the first turn is open.
 The watcher does not read that turn's log.
+The watcher saves verified local bindings before it contacts a remote machine.
+A remote session needs a successful remote check.
 A dry run saves no evidence. Start the watcher before the first session ends.
 The watcher can recover missed Antigravity turns after a session change.
 It first checks the old session's initial turn against a receipt or checkpoint for the same root, destination and capture policy.
