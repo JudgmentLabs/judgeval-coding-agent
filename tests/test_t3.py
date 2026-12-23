@@ -1869,8 +1869,8 @@ class T3Test(unittest.TestCase):
         self.add("turn_items", owner_thread, run, run, "subagent", name, "completed", "{}")
         source = {"subagent": {"thread_spawn": {"parent_thread_id": parent}}}
         events = [("session_meta", {"id": name, "cwd": str(self.box.project), "source": source})]
-        for root in roots:
-            turn = name + root
+        for ordinal, root in enumerate(roots, 1):
+            turn = f"{name}t{ordinal}"
             events.extend([
                 ("event_msg", {"type": "task_started", "turn_id": turn, "root_turn_id": root}),
                 ("response_item", {"type": "message", "role": "user", "content": [{"type": "input_text", "text": turn}]}),
@@ -1878,9 +1878,12 @@ class T3Test(unittest.TestCase):
                 ("token_usage_record", {"response_id": turn, "usage": {"input_tokens": 5, "output_tokens": 1}}),
                 ("event_msg", {"type": "task_complete", "turn_id": turn}),
             ])
-        write_log(self.codex.with_name(f"rollout-date-{name}.jsonl"), [
+        path = self.codex.with_name(f"rollout-date-{name}.jsonl")
+        rows = [
             {"timestamp": iso(START + 10 * i), "type": kind, "payload": data} for i, (kind, data) in enumerate(events)
-        ])
+        ]
+        write_log(path, rows)
+        return path, rows
 
     def codex_follow_up(self, ordinal=2):
         turn = f"t{ordinal}"
@@ -1951,6 +1954,60 @@ class T3Test(unittest.TestCase):
         self.assertNotIn("judgment.output", attrs(failed))
         self.assertEqual(attrs(failed)["judgment.input"], attrs(retry)["judgment.input"])
         self.assertLessEqual(int(failed["endTimeUnixNano"]), int(retry["startTimeUnixNano"]))
+
+    def test_codex_waits_for_the_resumed_child_before_saving_the_parent_receipt(self):
+        self.codex_follow_up()
+        path, rows = self.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
+        second = next(i for i, row in enumerate(rows) if row["payload"].get("turn_id") == "helpert2")
+        write_log(path, rows[:second])
+        self.assertIn("child turn", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+        write_log(path, rows)
+        self.trace()
+        self.assertIn("No new turns", self.trace())
+        calls = [attrs(s)["gen_ai.response.id"] for s in self.sink.spans()
+                 if attrs(s).get("judgment.agent_id") == "helper" and attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(calls, ["helpert1", "helpert2"])
+
+    def test_codex_checks_each_native_child_turn_even_when_the_parent_turn_did_not_change(self):
+        path, rows = self.codex_child("helper", "main", "main", "main1", ["t1", "t1"])
+        second = next(i for i, row in enumerate(rows) if row["payload"].get("turn_id") == "helpert2")
+        self.db.execute(f"UPDATE {PREFIX}provider_threads SET payload_json=json_set(payload_json,"
+                        "'$.nativeThreadRef.nativeId', 'helper') WHERE thread_id='helper-thread'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET payload_json=json_set(payload_json, '$.driver', 'codex',"
+                        "'$.providerThreadId', 'helper-thread') WHERE subagent_id='helper'")
+        for ordinal, turn in enumerate(("helpert1", "helpert2"), 1):
+            ref = {"driver": "codex", "nativeId": turn, "strength": "strong"}
+            self.add("provider_turns", "helper-thread", "helper-thread", None, turn, ordinal, "completed",
+                     iso(START), END, json.dumps({"nativeTurnRef": ref}))
+        write_log(path, rows[:second])
+        self.assertIn("child turn", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+        write_log(path, rows)
+        self.assertIn("model calls 5", self.trace())
+        self.assertIn("No new turns", self.trace())
+
+    def test_codex_rejects_an_unassigned_turn_before_a_resumed_child_turn(self):
+        self.codex_follow_up()
+        path, rows = self.codex_child("helper", "main", "main", "main2", ["t1", "t2"])
+        del rows[1]["payload"]["root_turn_id"]
+        write_log(path, rows)
+        self.assertIn("parent turn", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_codex_requires_a_fork_boundary_to_exclude_copied_child_turns(self):
+        _, parent = self.codex_child("helper", "main", "main", "main1", ["t1"])
+        path, rows = self.codex_child("nested", "helper", "helper-thread", None, ["t1"])
+        inherited = parent[1:]
+        rows[1:1] = inherited
+        for ordinal, row in enumerate(rows):
+            row["ordinal"] = ordinal
+        write_log(path, rows)
+        self.assertIn("same turn", self.trace(success=False))
+        self.assertFalse(self.sink.requests)
+        rows[0]["payload"]["subagent_history_start_ordinal"] = len(inherited) + 1
+        write_log(path, rows)
+        self.assertIn("model calls 5", self.trace())
 
     def test_native_child_cannot_cross_workspace_boundaries(self):
         self.codex_child("helper", "main", "main", "main1", ["t1"])

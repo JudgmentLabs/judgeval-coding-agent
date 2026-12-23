@@ -30,6 +30,7 @@ class NativeAgent:
     end: str
     status: str
     session: str | None = None
+    completed_turns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -130,7 +131,15 @@ def _tasks(db: sqlite3.Connection, thread: str) -> sqlite3.Cursor:
                s.origin, json_extract(s.payload_json, '$.nativeTaskRef.nativeId'),
                json_extract(s.payload_json, '$.nativeTaskRef.strength'),
                json_extract(parent.payload_json, '$.nativeTaskRef.nativeId'),
-               json_extract(child.payload_json, '$.nativeThreadRef.nativeId')
+               json_extract(child.payload_json, '$.nativeThreadRef.nativeId'),
+               CASE WHEN s.origin = 'provider_native' AND child.driver = 'codex' THEN (
+                   SELECT json_group_array(json_extract(v.payload_json, '$.nativeTurnRef.nativeId'))
+                   FROM orchestration_v2_projection_provider_turns v
+                   WHERE v.thread_id = child.thread_id AND v.provider_thread_id = child.provider_thread_id
+                     AND v.status = 'completed'
+                     AND json_extract(v.payload_json, '$.nativeTurnRef.driver') = 'codex'
+                     AND json_extract(v.payload_json, '$.nativeTurnRef.strength') = 'strong'
+               ) END
         FROM orchestration_v2_projection_subagents s
         LEFT JOIN orchestration_v2_projection_subagents parent
           ON parent.thread_id = s.thread_id AND parent.subagent_id = s.parent_node_id
@@ -545,13 +554,14 @@ def _native_descendants(db, project, parent, child, owner, seen):
     if not child:
         return
     _workspace(db, project, child, parent, seen)
-    for *fields, origin, ref, strength, caller, session in _tasks(db, child):
+    for *fields, origin, ref, strength, caller, session, completed in _tasks(db, child):
         launch = Link(*fields)
         if not launch.end:
             raise Pending("A T3 task is still active.")
         if origin != "provider_native" or strength != "strong" or not ref:
             raise Unavailable("A nested task has no verified native identity.")
-        yield NativeAgent(ref, caller or owner, launch.start, launch.end, launch.status, session)
+        yield NativeAgent(ref, caller or owner, launch.start, launch.end, launch.status, session,
+                          tuple(json.loads(completed)) if completed else ())
         yield from _native_descendants(db, project, child, launch.child, ref, seen)
 
 
@@ -567,7 +577,7 @@ def tree(db: sqlite3.Connection, project: str, root: str) -> tuple[list[Turn], l
         worktree = _workspace(db, project, thread, parent, seen)
         agents = {}
         children = set()
-        for *fields, origin, ref, strength, owner, session in _tasks(db, thread):
+        for *fields, origin, ref, strength, owner, session, completed in _tasks(db, thread):
             launch = Link(*fields)
             if not launch.end:
                 raise Pending("A T3 task is still active.")
@@ -577,7 +587,8 @@ def tree(db: sqlite3.Connection, project: str, root: str) -> tuple[list[Turn], l
                 tasks[launch.task] = launch
                 children.add(launch.child)
             elif origin == "provider_native" and strength == "strong" and ref:
-                agent = NativeAgent(ref, owner, launch.start, launch.end, launch.status, session)
+                agent = NativeAgent(ref, owner, launch.start, launch.end, launch.status, session,
+                                    tuple(json.loads(completed)) if completed else ())
                 group = agents.setdefault(launch.provider_turn, [])
                 group.append(agent)
                 group.extend(_native_descendants(db, project, thread, launch.child, ref, seen))

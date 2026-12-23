@@ -103,6 +103,28 @@ def _codex_child(agent: NativeAgent, turn: Turn, cwd: Path) -> Path:
     return log
 
 
+def _codex_child_turns(rows: list[dict], agent: NativeAgent, turn: Turn, owners: dict) -> dict[str, str]:
+    # Match the first marker for each turn, as the Codex reader does. Ignore copies of parent turns.
+    turns = {}
+    for row in rows:
+        native = codex._turn_marker(row)
+        if native and (turn.thread, turn.session, native) not in owners:
+            turns.setdefault(native, codex._root_turn(row["payload"]))
+
+    # T3 can close a task before Codex appends its last turn. A receipt would hide the late calls.
+    if any(turn_id not in turns for turn_id in agent.completed_turns):
+        raise Unavailable("The Codex rollout is missing a completed child turn.")
+    roots = turns.values()
+    if any(roots):
+        if "" in roots:
+            raise Unavailable("A native Codex child turn has no matching parent turn.")
+        # Without native turn IDs, only a direct child has a known current parent turn.
+        if (not agent.completed_turns and not agent.parent
+                and agent.status == "completed" and turn.native_turn not in roots):
+            raise Unavailable("The Codex rollout is missing the resumed child turn.")
+    return turns
+
+
 def _codex_child_rows(log: Path) -> list[dict]:
     # A fork can copy its parent's earlier turns before its own history starts.
     rows = records(log)
@@ -116,14 +138,17 @@ def codex_children(turns: list[Turn], cwd: Path) -> dict[Turn, list[NativeAgent]
     # T3 moves a resumed child's task to the latest run. Codex keeps the root turn on each request.
     owners = {(t.thread, t.session, t.native_turn): t for t in turns if t.driver == "codex"}
     children = {turn: [] for turn in owners.values()}
+    claimed = set()
     for turn in owners.values():
         for agent in turn.agents:
             log = _codex_child(agent, turn, turn.worktree or cwd)
             rows = _codex_child_rows(log)
             roots = set()
-            for row in rows:
-                child_turn = codex._turn_marker(row)
-                root = codex._root_turn(row["payload"]) if child_turn else ""
+            for child_turn, root in _codex_child_turns(rows, agent, turn, owners).items():
+                key = (turn.session, child_turn)
+                if key in claimed:
+                    raise Unavailable("Two Codex child logs claim the same turn.")
+                claimed.add(key)
                 if root and root != child_turn:
                     roots.add(root)
             for root in roots or {turn.native_turn}:
