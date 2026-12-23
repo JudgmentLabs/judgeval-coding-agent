@@ -18,6 +18,10 @@ class Pending(Unavailable):
     """The session has a run or a task in progress."""
 
 
+class InvalidRoot(Unavailable):
+    """The selected thread cannot be the root of a local trace."""
+
+
 STOPPED = {"cancelled", "interrupted", "failed"}
 SEND_TOOLS = ("t3_thread_send", "t3_thread_send_attachments")
 
@@ -532,6 +536,8 @@ def _workspace(db, project: str, thread: str, parent: str | None, seen: set[str]
     """, (thread, project)).fetchone()
     if not row or (parent and row[:2] != (parent, "subagent")):
         raise Unavailable("The selected thread or a child is outside the verified T3 workspace.")
+    if parent is None and row[1] == "subagent":
+        raise InvalidRoot("Select the top-level T3 thread. It includes this subagent.")
     if not row[2]:
         return None
     worktree = Path(row[2])
