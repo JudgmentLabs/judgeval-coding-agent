@@ -72,9 +72,13 @@ def _tool_result(call: dict, output: str, step: int, links: list[Link]) -> tuple
     return fallback, False
 
 
+def _latest_step_ms(stamp: int) -> int:
+    # ACP can omit fractional seconds. Use the full second for comparisons only.
+    return stamp + 999 if stamp % 1000 == 0 else stamp
+
+
 def _at_close(stamp: int, closed: int) -> bool:
-    # ACP can omit fractional seconds. The receipt can accept a later reply in the closing second.
-    return stamp >= closed or stamp == closed // 1000 * 1000
+    return _latest_step_ms(stamp) >= closed
 
 
 def _send_time(request_ms, invocation, notice) -> int:
@@ -143,7 +147,8 @@ def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent 
                     call_id = f"step-{number}"
             timing = tools.get(call_id)
             # A rounded result cannot precede the model call that requested the tool.
-            step_start = max(when, milliseconds(result["created_at"]))
+            result_ms = milliseconds(result["created_at"])
+            step_start = max(when, result_ms)
             tool_start = milliseconds(timing.start) if timing and timing.start else step_start
             ready = max(ready, milliseconds(timing.end) if timing and timing.end else step_start)
             tool = dict(seed, message_id=str(number), tool_call_id=call_id,
@@ -151,7 +156,7 @@ def _calls(seed: dict, steps: dict, links: list[Link], turn: Turn | NativeAgent 
             yield dict(tool, event="tool_start")
             if not failed and call["name"] == "invoke_subagent":
                 tool["bind_agent"] = _children(body, Path(seed["cwd"]))
-            yield dict(tool, event="tool", ts=step_start, native_interval=(stamp, step_start),
+            yield dict(tool, event="tool", ts=step_start, native_interval=(stamp, max(when, _latest_step_ms(result_ms))),
                        tool_output=output, is_error=failed or rejected)
         yield dict(seed, event="model", ts=max(when, end), message_id=str(first), post_turn_wake=wake)
         ready = max(ready, when + 1, end)

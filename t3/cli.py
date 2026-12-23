@@ -246,7 +246,7 @@ def _select_page(groups: dict, swarm: store.Tree, sent: dict, preview: bool, unv
     senders.update(thread for thread, sessions in export.sender_sessions(swarm).items() if len(sessions) > 1)
     openings = set()
     launches = set()
-    messages = set()
+    messages = {turn for turn in swarm.turns if turn.awaiting_sender}
     for link, recipients, arrival in export.deliveries(swarm):
         if link.awaiting_recipient:
             messages.update(recipients)
@@ -583,6 +583,8 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         raise store.Pending("T3 has not assigned the send to a provider turn yet.")
     if not live and any(link.awaiting_recipient for link in swarm.links):
         raise store.Pending("T3 has not confirmed the recipient of the send yet.")
+    if not live and any(t.awaiting_sender for t in swarm.turns):
+        raise store.Pending("T3 has not confirmed the sender of a restarted attempt yet.")
 
     # SSH can take time. Keep the upload lock free and check ownership again after collection.
     with contextlib.nullcontext() if preview else _lock(folder, checkpoint, saved):

@@ -61,7 +61,8 @@ def request(host: Host, data: dict) -> dict:
 def encode(tree: store.Tree, groups: dict) -> dict:
     # Never serialize a raw Turn. It can include prompts, file paths, and provider data.
     keys = ("thread", "run", "attempt", "provider_turn", "driver", "session", "native_turn", "start", "end",
-            "status", "opening_message", "delegated_task", "sender_thread", "native_tasks", "tool_count", "failed_tools", "last_tool_at")
+            "status", "opening_message", "delegated_task", "sender_thread", "awaiting_sender", "native_tasks",
+            "tool_count", "failed_tools", "last_tool_at")
     return {
         "turns": [[{key: getattr(t, key) for key in keys}, export.trace_spans(groups[t]) if t.end else None]
                   for t in tree.turns],

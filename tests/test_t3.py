@@ -2228,14 +2228,18 @@ class T3Test(unittest.TestCase):
 
     def test_antigravity_helper_send_spans_the_request_and_result(self):
         seed = dict(ts=START, agent_id="helper")
-        steps = {
-            0: dict(response("", {"name": "mcp_t3-code_t3_thread_send"}), created_at=iso(START + 1000)),
-            1: dict(type="GENERIC", source="MODEL", content="Sent", created_at=iso(START + 2000)),
-        }
-        events = list(cli.export.antigravity._calls(seed, steps, [], None))
         turn = mock.Mock(driver="antigravity", provider_turn="earlier")
-        command, = cli.export._commands(events, turn, {})
-        self.assertEqual((command.start, command.end), (START + 1000, START + 2000))
+        for result_ms, latest_ms in ((1000, 1999), (2000, 2999), (2100, 2100)):
+            with self.subTest(result_ms=result_ms):
+                steps = {
+                    0: dict(response("", {"name": "mcp_t3-code_t3_thread_send"}), created_at=iso(START + 1000)),
+                    1: dict(type="GENERIC", source="MODEL", content="Sent", created_at=iso(START + result_ms)),
+                }
+                events = list(cli.export.antigravity._calls(seed, steps, [], None))
+                command, = cli.export._commands(events, turn, {})
+                self.assertEqual((command.start, command.end), (START + 1000, START + latest_ms))
+                tool, = [e for e in events if e["event"] == "tool"]
+                self.assertEqual(tool["ts"], START + result_ms)
 
     def test_a_background_claude_helper_can_send_during_its_parents_next_turn(self):
         self.background_claude_send()

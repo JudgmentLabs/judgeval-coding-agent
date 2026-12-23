@@ -79,6 +79,7 @@ class Turn:
     previous_session: bool = False
     inline_inputs: tuple[str, ...] = ()
     native_tasks: int = 0
+    awaiting_sender: bool = False
     # New tool events in an open turn do not change the completed part of the trace.
     tool_count: int = field(default=0, compare=False)
     failed_tools: int = field(default=0, compare=False)
@@ -634,7 +635,8 @@ def _restart_inputs(db: sqlite3.Connection, thread: str) -> dict:
     rows = db.execute("""
         SELECT a.run_id, a.attempt_ordinal, i.type, json_extract(i.payload_json, '$.id'), json_extract(i.payload_json, '$.messageId'),
                coalesce(json_extract(i.payload_json, '$.linkedSender.threadId'),
-                        json_extract(i.payload_json, '$.senderThreadId')), json_extract(i.payload_json, '$.text')
+                        json_extract(i.payload_json, '$.senderThreadId')), json_extract(i.payload_json, '$.text'),
+               json_extract(i.payload_json, '$.createdBy'), json_extract(i.payload_json, '$.inputIntent')
         FROM orchestration_v2_projection_run_attempts a
         JOIN orchestration_v2_projection_runs r ON r.thread_id = a.thread_id AND r.run_id = a.run_id
         LEFT JOIN orchestration_v2_projection_turn_items i ON i.thread_id = a.thread_id AND i.run_id = a.run_id
@@ -649,12 +651,15 @@ def _restart_inputs(db: sqlite3.Connection, thread: str) -> dict:
           )
     """, (thread, thread))
     starts = {}
-    for run, attempt, kind, item, raw_message, sender, prompt in rows:
+    for run, attempt, kind, item, raw_message, sender, prompt, creator, intent in rows:
         message = _message_id(kind, item, raw_message)
         attempts = starts.setdefault(run, {})
         if attempt in attempts or not message:
             raise Unavailable("T3 could not identify the input for a restarted attempt.")
-        attempts[attempt] = (message, sender, prompt)
+        # A restart can finish before either end records the send. A human correction needs no agent sender.
+        unconfirmed = (attempt > 1 and kind == "user_message" and not sender and
+                       (creator == "agent" or (creator is None and intent in ("steer", "promoted_queued_to_steer"))))
+        attempts[attempt] = (message, sender, prompt, unconfirmed)
     return starts
 
 
@@ -764,8 +769,8 @@ def _turns(db: sqlite3.Connection, thread: str, agents: dict, rejected: set, sto
             index = max((i for i in attempts if i <= turn.attempt), default=None)
             if index is None:
                 raise Unavailable("T3 could not verify the original message before a restart.")
-            message, sender, opening = attempts[index]
-            turn = replace(turn, opening_message=message, sender_thread=sender)
+            message, sender, opening, unconfirmed = attempts[index]
+            turn = replace(turn, opening_message=message, sender_thread=sender, awaiting_sender=unconfirmed)
         children = tuple(agents.pop(turn.provider_turn, ()))
         # All tools count toward progress. Only a strong ID can identify an individual native call.
         commands = tools.get(turn.provider_turn, ()) if turn.provider_turn else ()

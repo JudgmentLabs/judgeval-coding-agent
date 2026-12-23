@@ -1025,9 +1025,8 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
                            {"type": "GENERIC", "source": "MODEL", "content": "Duration: 1s\n" + json.dumps(receipt)},
                            local.response("Sent"))
 
-    def test_a_restarted_attempt_waits_for_its_own_sender(self):
-        log, helper, child = self.antigravity_sender()
-        self.resume("counter")
+    def restart_review(self, sender):
+        self.resume(sender)
         self.dev.db.executescript(f"""
             UPDATE {PREFIX}runs SET payload_json='{{"userMessageId":"follow"}}' WHERE run_id='review1';
             UPDATE {PREFIX}run_attempts SET payload_json=json_set(payload_json,'$.rootNodeId','start'),
@@ -1038,6 +1037,10 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
             UPDATE {PREFIX}turn_items SET node_id='retry',run_id='review1' WHERE run_id='review2';
             DELETE FROM {PREFIX}runs WHERE run_id='review2';
         """)
+
+    def test_a_restarted_attempt_waits_for_its_own_sender(self):
+        log, helper, child = self.antigravity_sender()
+        self.restart_review("counter")
         self.trace("--live")
         self.assertIn("Review this", self.mac.sink.text())
         self.assertNotIn("Add 4", self.mac.sink.text())
@@ -1049,6 +1052,34 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
         self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, child, child])
         self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_promoted_restart_can_finish_before_both_sender_records_arrive(self):
+        self.trace("--live")
+        self.restart_review("main")
+        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_set(payload_json,
+            '$.inputIntent','promoted_queued_to_steer'),'$.linkedSender') WHERE node_id='retry'""")
+        receipt = {"threadId": "review", "messageId": "follow", "runId": "retired", "delivery": "queued"}
+        pending = self.yield_helper_command(receipt)
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run"))["awaiting_sender"], 1)
+        self.assertIn("sender of a restarted attempt", self.trace(success=False))
+        self.trace("--live")
+        self.assertNotIn("Add 4", self.mac.sink.text())
+        self.collect_helper_receipt(*pending, ordinal=2)
+        self.send("main", **receipt)
+        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_set(payload_json,'$.linkedSender',json(?))
+                             WHERE node_id='retry'""", (json.dumps(self.parent),))
+        self.trace("--live")
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "claude-sonnet-5-5"]
+        self.assertEqual([c.get("agent.t3.sender_agent_id") for c in calls], [None, None, "helper", "helper"])
+        self.assertIn("No new turns", self.trace("--live"))
+
+    def test_a_human_correction_can_restart_a_worker_without_an_agent_sender(self):
+        self.restart_review("main")
+        self.dev.db.execute(f"""UPDATE {PREFIX}turn_items SET payload_json=json_remove(json_set(payload_json,
+            '$.inputIntent','promoted_queued_to_steer','$.createdBy','user'),'$.linkedSender') WHERE node_id='retry'""")
+        self.assertIn("model calls 5", self.trace("--live"))
+        self.assertIn("Add 4", self.mac.sink.text())
+        self.assertIn("No new turns", self.trace())
 
     def test_late_antigravity_send_names_the_helper_on_the_first_upload(self):
         log, helper, child = self.antigravity_sender()
