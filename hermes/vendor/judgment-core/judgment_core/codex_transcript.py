@@ -440,7 +440,8 @@ def _exec_windows(rows: list[dict], mine: set[int]) -> tuple[dict, dict]:
     return windows, waits
 
 
-def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_turn_id: str = "", since_ms: int | None = None) -> dict:
+def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_turn_id: str = "",
+                since_ms: int | None = None, rows: list[dict] | None = None) -> dict:
     """The model requests of one turn in one rollout.
 
     ``task`` is the message that opened the turn. ``task_name`` is the
@@ -448,7 +449,8 @@ def read_thread(path: Path | None, *, turn_id: str = "", prompt: str = "", root_
     ``spawned`` maps a spawn call id to the child thread id. ``complete`` turns
     true at ``task_complete``.
     """
-    rows = _records(path, since_ms, _is_compaction, _pins)
+    if rows is None:
+        rows = _records(path, since_ms, _is_compaction, _pins)
     meta = next((_payload(row) for row in rows if row.get("type") == "session_meta"), {})
     source = meta.get("source")
     subagent = source.get("subagent") if isinstance(source, dict) else None
@@ -731,6 +733,7 @@ def enrich_codex_events(
     *,
     attempts: int = 20,
     pause: float = 0.1,
+    parent: dict | None = None,
 ) -> list[dict]:
     if not any(event.get("harness") == "codex" for event in events):
         return events
@@ -745,7 +748,8 @@ def enrich_codex_events(
     model = next((str(event.get("model")) for event in main if event.get("model")), "")
     hook_models = sum(1 for event in main if event.get("event") == "model" and not event.get("is_error"))
     since = min((int(event["ts"]) for event in main if isinstance(event.get("ts"), int)), default=None)
-    parent = _read(parent_path, turn_id, prompt, attempts, pause, hook_models, since_ms=since) if parent_path else None
+    if parent is None and parent_path:
+        parent = _read(parent_path, turn_id, prompt, attempts, pause, hook_models, since_ms=since)
 
     out = [dict(event) for event in events]
     children: dict[str, list[dict]] = {}

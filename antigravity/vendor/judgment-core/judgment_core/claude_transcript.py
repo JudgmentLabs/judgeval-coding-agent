@@ -802,6 +802,7 @@ def enrich_claude_events(
     attempts: int = 4,
     pause: float = 0.25,
     prior_stop: Callable[[str], int | None] | None = None,
+    parent_rows: list[dict] | None = None,
 ) -> list[dict]:
     if not any(event.get("harness") == "claude-code" for event in events):
         return events
@@ -844,7 +845,9 @@ def enrich_claude_events(
     if path is not None and path.is_file():
         since = min((_as_int(event.get("ts")) or 0 for event in source), default=0) or None
         for attempt in range(max(attempts, 1)):
-            rows = [row for row in _records(path, since, _is_compaction, _pins) if not _agent_of(row)]
+            source_rows = parent_rows if parent_rows is not None else _records(path, since, _is_compaction, _pins)
+            # A queued notice can acquire a different prompt ID in each turn of a shared snapshot.
+            rows = [dict(row) if row.get("queueTranscriptOnly") else row for row in source_rows if not _agent_of(row)]
             peer_turns = _bind_queued_notices(rows, stop_time)
             assistants = _assistant_after(rows, prompt, anchor_ms=_as_int(anchor), end_ms=_as_int(end_ms), turn_id=turn_id)
             if assistants and (not final or final in assistants[-1]["text"]):

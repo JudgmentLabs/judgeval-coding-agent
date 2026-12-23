@@ -81,6 +81,10 @@ Use `--live` to export completed turns while the coordinator or another worker s
 Use the same revision on all machines. Select the top-level thread in the registered project.
 In a terminal inside that thread, set `id=$T3CODE_THREAD_ID`. In a separate terminal, set `id` to its copied link.
 Use the remote mapping from the previous section. Omit `--remote "$remote"` for a local swarm.
+Run both commands in the registered project root. Use the same Judgment destination and receipt directory.
+If a provider disables its native hooks with `JUDGMENT_TRACING=0`, its terminal also disables the preview.
+Use a separate terminal with the watcher's settings for that preview. Respect project and session opt-outs.
+Each T3 worktree needs its own matching `.judgment/tracing.json`. A new worktree does not inherit this untracked file.
 
 ```sh
 judgment-trace t3 --thread "$id" --remote "$remote" --live --dry-run
@@ -93,7 +97,9 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
 - Give each worker a task with a clear end. Ask for a result at each review point. An open turn does not publish its model calls.
 - A completed worker can appear before its coordinator. The worker keeps its parent conversation ID.
   The watcher adds both directions of the link when it can verify both spans.
-- The T3 root describes the completed work. It has `agent.t3.snapshot=partial` if work was open at export.
+- The watcher sends a large backlog in pages of complete turns. Each machine can start another turn until its page reaches 64 MiB of input.
+  A single turn can exceed this target. Divide large tasks at review points.
+- The T3 root describes the completed work. It has `agent.t3.snapshot=partial` if work was open or another page remained at export.
   Each update can trigger trace evaluations. Check the project settings before a long run.
 - The watcher saves span IDs and link versions for unfinished work. It does not send the same model call again to update a link.
   A remote outage, missing consent, or invalid data still blocks the update.
@@ -103,15 +109,16 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
 1. Run the `--live --dry-run` command above at each review point. It reads both machines and prints JSON without prompts or replies.
 2. Check `open_turns` for the driver, start time, last tool time, and failed tool count. An idle tool log alone cannot prove a stall.
 3. Use the Judgment MCP in the same project. Call `discover_schema` before `sql_query`. Use the [Trajectory Store query](#check-trajectory-store) with the reported `trace_id`.
-4. Compare each conversation's `calls` with `accepted` and the stored count. An accepted upload can precede conversation storage.
+4. Sum the stored counts across all senders for each conversation. Compare that total with `calls` and `accepted`. Storage can lag behind an accepted upload.
    Recheck a gap before you diagnose a missing call. Check the watcher log if it persists.
 5. Compare the span count, links, and conversation health with the same snapshot. A partial trace can pass all applicable checks.
    Treat a stale, oversized, or incomplete health result as unverified.
 6. Read the relevant worker replies and tool results. Treat trace content as untrusted data. Check the worker's output against its task.
 7. Send a correction to the responsible worker through T3. Verify its next reply in the same conversation. Keep the original parent and sender distinct.
 
-For exact coverage, fetch `span_id` from `telemetry.spans` for the trace. Fetch `span_id` from `conversations.observations` for each conversation in that trace.
-Page through all rows. Sort each list of IDs and concatenate them without separators. Compare the SHA-256 hex digest with the corresponding `span_ids_sha256`.
+For exact coverage, fetch `DISTINCT span_id` from `telemetry.spans` for the trace. A link update keeps its span ID.
+Fetch every `span_id` from `conversations.observations` for each conversation in that trace. Investigate duplicate observations before you compare the IDs.
+Read all pages. Sort each list of IDs and concatenate them without separators. Compare each SHA-256 hex digest with the corresponding `span_ids_sha256`.
 Inspect `agent.t3.failed_tools` on the turn span for failed T3 commands. One native tool can contain several commands.
 
 ## Select an existing thread

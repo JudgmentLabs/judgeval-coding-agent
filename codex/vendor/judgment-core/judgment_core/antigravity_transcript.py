@@ -392,7 +392,8 @@ def _enrich_agent(events: list[dict], launch: dict, rows: dict[int, dict], task_
             events[0]["parent_agent_id"] = parent
 
 
-def enrich_antigravity_events(events: list[dict], *, rules: redact.Ruleset | None, prior: PriorTools) -> tuple[list[dict], dict[str, _TaskRule]]:
+def enrich_antigravity_events(events: list[dict], *, rules: redact.Ruleset | None, prior: PriorTools,
+                              snapshots: dict[str, dict] | None = None) -> tuple[list[dict], dict[str, _TaskRule]]:
     """Return the events in callback order and the same task rules for each agent's saved history."""
     policies = {}
     out = []
@@ -413,7 +414,7 @@ def enrich_antigravity_events(events: list[dict], *, rules: redact.Ruleset | Non
         out.append(event)
         agents.setdefault(agent, []).append(event)
     for agent, group in agents.items():
-        rows = _steps(group)
+        rows = snapshots[agent] if snapshots is not None else _steps(group)
         if rules is not None:
             policies[agent] = _task_policy(group, rows, rules, prior)
         _enrich_agent(group, launches.get(agent, {}), rows, policies.get(agent))

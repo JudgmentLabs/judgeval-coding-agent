@@ -177,13 +177,14 @@ class Child:
     next_request_ms: int = 0
 
 
-def _launch(brain: Path, child: str, parent: str) -> Child:
+def _launch(brain: Path, child: str, parent: str, snapshots: dict) -> Child:
     log = brain / child / ".system_generated/logs/transcript_full.jsonl"
     if log.resolve() != log or not log.is_file():
         raise Unavailable("Antigravity has no verified child transcript.")
     steps = _steps(log)
     if ag._step0_sender(steps) != parent or any(row.get("type") == "USER_INPUT" for row in steps.values()):
         raise Unavailable("Antigravity could not verify the sender of a child task.")
+    snapshots[child] = steps
     # Verify each delivery separately. The next model request sees all messages since the previous call.
     requests = deque()
     notices = {}
@@ -220,20 +221,21 @@ def _completed_tools(calls, group):
                 yield request_ms, invocation, item
 
 
-def _parent_notices(rows, deliveries):
+def _parent_notices(rows):
     # A child can report in a later parent turn or before the parent logs a reply.
     notices = defaultdict(deque)
     for row in rows:
         message = ag._trusted_message(row)
-        if message and row["step_index"] not in deliveries:
+        if message:
             notices[message[1], message[2].rstrip()].append(row)
     return notices
 
 
-def _tree_calls(seed, steps, links, turn, session, notices):
+def _tree_calls(seed, steps, links, turn, session):
     group = []
     brain = Path(seed["transcript_path"]).parents[3]
     children = session.children
+    notices = session.antigravity.notices
     tasks = {agent.session: agent for agent in turn.agents if agent.session}
     active = set()
     sent = defaultdict(deque)
@@ -244,7 +246,7 @@ def _tree_calls(seed, steps, links, turn, session, notices):
         for child in targets:
             if child in children or child == seed["session_id"]:
                 raise Unavailable("Antigravity has a duplicate child launch.")
-            children[child] = _launch(brain, child, sender)
+            children[child] = _launch(brain, child, sender, session.antigravity.snapshots)
             sent[child, sender, None].append((request_ms, invocation))
         # A recipient in a tool argument alone can never authorize a transcript read.
         args = event.get("tool_input")
@@ -304,8 +306,7 @@ def check_deliveries(session, active_parent: str | None) -> None:
         return
     # An open turn can resume a child or start a relay between children. Defer only those exact sends.
     if active_parent:
-        rows, _, end = session.antigravity_steps
-        sources = [(active_parent, rows[end:])]
+        sources = [(active_parent, session.antigravity.rows[session.antigravity.end:])]
         sources.extend((child, req.steps.values()) for child, task in session.children.items() for req in task.requests)
         for sender, steps in sources:
             for step in steps:
@@ -340,13 +341,23 @@ def _inline_messages(rows, inline, events, policy):
             event["received"] = received + event.get("received", [])
 
 
+class Transcript:
+    """Use one ACP snapshot per export. Read late replies again on the next export."""
+
+    def __init__(self, path: Path):
+        self.snapshots = {"": _steps(path)}
+        self.rows = list(self.snapshots[""].values())
+        self.inputs = [i for i, row in enumerate(self.rows)
+                       if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT"]
+        self.notices = _parent_notices(self.rows)
+        self.unanswered = []
+        self.end = 0
+
+
 def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], session) -> list[dict]:
-    # All turns in this export use one ACP snapshot. The next export reads late replies again.
-    if session.antigravity_steps is None:
-        rows = list(_steps(path).values())
-        inputs = [i for i, row in enumerate(rows) if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT"]
-    else:
-        rows, inputs, _ = session.antigravity_steps
+    if session.antigravity is None:
+        session.antigravity = Transcript(path)
+    rows, inputs = session.antigravity.rows, session.antigravity.inputs
     match = re.fullmatch(re.escape(turn.session) + r":turn:([1-9][0-9]*)", turn.native_turn)
     if not match:
         raise Unavailable("The Antigravity turn has no matching user step.")
@@ -356,7 +367,7 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], session
         raise Unavailable("The Antigravity turn has no matching user step.")
     start = inputs[offset]
     end = inputs[following] if following < len(inputs) else len(rows)
-    session.antigravity_steps = rows, inputs, end
+    session.antigravity.end = end
     inline = [rows[i] for i in inputs[offset + 1:following]]
     if any(not marker or marker not in row["content"] for marker, row in zip(turn.inline_inputs, inline)):
         raise Unavailable("Antigravity could not verify an in-turn delivery.")
@@ -367,14 +378,13 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], session
     seed.update(harness="antigravity", turn_id=f"step-{step}", transcript_path=str(path))
     group = [dict(seed, event="turn_start", prompt=prompt["content"])]
     steps = {row["step_index"]: row for row in _notices_before(rows, start) + rows[start:end]}
-    notices = _parent_notices(rows, session.parent_delivery_ms)
-    group.extend(_tree_calls(seed, steps, links, turn, session, notices))
+    group.extend(_tree_calls(seed, steps, links, turn, session))
 
     def prior(agent, indexes):
         task_tools = session.task_tools
         return {index: task_tools[agent, index] for index in indexes if (agent, index) in task_tools}
 
-    prepared, policies = ag.enrich_antigravity_events(group, rules=rules, prior=prior)
+    prepared, policies = ag.enrich_antigravity_events(group, rules=rules, prior=prior, snapshots=session.antigravity.snapshots)
     for event in prepared:
         if event["event"] == "subagent_start":
             child = session.children[event["agent_id"]]
@@ -383,8 +393,13 @@ def events(path: Path, turn: Turn, seed: dict, rules, links: list[Link], session
                 event["agent_name"] = child.name
     # A notice between turns belongs to the request after the next prompt.
     policy = policies.get("")
-    prepared[0]["received"] = _messages_before(rows, start, policy)
+    prepared[0]["received"] = session.antigravity.unanswered + _messages_before(rows, start, policy)
     _inline_messages(rows, inline, prepared, policy)
     if turn.status not in STOPPED and (inline or (end == len(rows) and awaiting_reply(_notices_before(rows, end), turn.end))):
         raise Unavailable("Antigravity has no reply to an in-turn message yet.")
+    # A stop can interrupt the response after a delivery. The next request still sees that input.
+    session.antigravity.unanswered = []
+    for notice in inline:
+        session.antigravity.unanswered.extend(_messages_before(rows, notice["step_index"], policy))
+        session.antigravity.unanswered.append(notice["content"])
     return prepared

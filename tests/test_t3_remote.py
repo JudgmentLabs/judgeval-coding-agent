@@ -606,7 +606,15 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
             {"type": "image", "source": {"type": "base64", "media_type": "image/x-" + marker, "data": "QUJDRA=="}},
         ]
         local.write_log(self.dev.claude, rows)
-        self.trace()
+        self.set_run(self.mac, "main1", "running")
+        self.trace("--live")
+        self.set_run(self.mac, "main1", "completed")
+        self.trace("--live")
+        first, updated = [attrs(s) for s in agents(self.mac.sink.spans()) if attrs(s)["judgment.agent_id"] == "review"]
+        self.assertTrue(first["judgment.redacted"])
+        self.assertEqual(updated["judgment.redaction_count"], first["judgment.redaction_count"])
+        self.assertEqual(updated["judgment.redactions"], first["judgment.redactions"])
+        self.assertNotIn("WAREHOUSE_API_KEY", self.request.read_text())
         self.assertNotIn(marker, self.request.read_text())
         self.assertNotIn(marker, self.mac.sink.text())
         inputs = [json.loads(attrs(s)["judgment.input"]) for s in self.mac.sink.spans()

@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from collections import defaultdict, deque
-from collections.abc import Collection
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from judgment_core import __version__, flush, redact, spans
@@ -13,6 +12,19 @@ from judgment_core.assemble import turn_key
 from judgment_core.messages import text_message
 from t3 import antigravity, providers
 from t3.store import STOPPED, Link, Tree, Turn, Unavailable, milliseconds
+
+
+@dataclass
+class LivePage:
+    """Limit new request data per machine. Finish the current turn even if it exceeds the budget."""
+
+    accepted: dict[str, bool] | None  # A preview needs only span identities.
+    refresh: frozenset[str] = frozenset()
+    remaining: int = 64 * 1024 * 1024
+
+
+def turn_id(turn: Turn) -> str:
+    return spans._ident(32, turn.driver, turn.session, turn.native_turn)
 
 
 def field(span: dict, name: str) -> str:
@@ -125,7 +137,7 @@ def connect(turns: dict[Turn, dict], tree: Tree) -> None:
                         and (not link.target_turn or t.provider_turn == link.target_turn)), None)
         if not parent or (link.message and not arrival and link.status not in STOPPED and link.received_run):
             raise Unavailable("T3 could not verify both ends of a link.")
-        if link.message and (not link.received_run or (arrival and not arrival.end)):
+        if link.message and (not link.received_run or (arrival and arrival not in groups)):
             continue
         if not link.message and arrival and (arrival != children[0] or arrival.sender_thread not in (None, parent.thread)):
             raise Unavailable("T3 could not verify the child run.")
@@ -136,7 +148,7 @@ def connect(turns: dict[Turn, dict], tree: Tree) -> None:
                 raise Unavailable("Two T3 tasks claim the same run.")
         if arrival and link.transport != "steered":
             openings.add((arrival.thread, arrival.run, arrival.opening_message))
-        _link(link, groups.get(parent, []), [groups[t] for t in children if t.end], groups.get(arrival), parent.session)
+        _link(link, groups.get(parent, []), [groups[t] for t in children if t in groups], groups.get(arrival), parent.session)
     for turn, group in groups.items():
         root = group[-1]
         # The parent belongs to the thread. The task belongs to one run, including its retries.
@@ -305,7 +317,7 @@ def _redact_events(events: list[dict], rules, secrets) -> list[dict]:
 
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
           config: dict, creds: dict, user: str, environment: str = "", *,
-          accepted: Collection[str] | None = ()) -> tuple[dict[Turn, dict], dict[str, Path]]:
+          page: LivePage | None = None) -> tuple[dict[Turn, dict], dict[str, Path]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
     trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
@@ -318,6 +330,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
     index = {}
     result = {}
     logs = {}
+    preview = page is not None and page.accepted is None
     # A resume moves the native task to the open turn. Earlier calls still belong to the closed turns.
     closed = {(t.driver, t.session) for t in turns if t.end}
     turns = [t for t in turns if (t.driver, t.session) in closed]
@@ -331,11 +344,16 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             continue
         native = replace(turn, agents=tuple(children[turn])) if turn in children else turn
         session_state = sessions[turn.driver, turn.session]
+        key = turn_id(turn)
+        previous = page.accepted.get(key) if page and page.accepted else None
+        deferred = page is not None and page.remaining <= 0 and previous is None
+        summary = preview or deferred or (previous is not None and key not in page.refresh)
+        compact = summary and previous is not False
         events = providers.events(home, native, turn.worktree or cwd, None if capture == "full" else rules,
-                                  links, session_state)
+                                  links, session_state, compact=compact)
         compaction_usage = events[0].pop("compaction_usage", [])
         compacted = events[0].get("turn_origin") == "compaction"
-        if turn.driver == "antigravity":
+        if page or turn.driver == "antigravity":
             logs[turn.session] = Path(events[0]["transcript_path"])
         keys = {turn_key(e) for e in events if e["event"] == "turn_start"}
         if not keys.isdisjoint(index):
@@ -359,9 +377,9 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         audit = redact.turn_redaction(events) if capture != "full" else None
         if audit and audit.get("error"):
             replay["replay"] = "none"
-        past = {agent: history.messages() for agent, history in session_state.history.items()}
         # A notice before the prompt is part of this turn. Keep the user prompt as the agent input.
         notices = [text_message("user", text) for text in events[0].get("received", [])]
+        past = {} if summary else {agent: history.messages() for agent, history in session_state.history.items()}
         if notices:
             past.setdefault("", []).extend(notices)
         built = spans.build_request(events, history=past.get(""), agent_history=past, redaction=audit)
@@ -397,12 +415,20 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             for key in ("input_tokens", "output_tokens"):
                 total = sum(int(usage.get(key, 0)) for usage in compaction_usage)
                 group[-1]["attributes"].append(spans._attr("agent.t3.compaction." + key, total))
-        # Rebuild the provider history before we discard earlier model inputs. A live preview needs IDs only.
-        for span in group:
-            if accepted is None or (span["spanId"] in accepted and field(span, "judgment.span_kind") == "llm"):
-                span["attributes"] = [a for a in span["attributes"] if a["key"] not in
-                                      (*spans._TEXT_KEYS, "judgment.llm.tool_calls")]
-                span["summaryOnly"] = True
+        if page:
+            # A later request may need reconstructed history or the rules that hid an earlier call.
+            exact = (turn.driver != "antigravity" and not built.messages and not replay["hidden_calls"]
+                     and replay["replay"] == "transcript" and not native.agents and not session_state.claude_agents)
+            group[-1]["livePage"] = {"deferred": deferred, "exact": exact}
+            if summary:
+                for span in group:
+                    # The host span uses the coordinator's first prompt and latest reply.
+                    if preview or deferred or span is not group[-1]:
+                        span["attributes"] = [a for a in span["attributes"] if a["key"] not in
+                                              (*spans._TEXT_KEYS, "judgment.llm.tool_calls")]
+                    span["summaryOnly"] = True
+            elif previous is None:
+                page.remaining -= sum(len(field(s, "judgment.input").encode()) for s in group)
         result[turn] = built.payload
     if any(state.pending_tools for state in sessions.values()):
         raise Unavailable("The native log has no final response after a tool request yet.")

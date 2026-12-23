@@ -233,14 +233,15 @@ def delivery(link: Link, targets: list[Message], provider_runs: dict, stopped: l
     if status in STOPPED or (status == "pending" and intent == "queued_turn" and run_status in STOPPED):
         return None
     turns = provider_runs.get((link.child, run), [])
+    # A restart can stop before the provider starts. Earlier attempts have their own inputs.
+    if (not turn and run_status in STOPPED and status in ("pending", "completed")
+            and all(t.opening_message and t.opening_message != link.message for t in turns)):
+        return None
     if status != "completed":
         if status == "pending" and any(not t.end for t in turns):
             # Keep the tool identity for ACP. Only a confirmed receipt can link the two spans.
             return link
         raise Pending("T3 has not confirmed delivery yet.")
-    # A restart can stop before the provider starts. Earlier attempts have their own inputs.
-    if not turn and run_status in STOPPED and all(t.opening_message and t.opening_message != link.message for t in turns):
-        return None
     # T3 can move the same message between the queue and an active turn more than once.
     opens_attempt = any(t.opening_message == link.message for t in turns)
     delivery = link.transport
