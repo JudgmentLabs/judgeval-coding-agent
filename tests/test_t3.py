@@ -9,9 +9,11 @@ import subprocess
 import unittest
 from contextlib import ExitStack
 from pathlib import Path
+from unittest import mock
 
 from fake_sink import Sink, attrs, roots
 from support import REPO, SECRETS, Sandbox, claude_transcript, iso
+from t3 import cli
 
 PREFIX = "orchestration_v2_projection_"
 START = 1767225600000
@@ -1080,10 +1082,55 @@ class T3Test(unittest.TestCase):
         self.assertEqual(roots(self.sink.spans())[1], rejected)
         self.assertEqual(len(roots(self.sink.spans())), 2)
 
-    def test_rejects_an_overlapping_export_or_a_changed_destination(self):
+    def test_watcher_keeps_the_start_time_when_the_database_is_locked(self):
+        self.db.commit()
+        with ExitStack() as stack:
+            reader = sqlite3.connect(self.data / "statev2.sqlite", timeout=0)
+            stack.callback(reader.close)
+            self.db.execute("BEGIN EXCLUSIVE")
+            with self.assertRaises(sqlite3.OperationalError) as locked:
+                cli.store.project_id(reader, self.box.project)
+            self.db.rollback()
+
+            stack.enter_context(mock.patch.dict(os.environ, self.box.env, clear=True))
+            stack.enter_context(mock.patch.object(Path, "cwd", return_value=self.box.project))
+            stack.enter_context(mock.patch("sys.argv", ["judgment-trace t3", "--follow"]))
+            stack.enter_context(mock.patch.object(cli.store, "project_id", side_effect=[locked.exception, "p"]))
+            discover = stack.enter_context(mock.patch.object(cli.store, "roots", side_effect=[locked.exception, ["main"]]))
+            stack.enter_context(mock.patch.object(cli.time, "sleep", side_effect=[None, None, KeyboardInterrupt]))
+            with self.assertRaises(KeyboardInterrupt):
+                cli.main()
+        self.assertEqual(discover.call_args_list[0], discover.call_args_list[1])
+        self.assertEqual(len(agents(self.sink.spans())), 2)
+
+    def test_watcher_exits_on_a_missing_project_table(self):
+        self.db.execute("DROP TABLE projection_projects")
+        self.assertIn("OperationalError", self.trace("--follow", success=False))
+        self.assertFalse(self.sink.requests)
+
+    def test_watcher_exits_on_a_link_from_another_environment(self):
+        result = self.trace("--follow", thread="t3-thread://v2/foreign/main", success=False)
+        self.assertIn("local T3 environment", result)
+        self.assertFalse(self.sink.requests)
+        self.assertFalse(self.box.state.exists())
+
+    def test_a_child_cannot_claim_turns_before_the_parent_export(self):
+        self.assertIn("top-level", self.trace(thread="review", success=False))
+        self.assertIn("top-level", self.trace("--dry-run", thread="t3-thread://v2/env/review", success=False))
+        self.assertIn("top-level", self.trace("--follow", thread="review", success=False))
+        self.assertFalse(self.sink.requests)
+        self.assertFalse(self.box.state.exists())
+        self.trace()
+        self.assertEqual({attrs(s)["gen_ai.conversation.id"] for s in agents(self.sink.spans())}, {"main", "review"})
+
+    def test_receipts_still_protect_a_child_that_loses_its_parent(self):
+        self.trace()
+        self.db.execute(f"UPDATE {PREFIX}threads SET payload_json='{{}}' WHERE thread_id='review'")
+        self.assertIn("another T3 session", self.trace(thread="review", success=False))
+
+    def test_rejects_a_changed_destination(self):
         self.trace()
         self.assertIn("Preview", self.trace("--dry-run"))
-        self.assertIn("another T3 session", self.trace(thread="review", success=False))
         self.box.env["JUDGMENT_PROJECT_ID"] = "another-project"
         self.assertIn("destination", self.trace("--dry-run", success=False))
         self.assertIn("destination", self.trace(success=False))
