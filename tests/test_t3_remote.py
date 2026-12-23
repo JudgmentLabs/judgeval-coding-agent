@@ -790,6 +790,61 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         review = [attrs(s) for s in agents(self.mac.sink.spans()) if attrs(s)["judgment.agent_id"] == "review"]
         self.assertEqual(review[-1]["agent.t3.sender_agent_id"], "main")
 
+    def test_a_remote_upgrade_checks_the_coordinators_receipt_before_it_opens_the_previous_session(self):
+        self.dev.thread("planner", "antigravity", "review")
+        self.dev.turn("planner", "antigravity", "planner:turn:1")
+        self.dev.launch("review", "planner", "plan")
+        self.dev.antigravity_log("planner", [local.request("Initial plan"), local.response("17")])
+        self.trace()
+        self.mac.use_legacy_planner_receipt()
+        self.dev.switch_antigravity_session()
+        receipt = self.mac.box.state / "t3" / cli.spans._ident(32, "antigravity", "planner", "planner:turn:1")
+        data = receipt.read_text()
+        receipt.unlink()
+        self.assertIn("binding", self.trace("--live", success=False))
+        self.assertNotIn("Initial plan", self.reply.read_text())
+        receipt.write_text("other\n" + data.partition("\n")[2])
+        self.assertIn("another T3 session", self.trace("--live", success=False))
+        receipt.write_text(data)
+        self.assertIn("model calls 1", self.trace("--live"))
+        self.assertIn("No new turns", self.trace("--live"))
+        calls = [attrs(s) for s in self.mac.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c["gen_ai.conversation.id"] for c in calls], ["planner", "next"])
+        self.assertNotIn("Initial plan", calls[-1]["judgment.input"])
+
+    def test_a_remote_binding_request_cannot_read_an_arbitrary_local_path(self):
+        folder = self.mac.box.dir / "receipts"
+        folder.mkdir()
+        outside = self.mac.box.dir / "outside"
+        outside.write_text("policy\n" + "a" * 16)
+        key = "b" * 32
+        with self.assertRaisesRegex(store.Unavailable, "invalid Antigravity binding"):
+            cli._previous_receipts(folder, "policy", [(key, "../outside")])
+        link = folder / ("c" * 32)
+        link.symlink_to(outside)
+        with self.assertRaisesRegex(store.Unavailable, "symbolic link"):
+            cli._previous_receipts(folder, "policy", [(key, link.name)])
+
+    def test_a_late_antigravity_reply_keeps_its_sender_after_a_coordinator_session_change(self):
+        self.mac.thread("worker", "antigravity", "main")
+        self.mac.launch("main", "worker", "worker-launch")
+        self.mac.turn("worker", "antigravity", "worker:turn:1")
+        self.mac.turn("worker", "antigravity", "worker:turn:2", ordinal=2)
+        self.mac.db.execute(f"UPDATE {PREFIX}runs SET payload_json=json_object('userMessageId','note') WHERE run_id='worker2'")
+        self.mac.add("turn_items", "worker", "worker2", None, "user_message", None, "completed",
+                     '{"messageId":"note","senderThreadId":"main","inputIntent":"turn_start","text":"Add four"}')
+        log = self.mac.antigravity_log("worker", [
+            local.request("Count"), local.response("17"), local.request("Add four"), local.response("21"),
+        ])
+        self.trace("--live")
+        self.new_coordinator_session()
+        local.append_steps(log, iso(START + 7000), local.notice("system", "Check again"), local.response("Confirmed"))
+        self.assertIn("model calls 2", self.trace("--live"))
+        worker = [attrs(s) for s in self.mac.sink.spans() if attrs(s).get("gen_ai.conversation.id") == "worker"]
+        calls = [s for s in worker if s["judgment.span_kind"] == "llm"]
+        self.assertEqual([s.get("agent.t3.sender_agent_id") for s in calls], [None, "main", "main"])
+        self.assertEqual(worker[-1]["agent.t3.sender_agent_id"], "main")
+
     def test_a_late_send_after_a_session_change_identifies_the_sender_on_each_call(self):
         self.new_coordinator_session()
         self.set_run(self.mac, "main2", "running")

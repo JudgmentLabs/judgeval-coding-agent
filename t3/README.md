@@ -151,7 +151,13 @@ Check large spans before the next task. The exporter does not shorten a recorded
 
 Keep the checkpoint, revisions and receipts together. The exporter saves Antigravity session bindings and the last update number.
 If T3 supplies a tool ID after export, later requests keep the original Antigravity step ID.
+The watcher rechecks idle Antigravity logs once a minute to detect late replies with unchanged file timestamps.
 Only a receipt confirms that the collector accepted the upload. Use `--live` to resume with an earlier session.
+After an upgrade, run one live export before the next Antigravity session change when possible.
+If the session already changed, keep the original receipt directory on the coordinator and use `--live`.
+The coordinator checks each previous turn against the same root, destination and capture policy before the worker opens its old log.
+If the receipt and checkpoint are both missing, restore the original state from a backup.
+The exporter cannot verify an earlier session from the current session ID alone.
 
 ## Select an existing thread
 

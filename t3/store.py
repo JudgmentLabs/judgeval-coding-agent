@@ -552,6 +552,9 @@ def _links(db: sqlite3.Connection, calls: dict, tasks: dict[str, Link], turns: l
                                         start=start or owner.start, end=end or owner.end)
             if confirmed:
                 links.append(confirmed)
+            elif sent.call_id:
+                # Canceling an unread message does not remove the tool call from the sender's history.
+                links.append(replace(sent, child_run=None))
     # T3 can record a follow-up task under the original parent without a matching tool.
     launched = {link.child for link in links if not link.message}
     attachment_tasks = []

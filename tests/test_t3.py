@@ -1234,6 +1234,24 @@ class T3Test(unittest.TestCase):
     def test_antigravity_late_reply_after_a_receipt_adds_only_the_new_call(self):
         self.check_late_antigravity_reply(iso(START + 1000), iso(START + 7000), iso(START + 8000))
 
+    def test_the_watcher_rechecks_a_late_antigravity_reply_with_an_unchanged_file_time(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        log = self.antigravity_log("planner", [request("Start"), response("Waiting")])
+        modified = log.stat().st_mtime_ns
+        watched = {}
+        args = self.db, self.box.home / ".t3", self.box.project, "p", "planner", False, watched
+        self.db.commit()
+        with mock.patch.dict(os.environ, self.box.env, clear=True):
+            self.assertEqual(cli.collect(*args, live=True), 1)
+            append_steps(log, iso(START + 7000), notice("system", "Check again"), response("Done"))
+            os.utime(log, ns=(modified, modified))
+            due = watched["planner"][0] + cli.remote.RECHECK_SECONDS * 10**9
+            with mock.patch.object(cli.time, "time_ns", return_value=due):
+                self.assertEqual(cli.collect(*args, live=True), 1)
+        calls = [s for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual(len(calls), 2)
+
     def switch_antigravity_session(self, ordinal=2):
         self.turn("planner", "antigravity", f"next:turn:{ordinal}", ordinal=ordinal)
         self.db.execute(f"""UPDATE {PREFIX}provider_threads SET payload_json=json_set(payload_json,
@@ -1267,6 +1285,19 @@ class T3Test(unittest.TestCase):
         self.switch_antigravity_session()
         self.assertIn("binding", self.trace("--live", thread="planner", success=False))
         self.assertFalse(self.sink.requests)
+
+    def test_an_upgrade_after_an_antigravity_session_change_uses_the_original_receipt(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        self.antigravity_log("planner", [request("Initial plan"), response("17")])
+        self.trace(thread="planner")
+        self.use_legacy_planner_receipt()
+        self.switch_antigravity_session()
+        self.assertIn("model calls 1", self.trace("--live", thread="planner"))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        calls = [attrs(s) for s in self.sink.spans() if s["name"] == "gemini-4-carbon-high"]
+        self.assertEqual([c["gen_ai.conversation.id"] for c in calls], ["planner", "next"])
+        self.assertNotIn("Initial plan", calls[-1]["judgment.input"])
 
     def test_standard_export_keeps_antigravity_bindings_for_the_live_watcher(self):
         self.thread("planner", "antigravity")
@@ -2971,9 +3002,7 @@ class T3Test(unittest.TestCase):
                         "WHERE thread_id='review'")
         self.launch("planner", "review", "native-id")
 
-    def test_an_antigravity_upgrade_preserves_the_step_before_t3_confirms_the_launch(self):
-        self.antigravity_planner()
-        self.trace(thread="planner")
+    def use_legacy_planner_receipt(self):
         # The previous release only stored the policy and the span IDs for this turn.
         state = self.box.state / "t3"
         for folder in ("checkpoints", "revisions"):
@@ -2982,6 +3011,11 @@ class T3Test(unittest.TestCase):
         receipt = state / cli.spans._ident(32, "antigravity", "planner", "planner:turn:1")
         original = [line.partition(":")[0] for line in receipt.read_text().splitlines()]
         receipt.write_text("\n".join(original))
+
+    def test_an_antigravity_upgrade_preserves_the_step_before_t3_confirms_the_launch(self):
+        self.antigravity_planner()
+        self.trace(thread="planner")
+        self.use_legacy_planner_receipt()
         self.launch_from_planner()
         self.assertIn("model calls 2", self.trace("--live", thread="planner"))
         self.assertIn("No new turns", self.trace("--live", thread="planner"))
@@ -3010,6 +3044,45 @@ class T3Test(unittest.TestCase):
         parts = [part for msg in json.loads(calls[-1]["judgment.input"]) for part in msg["parts"]]
         self.assertEqual([p["id"] for p in parts if p["type"].startswith("tool_call")], ["step-2", "step-2"])
         self.assertIn("Duration: 0.42s", calls[-1]["judgment.input"])
+
+    def test_an_upgrade_keeps_an_antigravity_step_for_a_send_outside_the_tree(self):
+        self.thread("planner", "antigravity")
+        self.turn("planner", "antigravity", "planner:turn:1")
+        result = {"threadId": "external", "messageId": "outside", "runId": "external1", "delivery": "started"}
+        self.antigravity_log("planner", [
+            request("Send"), response("", {"name": "mcp_t3-code_t3_thread_send", "args": {}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(result)}, response("Sent"),
+        ])
+        self.trace(thread="planner")
+        self.use_legacy_planner_receipt()
+        self.add("turn_items", "planner", "planner1", "planner1", "dynamic_tool", None, "completed", json.dumps({
+            "toolName": "t3-code.t3_thread_send", "nativeItemRef": {"nativeId": "native", "strength": "strong"},
+            "output": result,
+        }))
+        self.assertIn("No new turns", self.trace("--live", thread="planner"))
+        self.assertEqual(json.loads(self.trace("--live", "--dry-run", thread="planner"))["links"], 0)
+
+    def test_a_canceled_steer_keeps_the_accepted_antigravity_call_id(self):
+        self.thread("sender", "antigravity", "main")
+        self.turn("sender", "antigravity", "sender:turn:1")
+        self.launch("main", "sender", "start")
+        result = self.steer_review("sender")
+        self.antigravity_log("sender", [
+            request("Send"), response("", {"name": "mcp_t3-code_t3_thread_send", "args": {}}),
+            {"type": "GENERIC", "source": "MODEL", "content": json.dumps(result)}, response("Sent"),
+        ])
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL,status='running' WHERE run_id='review1'")
+        self.db.execute(f"""UPDATE {PREFIX}turn_items SET status='pending',
+                            payload_json=json_set(payload_json,'$.inputIntent','steer')
+                            WHERE json_extract(payload_json,'$.messageId')='note'""")
+        self.trace("--live")
+        self.db.execute(f"UPDATE {PREFIX}turn_items SET status='cancelled' WHERE status='pending'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=?,status='completed' WHERE run_id='review1'", (END,))
+        self.assertIn("model calls 2", self.trace("--live"))
+        self.assertIn("No new turns", self.trace())
+        sent, = [attrs(s) for s in self.sink.spans() if s["name"] == "mcp_t3-code_t3_thread_send"]
+        self.assertEqual(sent["gen_ai.tool.call.id"], "steer")
+        self.assertFalse(any(s["name"] == "T3 message" for s in self.sink.spans()))
 
     def test_antigravity_wrapper_links_only_the_first_send_to_the_recipient(self):
         self.thread("sender", "antigravity", "main")

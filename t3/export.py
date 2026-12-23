@@ -424,7 +424,12 @@ def deliveries(tree: Tree) -> Iterator[tuple[Link, list[Turn], Turn | None]]:
 def link_version(span: dict) -> str:
     # Task status, delivery, and both ends of a link can change after the model has finished.
     fields = [a for a in span["attributes"] if a["key"].startswith(("agent.t3.", "judgment.link."))]
-    return spans._ident(16, json.dumps(fields, sort_keys=True), span["startTimeUnixNano"], span["endTimeUnixNano"])
+    version = spans._ident(16, json.dumps(fields, sort_keys=True), span["startTimeUnixNano"], span["endTimeUnixNano"])
+    # An ACP reply can extend the turn after its sender switches sessions. Retain the original proof separately.
+    sender = field(span, "agent.t3.sender_agent_id")
+    if sender and not field(span, "judgment.link.source_span_id"):
+        version += ":" + spans._ident(16, "t3-sender", field(span, "agent.t3.message_id"), sender)
+    return version
 
 
 def sender_sessions(tree: Tree) -> dict[str, set[str]]:
@@ -496,15 +501,13 @@ def connect(turns: dict[Turn, dict], tree: Tree, deferred: dict[Turn, list[dict]
         if not turn.sender_thread or (turn.thread, turn.run, turn.opening_message) in openings:
             continue
         senders = sessions.get(turn.sender_thread, ())
-        version = sent.get(turn, {}).get(root["spanId"], "").removesuffix(":partial")
+        message = spans._ident(32, "t3-message", turn.opening_message)
+        proof = sent.get(turn, {}).get(root["spanId"], "").removesuffix(":partial").partition(":")[2]
         for sender in senders:
-            attributes = spans._attrs([
-                ("agent.t3.message_id", spans._ident(32, "t3-message", turn.opening_message)),
-                ("agent.t3.sender_agent_id", sender),
-            ])
-            # A later session must not erase an earlier sender. Verify the exact accepted attributes.
-            if len(senders) == 1 or version == link_version(dict(root, attributes=root["attributes"] + attributes)):
-                root["attributes"].extend(attributes)
+            if len(senders) == 1 or proof == spans._ident(16, "t3-sender", message, sender):
+                root["attributes"].extend(spans._attrs([
+                    ("agent.t3.message_id", message), ("agent.t3.sender_agent_id", sender),
+                ]))
                 break
     return pending_links
 
@@ -706,7 +709,7 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
         previous = page.accepted.get(key) if page else None
         # A session switch overwrites the provider thread. Only a prior verified binding can select the old log.
         if turn.previous_session and previous is None and (not page or key not in verified):
-            raise Unavailable("Use --live with the original checkpoint to verify the previous Antigravity binding.")
+            raise Unavailable("Use --live with the original receipt or checkpoint to verify the previous Antigravity binding.")
         deferred = page is not None and previous is None and (page.remaining <= 0 or key in page.held)
         summary = preview or deferred or (previous is not None and key not in page.refresh)
         compact = preview or deferred or (summary and previous)

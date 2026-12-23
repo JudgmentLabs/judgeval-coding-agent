@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import sys
 import time
@@ -129,18 +130,39 @@ def _check_sessions(cwd: Path, turns: list[store.Turn], options: dict, sessions:
         raise store.Unavailable("A native plugin already owns a session in this tree.")
 
 
-def _sent_turns(receipts: dict[store.Turn, Path], policy: str) -> dict[store.Turn, dict[str, str]]:
+def _read_receipt(path: Path, policy: str, driver: str) -> dict[str, str]:
+    if path.is_symlink():
+        raise store.Unavailable("A T3 receipt must not be a symbolic link.")
+    destination, _, identifiers = path.read_text().partition("\n")
+    if destination != policy or (driver == "antigravity" and not identifiers):
+        raise store.Unavailable("A turn uses another T3 session, destination, capture policy, or trace format.")
     sent = {}
-    for turn, path in receipts.items():
-        if path.exists():
-            destination, _, identifiers = path.read_text().partition("\n")
-            if destination != policy or (turn.driver == "antigravity" and not identifiers):
-                raise store.Unavailable("A turn uses another T3 session, destination, capture policy, or trace format.")
-            sent[turn] = {}
-            for line in identifiers.splitlines():
-                span_id, _, version = line.partition(":")
-                sent[turn][span_id] = version
+    for line in identifiers.splitlines():
+        span_id, _, version = line.partition(":")
+        if not re.fullmatch("[0-9a-f]{16}", span_id):
+            raise store.Unavailable("A T3 receipt has an invalid span ID.")
+        sent[span_id] = version
     return sent
+
+
+def _sent_turns(receipts: dict[store.Turn, Path], policy: str) -> dict[store.Turn, dict[str, str]]:
+    return {turn: _read_receipt(path, policy, turn.driver) for turn, path in receipts.items() if path.exists()}
+
+
+def _previous_receipts(folder: Path, policy: str, requested: list) -> tuple[set[str], set[str]]:
+    # A worker can request only receipt hashes. Never use a remote path to find local state.
+    bindings, published = set(), set()
+    for key, name in requested:
+        if not re.fullmatch("[0-9a-f]{32}", name) or not re.fullmatch("[0-9a-f]{32}", key):
+            raise store.Unavailable("T3 returned an invalid Antigravity binding.")
+        path = folder / name
+        if not path.is_file():
+            raise store.Unavailable("The previous Antigravity binding has no receipt or checkpoint.")
+        ids = _read_receipt(path, policy, "antigravity")
+        bindings.add(key)
+        if not any(ids.values()):
+            published.update(ids)
+    return bindings, published
 
 
 def _new_receipts(groups: dict, sent: dict, policy: str, active: bool) -> tuple[dict[store.Turn, str], set[str]]:
@@ -375,11 +397,22 @@ def _fragments(home: Path, data: dict) -> dict:
         _sent_turns({turn: _receipt(folder, turn) for turn in turns if turn.end}, data["policy"])
         sessions = store.session_ids(turns)
         _check_sessions(cwd, turns, options, sessions)
+        verified = frozenset(data.get("verified", ()))
+        if page:
+            # The coordinator holds the original receipts. Request proof before opening an old ACP transcript.
+            missing = []
+            for turn in turns:
+                if turn.previous_session:
+                    key = export.binding(turn)
+                    if key not in verified and key not in page.accepted:
+                        missing.append((key, _receipt(folder, turn).name))
+            if missing:
+                return {"previousReceipts": missing}
         result = {}
         for root, tree in trees.items():
             groups, logs = export.build(home, cwd, data["session"], tree.turns, tree.links + tree.outgoing,
                                         options, creds, "", data["environment"],
-                                        page=page, verified=frozenset(data.get("verified", ())),
+                                        page=page, verified=verified,
                                         published=frozenset(data.get("published", ())))
             sessions.update(logs)
             result[root] = remote.encode(tree, groups)
@@ -439,7 +472,9 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         # A remote worker or Antigravity can wake without a new turn on the parent machine.
         if watched and root in watched:
             checked, paths, prior = watched[root]
-            due = distributed and time.time_ns() - checked >= remote.RECHECK_SECONDS * 10**9
+            # ACP can append a reply within the same file timestamp as an earlier read.
+            recheck = distributed or any(t.driver == "antigravity" for t in turns)
+            due = recheck and time.time_ns() - checked >= remote.RECHECK_SECONDS * 10**9
             if prior == generation and not due:
                 try:
                     if all(path.stat().st_mtime_ns < checked for path in paths):
@@ -477,12 +512,22 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
                 data["published"] = sorted(restored[target])
             if page:
                 data.update(accepted=page.accepted, refresh=sorted(page.refresh), held=sorted(page.held))
-            if target == environment:
-                reply = _fragments(home, dict(data, project=str(cwd)))
-            elif target in hosts:
-                reply = remote.request(hosts[target], data)
-            else:
+
+            def request():
+                if target == environment:
+                    return _fragments(home, dict(data, project=str(cwd)))
+                if target in hosts:
+                    return remote.request(hosts[target], data)
                 raise store.Unavailable("A T3 child belongs to an environment without a --remote entry.")
+
+            reply = request()
+            if page and isinstance(reply.get("previousReceipts"), list):
+                bindings, published = _previous_receipts(folder, policy, reply["previousReceipts"])
+                restored.setdefault(target, set()).update(published)
+                data.update(verified=sorted(bindings.union(data["verified"])), published=sorted(restored[target]))
+                reply = request()
+                if isinstance(reply.get("previousReceipts"), list):
+                    raise store.SnapshotChanged("The remote Antigravity bindings changed during export.")
             return {child: remote.decode(part, child, session, live=live) for child, part in reply.items()}
 
         try:
@@ -506,10 +551,11 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         # The previous exporter stored Antigravity span IDs without link versions.
         # Only the original machine can match those IDs to its ACP steps.
         # A delegation back to this machine also produces a fragment before we read its receipts.
-        strong = {link.provider_turn for link in swarm.links if link.call_id}
         retry = False
         for turn, ids in sent.items():
-            if turn.driver == "antigravity" and turn.provider_turn in strong and not any(ids.values()):
+            if turn.driver == "antigravity" and not any(ids.values()):
+                if turn in children and ids.keys() <= {s["spanId"] for s in export.trace_spans(children[turn])}:
+                    continue
                 machine = swarm.machines.get(turn.thread, environment)
                 published = restored.setdefault(machine, set())
                 if not ids.keys() <= published:
@@ -519,9 +565,11 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
             return None, True
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
+        bindings = set(verified(environment))
+        bindings.update(export.binding(turn) for turn in sent if turn.previous_session)
         groups, logs = export.build(home, cwd, session, tree.turns, tree.links + tree.outgoing,
                                     options, creds, user, environment,
-                                    page=page_for(environment), verified=frozenset(verified(environment)),
+                                    page=page_for(environment), verified=frozenset(bindings),
                                     published=frozenset(restored.get(environment, ())))
         sessions.update(logs)
         # New text in an open turn cannot change a closed Codex or Claude turn. ACP can append late replies.
