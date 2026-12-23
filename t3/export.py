@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 from collections import defaultdict, deque
+from collections.abc import Collection
 from dataclasses import replace
 from pathlib import Path
 
@@ -233,6 +234,8 @@ def thread_trace(turns: dict[Turn, dict], pending: set[Turn], unchanged: set[str
             for span in group:
                 if span["spanId"] in unchanged:
                     continue
+                if span.get("summaryOnly"):
+                    raise Unavailable("A previously accepted model call has no matching receipt.")
                 if field(span, "judgment.span_kind") in ("agent", "tool", "span"):
                     span["attributes"].append(spans._attr("judgment.update_id", revision))
                 additions.append(span)
@@ -304,7 +307,8 @@ def _redact_events(events: list[dict], rules, secrets) -> list[dict]:
 
 
 def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Link],
-          config: dict, creds: dict, user: str, environment: str = "") -> tuple[dict[Turn, dict], dict[str, Path]]:
+          config: dict, creds: dict, user: str, environment: str = "", *,
+          accepted: Collection[str] | None = ()) -> tuple[dict[Turn, dict], dict[str, Path]]:
     """Keep native conversation and span IDs. Conversation View selects calls by trace ID."""
     trace_id = spans._ident(32, "t3-trace", session)
     capture = config["capture"]
@@ -389,6 +393,12 @@ def build(home: Path, cwd: Path, session: str, turns: list[Turn], links: list[Li
             for key in ("input_tokens", "output_tokens"):
                 total = sum(int(usage.get(key, 0)) for usage in compaction_usage)
                 group[-1]["attributes"].append(spans._attr("agent.t3.compaction." + key, total))
+        # Rebuild the provider history before we discard earlier model inputs. A live preview needs IDs only.
+        for span in group:
+            if accepted is None or (span["spanId"] in accepted and field(span, "judgment.span_kind") == "llm"):
+                span["attributes"] = [a for a in span["attributes"] if a["key"] not in
+                                      (*spans._TEXT_KEYS, "judgment.llm.tool_calls")]
+                span["summaryOnly"] = True
         result[turn] = built.payload
     if any(state.pending_tools for state in sessions.values()):
         raise Unavailable("The native log has no final response after a tool request yet.")

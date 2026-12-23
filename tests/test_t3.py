@@ -189,6 +189,30 @@ class T3Test(unittest.TestCase):
         self.assertEqual(launch["agent.t3.task_status"], "cancelled")
         self.assertNotIn("judgment.link.target_span_id", launch)
 
+    def test_live_watcher_finalizes_a_queue_cancellation_without_a_new_turn(self):
+        self.db.execute(f"DELETE FROM {PREFIX}provider_turns WHERE thread_id='review'")
+        self.db.execute(f"UPDATE {PREFIX}runs SET status='queued', completed_at=NULL WHERE thread_id='review'")
+        self.db.execute(f"UPDATE {PREFIX}subagents SET status='running', completed_at=NULL")
+        self.db.commit()
+        watched = {}
+        with mock.patch.dict(os.environ, self.box.env, clear=True):
+            args = self.db, self.box.home / ".t3", self.box.project, "p", "main", False, watched
+            self.assertEqual(cli.collect(*args, live=True), 1)
+            self.assertEqual(cli.collect(*args, live=True), 0)
+            self.db.execute(f"UPDATE {PREFIX}runs SET status='cancelled', completed_at=? WHERE thread_id='review'", (END,))
+            self.db.execute(f"UPDATE {PREFIX}subagents SET status='cancelled', completed_at=?", (END,))
+            self.db.commit()
+            self.assertEqual(cli.collect(*args, live=True), 1)
+        spans = self.sink.spans()
+        self.assertEqual(len([s for s in spans if attrs(s)["judgment.span_kind"] == "llm"]), 1)
+        launch, canceled = [s for s in spans if s["name"] == "delegate_task"]
+        self.assertEqual(attrs(launch)["agent.t3.task_status"], "running")
+        self.assertEqual(attrs(canceled)["agent.t3.task_status"], "cancelled")
+        first, final = roots(spans)
+        self.assertEqual(attrs(first)["agent.t3.snapshot"], "partial")
+        self.assertNotIn("agent.t3.snapshot", attrs(final))
+        self.assertGreater(int(attrs(final)["judgment.update_id"]), int(attrs(first)["judgment.update_id"]))
+
     def test_stopped_requests_do_not_block_a_later_turn(self):
         self.add("runs", "main", "queued", 2, END, "cancelled", "{}")
         self.turn("main", "codex", "abort", ordinal=3)

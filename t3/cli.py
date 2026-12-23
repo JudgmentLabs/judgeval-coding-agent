@@ -226,6 +226,7 @@ def _fragments(home: Path, data: dict) -> dict:
         raise store.Unavailable("The remote exporter uses another Judgment project.")
     sources = {root: store.Origin(**source) for root, source in data["sources"].items()}
     live = data.get("live", False)
+    accepted = None if data.get("summary") else set(data.get("accepted", ()))
     with contextlib.closing(store.connect(home)) as db:
         project = store.project_id(db, cwd)
         trees = {root: _read(db, project, root, source, live=live) for root, source in sources.items()}
@@ -236,8 +237,9 @@ def _fragments(home: Path, data: dict) -> dict:
         _check_sessions(cwd, turns, options, sessions)
         result = {}
         for root, tree in trees.items():
-            groups, logs = export.build(home, cwd, data["session"], [t for t in tree.turns if t.end], tree.links + tree.outgoing,
-                                        options, creds, "", data["environment"])
+            groups, logs = export.build(home, cwd, data["session"], [t for t in tree.turns if t.end],
+                                        tree.links + tree.outgoing, options, creds, "", data["environment"],
+                                        accepted=accepted)
             sessions.update(logs)
             result[root] = remote.encode(tree, groups)
         if any(_read(db, project, root, source, live=live) != trees[root] for root, source in sources.items()):
@@ -271,16 +273,28 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
     # Key receipts by native identity so an overlapping subtree cannot claim the same turn.
     receipts = {turn: _receipt(folder, turn) for turn in turns}
     sent = _sent_turns(receipts, policy)
-    if not preview and len(sent) == len(turns) and (turns or watched):
+    # A cancellation or a new launch can change links without a new completed turn.
+    generation = hash((tuple(tree.turns), tuple(tree.links), tuple(tree.outgoing),
+                       tuple(tree.incoming), tuple(tree.stopped), tree.active_tasks))
+    if not preview and len(sent) == len(turns):
         if not distributed and not any(sent.values()):
             return 0
         # A remote worker or Antigravity can wake without a new turn on the parent machine.
         if watched and root in watched:
-            checked, paths = watched[root]
+            checked, paths, prior = watched[root]
             due = distributed and time.time_ns() - checked >= remote.RECHECK_SECONDS * 10**9
-            if not due and all(path.stat().st_mtime_ns < checked for path in paths):
+            if prior == generation and not due and all(path.stat().st_mtime_ns < checked for path in paths):
                 return 0
     started = time.time_ns()
+    checkpoint = folder / "checkpoints" / session
+    saved = json.loads(checkpoint.read_text()) if checkpoint.exists() else {}
+    summary = live and preview
+
+    def accepted_calls(machine: str) -> list[str]:
+        if not live or preview or saved.get("policy") != policy:
+            return []
+        return saved["calls"].get(spans._ident(32, "t3-environment", machine), [])
+
     sessions = store.session_ids(tree.turns)
     _check_sessions(cwd, tree.turns, options, sessions)
     swarm = tree
@@ -288,7 +302,7 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
     if distributed:
         def read(target: str, sources: dict[str, store.Origin]):
             data = dict(environment=target, sources={k: asdict(v) for k, v in sources.items()}, rules=_rules(options),
-                        policy=policy, session=session, live=live)
+                        policy=policy, session=session, live=live, summary=summary, accepted=accepted_calls(target))
             if target == environment:
                 reply = _fragments(home, dict(data, project=str(cwd)))
             elif target in hosts:
@@ -307,11 +321,14 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
 
     # SSH can take time. Keep the upload lock free and check ownership again after collection.
     with contextlib.nullcontext() if preview else _lock(folder):
+        if not preview and checkpoint.exists() and json.loads(checkpoint.read_text()) != saved:
+            raise store.Pending("Another watcher updated the T3 trace.")
         sent = _sent_turns(receipts, policy)
         label = folder / "users" / session
         user = label.read_text() if label.exists() else export.customer_user(creds)
         groups, logs = export.build(home, cwd, session, turns, tree.links + tree.outgoing,
-                                    options, creds, user, environment if distributed or live else "")
+                                    options, creds, user, environment if distributed or live else "",
+                                    accepted=None if summary else set(accepted_calls(environment)))
         sessions.update(logs)
         if (distributed or live) and _read(db, project, root, live=live) != tree:
             raise store.Pending("The T3 swarm changed during export.")
@@ -325,7 +342,7 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
                 spans._stamp_session(export.trace_spans(body), session, user, None)
             groups.update(children)
         export.connect(groups, swarm)
-        if preview and live:
+        if summary:
             print(json.dumps(_progress(session, swarm, groups, sent), sort_keys=True))
             return len(groups)
         if preview:
@@ -334,7 +351,7 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
         pending, unchanged = _new_receipts(groups, sent, policy, active)
         if not pending:
             if watched is not None:
-                watched[root] = started, tuple(logs.values())
+                watched[root] = started, tuple(logs.values()), generation
             return 0
         conversations = {
             export.field(s, "gen_ai.conversation.id")
@@ -342,9 +359,8 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
             if export.field(s, "judgment.span_kind") == "llm"
         }
         # Older releases use the span count. A link update can keep that count unchanged.
-        version = folder / "versions" / session
         size = sum(len(export.trace_spans(body)) for body in groups.values())
-        revision = max(size, int(version.read_text()) + 1) if version.exists() else size
+        revision = max(size, saved.get("revision", 0) + 1)
         payload = export.thread_trace(groups, set(pending), unchanged, coordinator=root, active=active,
                                       environment=options["environment"], revision=revision)
         group = export.trace_spans(payload)
@@ -356,11 +372,19 @@ def collect(db, home: Path, cwd: Path, project: str, root: str, preview: bool, w
             if not label.exists():
                 flush._private_write(label, export.field(group[-1], "judgment.customer_user_id"))
             _send(folder, payload, creds)
-            flush._private_write(version, str(revision))
             for turn, record in pending.items():
                 flush._private_write(receipts[turn], record)
+            # This index only saves memory and SSH traffic. The per-turn receipts still authorize every omission.
+            accepted = {}
+            if live:
+                for body in groups.values():
+                    rendered = export.trace_spans(body)
+                    machine = export.field(rendered[-1], "agent.t3.environment_id")
+                    accepted.setdefault(machine, []).extend(s["spanId"] for s in rendered
+                                                             if export.field(s, "judgment.span_kind") == "llm")
+            flush._private_write(checkpoint, json.dumps(dict(revision=revision, calls=accepted, policy=policy)))
             if watched is not None and (logs or distributed):
-                watched[root] = started, tuple(logs.values())
+                watched[root] = started, tuple(logs.values()), generation
         verb = "Preview" if preview else "Sent"
         drivers = ", ".join(sorted({turn.driver for turn in pending}))
         print(f"{verb} {drivers} · model calls {calls} · conversations in trace {len(conversations)} · "

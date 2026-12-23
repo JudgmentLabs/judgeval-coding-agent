@@ -158,6 +158,35 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertIn("off", self.trace("--live", success=False))
         self.assertFalse(self.mac.sink.requests)
 
+    def test_live_restart_sends_only_new_model_payloads_and_keeps_their_history(self):
+        self.trace("--live")
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["conversations"]["review"]["accepted"], 2)
+        self.assertNotIn("Review this", self.reply.read_text())
+        self.assertNotIn("Check the number", self.mac.box.state_text())
+        self.peer_send()
+        self.trace("--live")
+        reply = json.loads(self.reply.read_text())["review"]["turns"]
+        earlier, latest = [spans for _, spans in reply]
+        prior = [s for s in earlier if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertTrue(prior)
+        self.assertTrue(all("judgment.input" not in attrs(s) for s in prior))
+        self.assertIn("Review this", json.dumps(latest))
+        self.assertNotIn("summaryOnly", self.mac.sink.text())
+        calls = [s for s in self.mac.sink.spans() if attrs(s)["judgment.span_kind"] == "llm"]
+        self.assertEqual(len(calls), 6)
+        self.assertTrue(all("judgment.input" in attrs(s) for s in calls))
+
+    def test_live_checkpoint_cannot_replace_a_missing_receipt(self):
+        self.trace("--live")
+        folder = self.mac.box.state / "t3"
+        for path in folder.iterdir():
+            if path.is_file() and len(path.name) == 32:
+                path.unlink()
+        count = len(self.mac.sink.requests)
+        self.assertIn("receipt", self.trace("--live", success=False))
+        self.assertEqual(len(self.mac.sink.requests), count)
+
     def test_live_ignores_an_unfinished_turn_when_a_peer_sends_a_follow_up(self):
         self.peer_send()
         self.set_run(self.dev, "review2", "running")
