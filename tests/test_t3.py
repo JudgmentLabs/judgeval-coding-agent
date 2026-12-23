@@ -2336,6 +2336,28 @@ class T3Test(unittest.TestCase):
         self.assertIn("Adjustment", attrs(last)["judgment.input"])
         self.assertLessEqual(int(first["endTimeUnixNano"]), int(last["startTimeUnixNano"]))
 
+    def test_codex_opaque_reasoning_before_a_steer_creates_no_empty_reply(self):
+        rows = [json.loads(row) for row in self.codex.read_text().splitlines()]
+        usage = dict(thread_id="main", turn_id="t1", model="gpt-5", usage={"input_tokens": 12, "output_tokens": 65})
+        rows[5]["payload"].update(usage, response_id="final")
+        rows[3:3] = [
+            {"timestamp": iso(START + 21), "type": "response_item",
+             "payload": {"type": "reasoning", "summary": [], "encrypted_content": "opaque"}},
+            {"timestamp": iso(START + 22), "type": "token_usage_record", "payload": dict(usage, response_id="stopped")},
+            {"timestamp": iso(START + 23), "type": "response_item",
+             "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Adjust"}]}},
+        ]
+        write_log(self.codex, rows)
+        self.trace()
+        first, last = [attrs(s) for s in self.sink.spans() if s["name"] == "gpt-5"]
+        self.assertNotIn("judgment.output", first)
+        self.assertEqual(first["error.type"], "IncompleteResponse")
+        self.assertEqual(first["gen_ai.usage.output_tokens"], "65")
+        self.assertNotIn("opaque", self.sink.text())
+        self.assertIn("Adjust", last["judgment.input"])
+        self.assertIn("delegate_task", last["judgment.output"])
+        self.assertNotIn("error.type", last)
+
     def test_codex_counts_compaction_usage_without_an_extra_assistant_message(self):
         rows = [json.loads(line) for line in self.codex.read_text().splitlines()]
         request = dict(thread_id="main", turn_id="t1", model="gpt-5")

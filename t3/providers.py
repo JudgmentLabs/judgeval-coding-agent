@@ -251,7 +251,9 @@ def _codex_events(seed: dict, path: Path, turn: Turn, cwd: Path) -> list[dict]:
         if previous is not None:
             # The next response can inherit the interrupted request's start in the rollout.
             event["start_ts"] = max(previous, event.get("start_ts", previous))
-        if "output" not in event:
+        # An interrupted request can have a usage record and only opaque reasoning.
+        # An empty assistant message would appear as a lost reply in the next request.
+        if not event.get("output") and not event.get("tool_calls") and not event.get("output_message", {}).get("parts"):
             event["is_error"] = True
             interrupted[agent] = event["end_ts"]
     return prepared
