@@ -16,13 +16,15 @@ The command supports local Codex, Claude Code, and Antigravity sessions. It read
 8. Open **Traces** in Judgment. Select the trace ID that the command prints.
 9. Open **Conversations**. Use the selector above the outline to switch between agents.
 
-The watcher checks for new top-level threads in this project every three seconds. It waits for all active runs and tasks in a tree. Press Ctrl+C to stop it.
+The watcher checks for new top-level threads in this project every three seconds. It waits for all active runs and tasks in a tree.
+If the T3 database is locked, the watcher retries from the original start time. Press Ctrl+C to stop it.
 
 Use one exporter per provider session. If a native plugin also exports from T3, set `JUDGMENT_TRACING=0` in that provider process. Keep the variable unset in the terminal that runs the watcher. The watcher checks the local plugin queue and index. It cannot prevent a separate exporter from starting later.
 
 ## Select an existing thread
 
-Use a local T3 thread ID or a `t3-thread://` link. In a T3 shell, `T3CODE_THREAD_ID` can supply the ID.
+Use the ID or `t3-thread://` link of the local top-level T3 thread. In its shell, `T3CODE_THREAD_ID` can supply the ID.
+The command rejects subagent IDs and links from other T3 environments before it sends data or saves receipts. It never selects the parent for you.
 
 | Command | Scope |
 | --- | --- |
@@ -31,6 +33,13 @@ Use a local T3 thread ID or a `t3-thread://` link. In a T3 shell, `T3CODE_THREAD
 | `judgment-trace t3 --thread "$id" --follow` | Include the existing tree and watch it for new turns. |
 
 An explicit selection includes recorded history under the current project rules. Use a preview before you import an older thread. The preview prints IDs and counts. It omits message text. Each upload reports the new model calls and the total conversation count for the trace.
+
+If an upload takes longer than expected, run the preview in a second terminal. The preview reports active T3 runs or tasks.
+
+After a restart, `--follow` alone watches only new threads. To resume a swarm, preview its top-level thread. Then run `judgment-trace t3 --thread "$id" --follow`. Keep the receipts to avoid duplicate uploads.
+
+If an older version exported a subagent first, its receipt still blocks the parent export. The command cannot merge the two histories after upload.
+Keep the original trace and receipts. Deleting receipts can duplicate calls. Start a new top-level thread for future work.
 
 ## Read the links
 
@@ -107,7 +116,7 @@ Run `run_trace_health_check` on the trace. Run `run_conversation_health_check` f
 - For reconstructed input, the adapter keeps up to 1 MiB of earlier messages per agent. It removes the oldest whole turns first. If the latest turn alone exceeds this limit, it keeps the last complete messages that fit. Each retained tool result stays with its request. The original calls stay in the trace.
 - `agent.t3.earlier_turns_omitted` counts the whole turns outside that window. `agent.t3.earlier_messages_omitted` counts the messages removed from a partially retained turn. If the last reply alone exceeds the limit, the next input can start without earlier context.
 - A billed Codex attempt without a reply keeps its usage and has error status with `error.type=IncompleteResponse`. The adapter adds no assistant message. Encrypted task text appears as `[encrypted]`.
-- The watcher retries deferred exports. After a restart, select an older thread explicitly to resume it. The default receipt directory is `~/.local/state/judgment/t3/`.
+- The watcher retries deferred exports. The default receipt directory is `~/.local/state/judgment/t3/`.
 - The exporter splits a batch if Judgment returns HTTP 413. If one span still exceeds the limit, the watcher stops exports for that thread. Other threads continue. Check the request size before you retry with `--thread`.
 - A receipt prevents a second upload of the same call. An Antigravity receipt also stores span IDs. A late reply updates the agent and T3 root spans. The first sanitized user label stays with the session.
 - A change to the destination, capture policy, or trace format blocks reuse of a previous turn. Start a new thread if you used the earlier format with separate traces.
