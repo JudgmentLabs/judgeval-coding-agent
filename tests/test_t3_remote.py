@@ -1,5 +1,6 @@
 """Run the real T3 command in two separate homes. Only the SSH transport is a stub."""
 
+import hashlib
 import json
 import os
 import shlex
@@ -106,6 +107,7 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(report["conversations"]["main"]["accepted"], 0)
         self.assertEqual(report["active_tasks"], 1)
         self.assertEqual(report["open_turns"][0]["driver"], "claudeAgent")
+        self.assertEqual(report["open_turns"][0]["machine"], cli.spans._ident(32, "t3-environment", "box"))
         self.assertFalse(self.mac.sink.requests)
         self.trace("--live")
         first = self.mac.sink.spans()
@@ -129,6 +131,17 @@ exec env -i PATH="$PATH" HOME={shlex.quote(str(self.dev.box.home))} \
         self.assertEqual(attrs(updated)["judgment.link.target_span_id"], child["spanId"])
         self.assertEqual(attrs(child)["judgment.link.source_span_id"], updated["spanId"])
         self.assertGreater(int(attrs(updated)["judgment.update_id"]), 0)
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.assertEqual(report["conversations"]["review"]["machine"], cli.spans._ident(32, "t3-environment", "box"))
+
+    def test_preview_verifies_the_parent_and_delivery_target_of_each_stored_span(self):
+        report = json.loads(self.trace("--live", "--dry-run"))
+        self.trace("--live")
+        rows = []
+        for span in self.mac.sink.spans():
+            target = attrs(span).get("judgment.link.target_span_id", "")
+            rows.append(f"{span['spanId']}:{span.get('parentSpanId', '')}:{target}\n")
+        self.assertEqual(report["graph_sha256"], hashlib.sha256("".join(sorted(rows)).encode("ascii")).hexdigest())
 
     def test_live_child_appears_before_the_coordinator_closes(self):
         self.set_run(self.mac, "main1", "running")

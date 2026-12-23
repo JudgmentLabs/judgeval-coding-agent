@@ -2964,6 +2964,7 @@ class T3Test(unittest.TestCase):
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=NULL WHERE run_id='main1'")
         report = json.loads(self.trace("--live", "--dry-run"))
         self.assertEqual(report["open_turns"][0]["failed_tools"], 2)
+        self.assertEqual(report["open_turns"][0]["machine"], cli.spans._ident(32, "t3-environment", "env"))
         self.db.execute(f"UPDATE {PREFIX}runs SET completed_at=? WHERE run_id='main1'", (END,))
         self.trace("--live")
         spans = self.sink.spans()

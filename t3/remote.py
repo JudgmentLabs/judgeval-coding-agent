@@ -314,4 +314,4 @@ def assemble(environment: str, tree: store.Tree, read) -> tuple[dict, store.Tree
         confirmed = store.delivery(link, targets, provider_runs, stopped)
         if confirmed:
             links.append(confirmed)
-    return groups, store.Tree(turns, links, [], [], stopped, active_tasks=active_tasks)
+    return groups, store.Tree(turns, links, [], [], stopped, active_tasks=active_tasks, machines=machines)

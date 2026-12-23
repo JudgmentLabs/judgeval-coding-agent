@@ -114,7 +114,8 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
 ### Instructions for the coordinator
 
 1. Run the `--live --dry-run` command above at each review point. It reads both machines and prints JSON without prompts or replies.
-2. Check `open_turns` for the driver, start time, last tool time, and failed tool count. An idle tool log alone cannot prove a stall.
+2. Match each open turn to its worker by `machine` and `thread`. Both fields use the same hashes as completed calls.
+   Check the driver, start time, last tool time, and failed tool count. An idle tool log alone cannot prove a stall.
 3. Use the Judgment MCP in the same project. Call `discover_schema` before `sql_query`. Use the [Trajectory Store query](#check-trajectory-store) with the reported `trace_id`.
 4. Sum the stored counts across all senders for each conversation. Compare that total with `calls` and `accepted`. Storage can lag behind an accepted upload.
    Recheck a gap before you diagnose a missing call. Check the watcher log if it persists.
@@ -126,6 +127,13 @@ Keep the original provider logs and T3 records. The watcher needs them to verify
 For exact coverage, fetch `DISTINCT span_id` from `telemetry.spans` for the trace. A link update keeps its span ID.
 Fetch every `span_id` from `conversations.observations` for each conversation in that trace. Investigate duplicate observations before you compare the IDs.
 Read all pages. Sort each list of IDs and concatenate them without separators. Compare each SHA-256 hex digest with the corresponding `span_ids_sha256`.
+
+To verify the parent and delivery target of every span, create one line per span.
+Use `span_id:parent_span_id:target_span_id` with a final line feed on each line.
+Use `judgment.link.target_span_id` for the target. Leave absent fields empty. Include the T3 root.
+Sort the lines by span ID. Compare the SHA-256 hex digest of the concatenated lines with `graph_sha256`.
+Check that each target has the matching `judgment.link.source_span_id`.
+
 Inspect `agent.t3.failed_tools` on the turn span for failed T3 commands. One native tool can contain several commands.
 
 ### Plan a long run

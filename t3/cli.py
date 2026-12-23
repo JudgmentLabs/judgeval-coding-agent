@@ -239,17 +239,22 @@ def _remember_sessions(checkpoint: Path, saved: dict, groups: dict, policy: str,
         flush._private_write(checkpoint, json.dumps(saved))
 
 
-def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict, waiting: int) -> dict:
+def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict, waiting: int, environment: str) -> dict:
     """Report native call coverage without prompts. A receipt does not prove conversation storage."""
     trace = spans._ident(32, "t3-trace", session)
-    span_ids = [spans._ident(16, trace, "host")] if groups else []
+    host = spans._ident(16, trace, "host")
+    span_ids = [host] if groups else []
+    graph = [f"{host}::\n"] if groups else []
     links = 0
     conversations = {}
     for turn, body in groups.items():
         group = export.trace_spans(body)
         for span in group:
             span_ids.append(span["spanId"])
-            links += bool(export.field(span, "judgment.link.target_span_id"))
+            target = export.field(span, "judgment.link.target_span_id")
+            links += bool(target)
+            parent = host if span is group[-1] else span["parentSpanId"]
+            graph.append(f"{span['spanId']}:{parent}:{target}\n")
             if export.field(span, "judgment.span_kind") != "llm":
                 continue
             conversation = export.field(span, "gen_ai.conversation.id")
@@ -269,11 +274,13 @@ def _progress(session: str, swarm: store.Tree, groups: dict, sent: dict, waiting
         if not turn.end:
             active.append({
                 "driver": turn.driver, "thread": spans._ident(32, "t3-thread", turn.thread),
+                "machine": spans._ident(32, "t3-environment", swarm.machines.get(turn.thread, environment)),
                 "run": spans._ident(32, "t3-run", turn.run), "status": turn.status, "started_at": turn.start,
                 "tools": turn.tool_count, "failed_tools": turn.failed_tools, "last_tool_at": turn.last_tool_at,
             })
     return {"trace_id": trace, "session_id": session, "spans": len(span_ids), "links": links,
             "span_ids_sha256": hashlib.sha256("".join(sorted(span_ids)).encode("ascii")).hexdigest(),
+            "graph_sha256": hashlib.sha256("".join(sorted(graph)).encode("ascii")).hexdigest(),
             "completed_turns": len(groups), "awaiting_sender": waiting, "active_tasks": swarm.active_tasks, "open_turns": active,
             "conversations": conversations}
 
@@ -494,7 +501,7 @@ def _collect_page(db, home, cwd, project, root, preview, watched, hosts, plan: e
         accepted, deferred, more, waiting = _select_page(groups, swarm, sent, summary) if live else ({}, {}, False, set())
         export.connect(groups, swarm, deferred, sent)
         if summary:
-            print(json.dumps(_progress(session, swarm, groups, sent, len(waiting)), sort_keys=True))
+            print(json.dumps(_progress(session, swarm, groups, sent, len(waiting), environment), sort_keys=True))
             return len(groups), False
         if preview:
             sent.clear()

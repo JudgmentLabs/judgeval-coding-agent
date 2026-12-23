@@ -148,6 +148,7 @@ class Tree:
     launch_run: str | None = None
     active_tasks: int = 0
     attachment_tasks: list[Link] = field(default_factory=list)
+    machines: dict[str, str] = field(default_factory=dict)
 
 
 def session_ids(turns: list[Turn]) -> set[str]:
